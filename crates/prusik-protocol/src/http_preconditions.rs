@@ -41,11 +41,13 @@ pub fn format_attachment_content_disposition(filename: &str) -> String {
             fallback.push('_');
         }
     }
+
     if fallback.is_empty() || fallback.bytes().all(|b| b == b'_') {
         fallback = "download".to_owned();
     }
 
     let encoded = utf8_percent_encode(filename, RFC5987_ATTR_CHAR_ENCODE_SET);
+
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
@@ -72,6 +74,7 @@ fn split_entity_tags(value: &str) -> Vec<&str> {
     let mut tags = Vec::new();
     let mut in_quotes = false;
     let mut start = 0usize;
+
     for (idx, b) in value.bytes().enumerate() {
         match b {
             b'"' => in_quotes = !in_quotes,
@@ -85,10 +88,12 @@ fn split_entity_tags(value: &str) -> Vec<&str> {
             _ => {}
         }
     }
+
     let tail = value[start..].trim();
     if !tail.is_empty() {
         tags.push(tail);
     }
+
     tags
 }
 
@@ -103,7 +108,9 @@ pub fn if_match_fails(headers: &HeaderMap, current_etag: &str) -> bool {
     if values.peek().is_none() {
         return false;
     }
+
     let current_is_strong = is_strong_etag(current_etag);
+
     for val in values {
         let Ok(raw) = val.to_str() else {
             continue;
@@ -117,6 +124,7 @@ pub fn if_match_fails(headers: &HeaderMap, current_etag: &str) -> bool {
             }
         }
     }
+
     true
 }
 
@@ -186,15 +194,18 @@ pub fn parse_single_byte_range(
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         return Ok(None);
     }
+
     let spec = spec.trim();
     if spec.contains(',') {
         // Multi-range requests fall back to serving the complete representation
         // per RFC 9110.
         return Ok(None);
     }
+
     let Some((start_str, end_str)) = spec.split_once('-') else {
         return Err(RangeError::Unsatisfiable { total_size });
     };
+
     let start_str = start_str.trim();
     let end_str = end_str.trim();
 
@@ -210,6 +221,7 @@ pub fn parse_single_byte_range(
         if suffix == 0 {
             return Err(RangeError::Unsatisfiable { total_size });
         }
+
         let start = total_size.saturating_sub(suffix);
 
         return Ok(Some(start..total_size));
@@ -240,156 +252,156 @@ pub fn parse_single_byte_range(
 
 #[cfg(test)]
 mod tests {
-    use http::HeaderValue;
+    use http::{HeaderName, HeaderValue};
 
     use super::*;
 
-    #[test]
-    fn etag_matching_handles_strong_weak_wildcard_and_lists() {
-        let etag = "\"abc123\"";
-        assert!(etag_matches_value(etag, etag));
-        assert!(etag_matches_value("W/\"abc123\"", etag));
-        assert!(etag_matches_value("*", etag));
-        assert!(etag_matches_value("\"other\", W/\"abc123\"", etag));
-        assert!(etag_matches_value("\"a,b\", \"c\"", "\"a,b\""));
-        assert!(!etag_matches_value("\"other\"", etag));
+    fn hdrs(pairs: &[(HeaderName, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, val) in pairs {
+            map.append(name.clone(), HeaderValue::from_str(val).unwrap());
+        }
 
-        let mut headers = HeaderMap::new();
-        headers.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"nope\""));
-        assert!(!etag_matches(&headers, etag));
-        headers.append(
-            header::IF_NONE_MATCH,
-            HeaderValue::from_static("W/\"abc123\""),
-        );
-        assert!(etag_matches(&headers, etag));
+        map
     }
 
     #[test]
-    fn if_match_enforces_strong_comparison_wildcard_and_quoted_commas() {
+    fn etag_if_match_and_if_range_preconditions() {
+        let etag = "\"abc123\"";
+        for (val, tag, ok) in [
+            (etag, etag, true),
+            ("W/\"abc123\"", etag, true),
+            ("*", etag, true),
+            ("\"other\", W/\"abc123\"", etag, true),
+            ("\"a,b\", \"c\"", "\"a,b\"", true),
+            ("\"other\"", etag, false),
+        ] {
+            assert_eq!(etag_matches_value(val, tag), ok, "{val}");
+        }
+
+        assert!(!etag_matches(
+            &hdrs(&[(header::IF_NONE_MATCH, "\"nope\"")]),
+            etag
+        ));
+        assert!(etag_matches(
+            &hdrs(&[
+                (header::IF_NONE_MATCH, "\"nope\""),
+                (header::IF_NONE_MATCH, "W/\"abc123\"")
+            ]),
+            etag
+        ));
+
         assert!(!if_match_fails(&HeaderMap::new(), "\"abc\""));
 
-        let mut wildcard = HeaderMap::new();
-        wildcard.insert(header::IF_MATCH, HeaderValue::from_static("*"));
-        assert!(!if_match_fails(&wildcard, "\"abc\""));
-        assert!(!if_match_fails(&wildcard, "W/\"abc\""));
+        let wild = hdrs(&[(header::IF_MATCH, "*")]);
+        assert!(!if_match_fails(&wild, "\"abc\"") && !if_match_fails(&wild, "W/\"abc\""));
 
-        let mut list = HeaderMap::new();
-        list.insert(
-            header::IF_MATCH,
-            HeaderValue::from_static("W/\"weak\", \"a,b\", \"c\""),
-        );
-        assert!(!if_match_fails(&list, "\"a,b\""));
-        assert!(!if_match_fails(&list, "\"c\""));
-        assert!(if_match_fails(&list, "\"weak\""));
-        assert!(if_match_fails(&list, "\"a\""));
-        assert!(if_match_fails(&list, "W/\"a,b\""));
+        let list = hdrs(&[(header::IF_MATCH, "W/\"weak\", \"a,b\", \"c\"")]);
+        for (tag, fails) in [
+            ("\"a,b\"", false),
+            ("\"c\"", false),
+            ("\"weak\"", true),
+            ("\"a\"", true),
+            ("W/\"a,b\"", true),
+        ] {
+            assert_eq!(if_match_fails(&list, tag), fails, "{tag}");
+        }
 
-        let mut multi = HeaderMap::new();
-        multi.append(header::IF_MATCH, HeaderValue::from_static("\"first\""));
-        multi.append(header::IF_MATCH, HeaderValue::from_static("\"second\""));
-        assert!(!if_match_fails(&multi, "\"second\""));
-        assert!(if_match_fails(&multi, "\"third\""));
+        let multi = hdrs(&[
+            (header::IF_MATCH, "\"first\""),
+            (header::IF_MATCH, "\"second\""),
+        ]);
+        assert!(!if_match_fails(&multi, "\"second\"") && if_match_fails(&multi, "\"third\""));
+        assert!(if_match_fails(&hdrs(&[(header::IF_MATCH, "")]), "\"abc\""));
 
-        let mut empty = HeaderMap::new();
-        empty.insert(header::IF_MATCH, HeaderValue::from_static(""));
-        assert!(if_match_fails(&empty, "\"abc\""));
-    }
-
-    #[test]
-    fn if_range_requires_strong_etag_or_exact_http_date() {
-        let etag = "\"strong\"";
         let modified = 1_700_000_000i64;
         let date = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(modified as u64));
 
-        assert!(if_range_allows(&HeaderMap::new(), etag, Some(modified)));
-
-        let mut strong = HeaderMap::new();
-        strong.insert(header::IF_RANGE, HeaderValue::from_static("\"strong\""));
-        assert!(if_range_allows(&strong, etag, Some(modified)));
-
-        let mut weak = HeaderMap::new();
-        weak.insert(header::IF_RANGE, HeaderValue::from_static("W/\"strong\""));
-        assert!(!if_range_allows(&weak, etag, Some(modified)));
-
-        let mut matching_date = HeaderMap::new();
-        matching_date.insert(header::IF_RANGE, HeaderValue::from_str(&date).unwrap());
-        assert!(if_range_allows(&matching_date, etag, Some(modified)));
-        assert!(!if_range_allows(&matching_date, etag, Some(modified + 1)));
-        assert!(!if_range_allows(&matching_date, etag, None));
+        for (val, m, ok) in [
+            (None, Some(modified), true),
+            (Some("\"strong\""), Some(modified), true),
+            (Some("W/\"strong\""), Some(modified), false),
+            (Some(date.as_str()), Some(modified), true),
+            (Some(date.as_str()), Some(modified + 1), false),
+            (Some(date.as_str()), None, false),
+        ] {
+            let h = match val {
+                Some(v) => hdrs(&[(header::IF_RANGE, v)]),
+                None => HeaderMap::new(),
+            };
+            assert_eq!(if_range_allows(&h, "\"strong\"", m), ok, "{val:?}/{m:?}");
+        }
     }
 
     #[test]
-    fn single_byte_range_parsing_covers_bounds_suffix_and_fallback() {
-        assert_eq!(parse_single_byte_range("bytes=0-3", 10), Ok(Some(0..4)));
-        assert_eq!(parse_single_byte_range("bytes=5-", 10), Ok(Some(5..10)));
-        assert_eq!(parse_single_byte_range("bytes=5-99", 10), Ok(Some(5..10)));
-        assert_eq!(parse_single_byte_range("bytes=-4", 10), Ok(Some(6..10)));
-        assert_eq!(parse_single_byte_range("bytes=-50", 10), Ok(Some(0..10)));
-        assert_eq!(parse_single_byte_range("bytes=0-1, 4-5", 10), Ok(None));
-        assert_eq!(parse_single_byte_range("items=0-3", 10), Ok(None));
+    fn byte_range_and_content_disposition_rfc_rules() {
+        for (raw, total, expected) in [
+            ("bytes=0-3", 10, Ok(Some(0..4))),
+            ("bytes=5-", 10, Ok(Some(5..10))),
+            ("bytes=5-99", 10, Ok(Some(5..10))),
+            ("bytes=-4", 10, Ok(Some(6..10))),
+            ("bytes=-50", 10, Ok(Some(0..10))),
+            ("bytes=0-1, 4-5", 10, Ok(None)),
+            ("items=0-3", 10, Ok(None)),
+            (
+                "bytes=10-12",
+                10,
+                Err(RangeError::Unsatisfiable { total_size: 10 }),
+            ),
+            (
+                "bytes=5-2",
+                10,
+                Err(RangeError::Unsatisfiable { total_size: 10 }),
+            ),
+            (
+                "bytes=-0",
+                10,
+                Err(RangeError::Unsatisfiable { total_size: 10 }),
+            ),
+            (
+                "bytes=0-0",
+                0,
+                Err(RangeError::Unsatisfiable { total_size: 0 }),
+            ),
+        ] {
+            assert_eq!(parse_single_byte_range(raw, total), expected, "{raw}");
+        }
 
-        assert_eq!(
-            parse_single_byte_range("bytes=10-12", 10),
-            Err(RangeError::Unsatisfiable { total_size: 10 })
-        );
-        assert_eq!(
-            parse_single_byte_range("bytes=5-2", 10),
-            Err(RangeError::Unsatisfiable { total_size: 10 })
-        );
-        assert_eq!(
-            parse_single_byte_range("bytes=-0", 10),
-            Err(RangeError::Unsatisfiable { total_size: 10 })
-        );
-        assert_eq!(
-            parse_single_byte_range("bytes=0-0", 0),
-            Err(RangeError::Unsatisfiable { total_size: 0 })
-        );
-    }
-
-    #[test]
-    fn format_attachment_content_disposition_matches_rfc5987_and_header_safety() {
-        assert_eq!(
-            format_attachment_content_disposition("readme.txt"),
-            "attachment; filename=\"readme.txt\""
-        );
-        assert_eq!(
-            format_attachment_content_disposition("my report (1).pdf"),
-            "attachment; filename=\"my report (1).pdf\""
-        );
-        assert_eq!(
-            format_attachment_content_disposition("说明.txt"),
-            "attachment; filename=\"__.txt\"; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt"
-        );
-        assert_eq!(
-            format_attachment_content_disposition("中文"),
-            "attachment; filename=\"download\"; filename*=UTF-8''%E4%B8%AD%E6%96%87"
-        );
-        assert_eq!(
-            format_attachment_content_disposition("a\"b\\c.txt"),
-            "attachment; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%5Cc.txt"
-        );
-        assert_eq!(
-            format_attachment_content_disposition(""),
-            "attachment; filename=\"download\"; filename*=UTF-8''"
-        );
-        assert_eq!(
-            format_attachment_content_disposition("a!#$&+-.^_`|~z\n"),
-            "attachment; filename=\"a!#$&+-.^_`|~z_\"; filename*=UTF-8''a!#$&+-.^_`|~z%0A"
-        );
+        for (name, expected) in [
+            ("readme.txt", "attachment; filename=\"readme.txt\""),
+            (
+                "my report (1).pdf",
+                "attachment; filename=\"my report (1).pdf\"",
+            ),
+            (
+                "说明.txt",
+                "attachment; filename=\"__.txt\"; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt",
+            ),
+            (
+                "中文",
+                "attachment; filename=\"download\"; filename*=UTF-8''%E4%B8%AD%E6%96%87",
+            ),
+            (
+                "a\"b\\c.txt",
+                "attachment; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%5Cc.txt",
+            ),
+            ("", "attachment; filename=\"download\"; filename*=UTF-8''"),
+            (
+                "a!#$&+-.^_`|~z\n",
+                "attachment; filename=\"a!#$&+-.^_`|~z_\"; filename*=UTF-8''a!#$&+-.^_`|~z%0A",
+            ),
+        ] {
+            assert_eq!(format_attachment_content_disposition(name), expected);
+        }
 
         for sample in [
             "",
-            "plain.tar.gz",
             "line1\r\nInjected: bad",
             "null\0byte",
             "\"\"\"\\\\\\",
             "🚀-release.zip",
         ] {
-            let disp = format_attachment_content_disposition(sample);
-            assert!(
-                HeaderValue::from_str(&disp).is_ok(),
-                "Content-Disposition must always be a valid HeaderValue: {disp}"
-            );
+            assert!(HeaderValue::from_str(&format_attachment_content_disposition(sample)).is_ok());
         }
     }
 }

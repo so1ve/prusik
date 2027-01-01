@@ -130,6 +130,7 @@ pub fn verify_ssh_gateway_token(
     if secret.is_empty() {
         return Err(SshGatewayAuthError::EmptySecret);
     }
+
     let token = header_value
         .trim()
         .strip_prefix(SSH_GATEWAY_AUTH_SCHEME)
@@ -159,6 +160,7 @@ pub fn verify_ssh_gateway_token(
     if exp.saturating_add(SSH_GATEWAY_CLOCK_SKEW_SECS) < now_unix_secs {
         return Err(SshGatewayAuthError::Expired);
     }
+
     if exp > now_unix_secs.saturating_add(SSH_GATEWAY_MAX_FUTURE_SECS) {
         return Err(SshGatewayAuthError::TooFarInFuture);
     }
@@ -171,55 +173,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_and_verify_transfer_and_repo_access_tokens() {
-        let secret = "super-secret-gateway-hmac-key";
-        let now = 1_700_000_000;
-        let sub = AccountDid::new("did:plc:alice").unwrap();
-
-        let transfer = SshGatewayClaims::Transfer {
-            sub: sub.clone(),
-            exp: now + SSH_TRANSFER_TOKEN_TTL_SECS,
-        };
-        let transfer_json: serde_json::Value = serde_json::to_value(&transfer).unwrap();
-        assert_eq!(
-            transfer_json,
-            serde_json::json!({
-                "kind": "transfer",
-                "sub": "did:plc:alice",
-                "exp": now + SSH_TRANSFER_TOKEN_TTL_SECS,
-            })
-        );
-
-        let transfer_hdr = sign_ssh_gateway_token(secret, &transfer);
-        assert!(is_ssh_gateway_auth_header(&transfer_hdr));
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &transfer_hdr, now),
-            Ok(transfer)
-        );
-
-        let repo_access = SshGatewayClaims::RepoAccess {
-            exp: now + SSH_REPO_ACCESS_TOKEN_TTL_SECS,
-        };
-        let repo_access_json: serde_json::Value = serde_json::to_value(&repo_access).unwrap();
-        assert_eq!(
-            repo_access_json,
-            serde_json::json!({
-                "kind": "repo-access",
-                "exp": now + SSH_REPO_ACCESS_TOKEN_TTL_SECS,
-            })
-        );
-        let access_hdr = sign_ssh_gateway_token(secret, &repo_access);
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &access_hdr, now),
-            Ok(repo_access)
-        );
-    }
-
-    #[test]
-    fn verify_rejects_bad_sig_wrong_secret_expiry_far_future_and_malformed_headers() {
+    fn sign_verify_and_rejection_boundaries() {
         let secret = "gateway-secret-1";
         let now = 1_700_000_000;
         let sub = AccountDid::new("did:plc:alice").unwrap();
+
+        for (claims, expected_json) in [
+            (
+                SshGatewayClaims::Transfer {
+                    sub: sub.clone(),
+                    exp: now + SSH_TRANSFER_TOKEN_TTL_SECS,
+                },
+                serde_json::json!({ "kind": "transfer", "sub": "did:plc:alice", "exp": now + SSH_TRANSFER_TOKEN_TTL_SECS }),
+            ),
+            (
+                SshGatewayClaims::RepoAccess {
+                    exp: now + SSH_REPO_ACCESS_TOKEN_TTL_SECS,
+                },
+                serde_json::json!({ "kind": "repo-access", "exp": now + SSH_REPO_ACCESS_TOKEN_TTL_SECS }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&claims).unwrap(), expected_json);
+            let hdr = sign_ssh_gateway_token(secret, &claims);
+            assert!(is_ssh_gateway_auth_header(&hdr));
+            assert_eq!(verify_ssh_gateway_token(secret, &hdr, now), Ok(claims));
+        }
 
         let valid = sign_ssh_gateway_token(
             secret,
@@ -228,72 +206,68 @@ mod tests {
                 exp: now + 300,
             },
         );
-
-        assert_eq!(
-            verify_ssh_gateway_token("other-secret", &valid, now),
-            Err(SshGatewayAuthError::InvalidSignature)
-        );
-        assert_eq!(
-            verify_ssh_gateway_token("", &valid, now),
-            Err(SshGatewayAuthError::EmptySecret)
-        );
-
         let (prefix_payload, mac) = valid.rsplit_once('.').unwrap();
-        let tampered_mac = format!("{prefix_payload}.{}", "A".repeat(mac.len()));
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &tampered_mac, now),
-            Err(SshGatewayAuthError::InvalidSignature)
-        );
-
+        let tampered = format!("{prefix_payload}.{}", "A".repeat(mac.len()));
         let extra_dot = format!("{valid}.extra");
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &extra_dot, now),
-            Err(SshGatewayAuthError::MalformedHeader)
-        );
-
-        assert_eq!(
-            verify_ssh_gateway_token(secret, "Bearer some.jwt.token", now),
-            Err(SshGatewayAuthError::MalformedHeader)
-        );
-
-        let boundary_ok = sign_ssh_gateway_token(
-            secret,
-            &SshGatewayClaims::RepoAccess {
-                exp: now - SSH_GATEWAY_CLOCK_SKEW_SECS,
-            },
-        );
-        assert!(verify_ssh_gateway_token(secret, &boundary_ok, now).is_ok());
-
         let expired = sign_ssh_gateway_token(
             secret,
             &SshGatewayClaims::RepoAccess {
                 exp: now - SSH_GATEWAY_CLOCK_SKEW_SECS - 1,
             },
         );
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &expired, now),
-            Err(SshGatewayAuthError::Expired)
-        );
-
-        let max_future_ok = sign_ssh_gateway_token(
-            secret,
-            &SshGatewayClaims::Transfer {
-                sub: sub.clone(),
-                exp: now + SSH_GATEWAY_MAX_FUTURE_SECS,
-            },
-        );
-        assert!(verify_ssh_gateway_token(secret, &max_future_ok, now).is_ok());
-
         let too_far = sign_ssh_gateway_token(
             secret,
             &SshGatewayClaims::Transfer {
-                sub,
+                sub: sub.clone(),
                 exp: now + SSH_GATEWAY_MAX_FUTURE_SECS + 1,
             },
         );
-        assert_eq!(
-            verify_ssh_gateway_token(secret, &too_far, now),
-            Err(SshGatewayAuthError::TooFarInFuture)
-        );
+
+        for (sec, hdr, expected) in [
+            (
+                "other-secret",
+                valid.as_str(),
+                SshGatewayAuthError::InvalidSignature,
+            ),
+            ("", valid.as_str(), SshGatewayAuthError::EmptySecret),
+            (
+                secret,
+                tampered.as_str(),
+                SshGatewayAuthError::InvalidSignature,
+            ),
+            (
+                secret,
+                extra_dot.as_str(),
+                SshGatewayAuthError::MalformedHeader,
+            ),
+            (
+                secret,
+                "Bearer some.jwt.token",
+                SshGatewayAuthError::MalformedHeader,
+            ),
+            (secret, expired.as_str(), SshGatewayAuthError::Expired),
+            (
+                secret,
+                too_far.as_str(),
+                SshGatewayAuthError::TooFarInFuture,
+            ),
+        ] {
+            assert_eq!(verify_ssh_gateway_token(sec, hdr, now), Err(expected));
+        }
+
+        for claims in [
+            SshGatewayClaims::RepoAccess {
+                exp: now - SSH_GATEWAY_CLOCK_SKEW_SECS,
+            },
+            SshGatewayClaims::Transfer {
+                sub,
+                exp: now + SSH_GATEWAY_MAX_FUTURE_SECS,
+            },
+        ] {
+            assert!(
+                verify_ssh_gateway_token(secret, &sign_ssh_gateway_token(secret, &claims), now)
+                    .is_ok()
+            );
+        }
     }
 }

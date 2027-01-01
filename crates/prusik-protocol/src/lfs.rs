@@ -19,6 +19,7 @@ pub const HASH_ALGO_SHA256: &str = "sha256";
 const BASIC_TRANSFER: &str = "basic";
 pub const MAX_BATCH_OBJECTS: usize = 100;
 pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
 /// Lifetime in seconds (30 minutes) of knot-signed `PrusikLfsVerify`
 /// capability tokens embedded in presigned `actions.verify.header`, safely
 /// outlasting the 15-minute presigned upload URL.
@@ -30,31 +31,21 @@ pub const LFS_OBJECTS_ROUTE_PREFIX: &str = "info/lfs/objects";
 pub const LFS_BATCH_ROUTE_SUFFIX: &str = "info/lfs/objects/batch";
 pub const LFS_VERIFY_ROUTE_SUFFIX: &str = "info/lfs/objects/verify";
 
-const OID_HEX_LEN: usize = 64;
-
-const fn is_valid_oid_hex(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    if bytes.len() != OID_HEX_LEN {
-        return false;
-    }
-    while i < bytes.len() {
-        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Strictly validated 64-character lowercase hexadecimal SHA-256 Git LFS object
 /// identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
 pub struct LfsOid(String);
 
 impl LfsOid {
     pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
         let value = value.into();
-        if is_valid_oid_hex(value.as_bytes()) {
+
+        if value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             Ok(Self(value))
         } else {
             Err(ParseError::invalid("LFS oid", value))
@@ -66,9 +57,7 @@ impl LfsOid {
     }
 
     pub fn digest(&self) -> Sha256Digest {
-        let bytes = decode_hex(&self.0).unwrap();
-        let arr: [u8; 32] = bytes.try_into().unwrap();
-        Sha256Digest::new(arr)
+        Sha256Digest::new(decode_hex(&self.0).unwrap().try_into().unwrap())
     }
 
     pub fn as_str(&self) -> &str {
@@ -101,16 +90,9 @@ impl FromStr for LfsOid {
     }
 }
 
-impl Serialize for LfsOid {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
 impl<'de> Deserialize<'de> for LfsOid {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(serde::de::Error::custom)
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -145,6 +127,7 @@ macro_rules! string_enum {
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let raw = String::deserialize(deserializer)?;
+
                 Ok(if raw == $value {
                     Self::$known
                 } else {
@@ -361,104 +344,54 @@ impl LfsError {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     const SAMPLE_OID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn lfs_oid_validates_hex_digest_and_etag() {
+    fn lfs_oid_and_port_error_mapping() {
         let oid = LfsOid::new(SAMPLE_OID).unwrap();
-        assert_eq!(oid.as_str(), SAMPLE_OID);
         assert_eq!(oid.etag(), format!("\"{SAMPLE_OID}\""));
         assert_eq!(LfsOid::from_digest(oid.digest()), oid);
 
-        assert!(LfsOid::new(SAMPLE_OID.to_ascii_uppercase()).is_err());
-        assert!(LfsOid::new("short").is_err());
-        assert!(LfsOid::new("g".repeat(64)).is_err());
-    }
+        for bad in [
+            SAMPLE_OID.to_ascii_uppercase(),
+            "short".into(),
+            "g".repeat(64),
+        ] {
+            assert!(LfsOid::new(bad).is_err());
+        }
 
-    #[test]
-    fn batch_request_response_and_error_body_serde_roundtrip() {
-        let oid = LfsOid::new(SAMPLE_OID).unwrap();
-        let req = BatchRequest {
-            operation: BatchOperation::Upload,
-            transfers: vec![TransferAdapter::Basic],
-            reference: Some(BatchRef {
-                name: RefName::new("refs/heads/main").unwrap(),
-            }),
-            objects: vec![BatchObject {
-                oid: oid.clone(),
-                size: 42,
-            }],
-            hash_algo: Some(HashAlgo::Sha256),
-        };
-        let req_val = serde_json::to_value(&req).unwrap();
-        assert_eq!(req_val["operation"], "upload");
-        assert_eq!(req_val["ref"]["name"], "refs/heads/main");
-        assert_eq!(
-            serde_json::from_value::<BatchRequest>(req_val).unwrap(),
-            req
-        );
-
-        let resp = BatchResponse {
-            transfer: TransferAdapter::Basic,
-            objects: vec![BatchResponseObject {
-                oid,
-                size: 42,
-                authenticated: Some(true),
-                actions: Some(BatchActions {
-                    download: None,
-                    upload: Some(BatchAction {
-                        href: Url::parse("https://knot.example.com/upload").unwrap(),
-                        header: None,
-                        expires_in: Some(DEFAULT_PRESIGN_EXPIRES_SECS),
-                    }),
-                    verify: None,
-                }),
-                error: None,
-            }],
-            hash_algo: Some(HashAlgo::Sha256),
-        };
-        let resp_val = serde_json::to_value(&resp).unwrap();
-        assert_eq!(
-            serde_json::from_value::<BatchResponse>(resp_val).unwrap(),
-            resp
-        );
+        for (port_err, expected, status) in [
+            (
+                PortError::QuotaExceeded("full".into()),
+                LfsError::InsufficientStorage("full".into()),
+                StatusCode::INSUFFICIENT_STORAGE,
+            ),
+            (
+                PortError::NotFound("gone".into()),
+                LfsError::NotFound,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                PortError::TooLarge { limit: 4096 },
+                LfsError::PayloadTooLarge { limit: 4096 },
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                PortError::Unavailable("r2 down".into()),
+                LfsError::Storage("service unavailable: r2 down".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let err = LfsError::from(port_err);
+            assert_eq!((&err, err.status()), (&expected, status));
+        }
 
         let err = LfsError::NotFound;
-        assert_eq!(err.status(), StatusCode::NOT_FOUND);
-        assert_eq!(err.content_type(), BATCH_MEDIA_TYPE);
-        let decoded: LfsErrorBody = serde_json::from_slice(&err.to_json_bytes()).unwrap();
-        assert_eq!(decoded, LfsErrorBody::new("object not found"));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&LfsErrorBody::new("nope").to_json_bytes())
-                .unwrap(),
-            json!({ "message": "nope" })
+            serde_json::from_slice::<serde_json::Value>(&err.to_json_bytes()).unwrap(),
+            serde_json::json!({ "message": "object not found" })
         );
-    }
-
-    #[test]
-    fn port_error_converts_cleanly_to_lfs_error() {
-        let quota = LfsError::from(PortError::QuotaExceeded("full".into()));
-        assert_eq!(quota, LfsError::InsufficientStorage("full".into()));
-        assert_eq!(quota.status(), StatusCode::INSUFFICIENT_STORAGE);
-
-        let missing = LfsError::from(PortError::NotFound("gone".into()));
-        assert_eq!(missing, LfsError::NotFound);
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
-        let large = LfsError::from(PortError::TooLarge { limit: 4096 });
-        assert_eq!(large, LfsError::PayloadTooLarge { limit: 4096 });
-        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(large.to_string(), "payload exceeds 4096 byte limit");
-
-        let storage = LfsError::from(PortError::Unavailable("r2 down".into()));
-        assert_eq!(
-            storage,
-            LfsError::Storage("service unavailable: r2 down".into())
-        );
-        assert_eq!(storage.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

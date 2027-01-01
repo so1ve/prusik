@@ -49,6 +49,16 @@ struct WireErrorInner {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireError(Box<WireErrorInner>);
 
+macro_rules! wire_error_ctors {
+    ($($fn_name:ident => ($status:ident, $code:literal)),+ $(,)?) => {
+        $(
+            pub fn $fn_name(message: impl Into<String>) -> Self {
+                Self::named(StatusCode::$status, $code, message)
+            }
+        )+
+    };
+}
+
 impl WireError {
     pub fn named(
         status: StatusCode,
@@ -88,61 +98,28 @@ impl WireError {
         matches!(self.0.detail, Some(WireErrorDetail::InvalidSwap { .. }))
     }
 
-    pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "InvalidRequest", message)
-    }
-
-    pub fn auth_required(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::UNAUTHORIZED, "AuthenticationRequired", message)
-    }
-
-    pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::FORBIDDEN, "Forbidden", message)
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::NOT_FOUND, "NotFound", message)
-    }
-
-    pub fn repo_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::NOT_FOUND, "RepoNotFound", message)
-    }
-
-    pub fn space_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "SpaceNotFound", message)
-    }
-
-    pub fn since_too_old(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "SinceTooOld", message)
-    }
-
-    pub fn quota_exceeded(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::INSUFFICIENT_STORAGE, "QuotaExceeded", message)
-    }
-
-    pub fn reservation_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "ReservationNotFound", message)
-    }
-
-    pub fn invite_not_found(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "InviteNotFound", message)
-    }
-
-    pub fn invalid_grant(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_REQUEST, "InvalidGrant", message)
-    }
-
-    pub fn blocked(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::FORBIDDEN, "Blocked", message)
-    }
-
-    pub fn handover_conflict(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::CONFLICT, "HandoverConflict", message)
-    }
-
-    pub fn conflict(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::CONFLICT, "Conflict", message)
-    }
+    wire_error_ctors!(
+        invalid_request => (BAD_REQUEST, "InvalidRequest"),
+        auth_required => (UNAUTHORIZED, "AuthenticationRequired"),
+        forbidden => (FORBIDDEN, "Forbidden"),
+        not_found => (NOT_FOUND, "NotFound"),
+        repo_not_found => (NOT_FOUND, "RepoNotFound"),
+        space_not_found => (BAD_REQUEST, "SpaceNotFound"),
+        since_too_old => (BAD_REQUEST, "SinceTooOld"),
+        quota_exceeded => (INSUFFICIENT_STORAGE, "QuotaExceeded"),
+        reservation_not_found => (BAD_REQUEST, "ReservationNotFound"),
+        invite_not_found => (BAD_REQUEST, "InviteNotFound"),
+        invalid_grant => (BAD_REQUEST, "InvalidGrant"),
+        blocked => (FORBIDDEN, "Blocked"),
+        handover_conflict => (CONFLICT, "HandoverConflict"),
+        conflict => (CONFLICT, "Conflict"),
+        request_too_large => (PAYLOAD_TOO_LARGE, "RequestTooLarge"),
+        archive_too_large => (PAYLOAD_TOO_LARGE, "ArchiveTooLarge"),
+        upstream_unavailable => (SERVICE_UNAVAILABLE, "UpstreamUnavailable"),
+        overloaded => (SERVICE_UNAVAILABLE, "Overloaded"),
+        bad_gateway => (BAD_GATEWAY, "UpstreamFailure"),
+        internal => (INTERNAL_SERVER_ERROR, "InternalError"),
+    );
 
     pub fn invalid_swap(
         uri: impl Into<String>,
@@ -156,34 +133,6 @@ impl WireError {
         });
 
         err
-    }
-
-    pub fn request_too_large(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::PAYLOAD_TOO_LARGE, "RequestTooLarge", message)
-    }
-
-    pub fn archive_too_large(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::PAYLOAD_TOO_LARGE, "ArchiveTooLarge", message)
-    }
-
-    pub fn upstream_unavailable(message: impl Into<String>) -> Self {
-        Self::named(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UpstreamUnavailable",
-            message,
-        )
-    }
-
-    pub fn overloaded(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::SERVICE_UNAVAILABLE, "Overloaded", message)
-    }
-
-    pub fn bad_gateway(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::BAD_GATEWAY, "UpstreamFailure", message)
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::named(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", message)
     }
 
     pub fn with_retry_after(mut self, secs: u64) -> Self {
@@ -207,6 +156,7 @@ impl Serialize for WireError {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("error", self.0.error.as_ref())?;
         map.serialize_entry("message", &self.0.message)?;
+
         if let Some(WireErrorDetail::InvalidSwap { uri, cid }) = &self.0.detail {
             map.serialize_entry("uri", uri)?;
             map.serialize_entry("cid", &cid.to_string())?;
@@ -243,6 +193,7 @@ mod tests {
         assert_eq!(err.message(), "repository not found");
         assert_eq!(err.retry_after_secs(), Some(30));
         assert_eq!(err.detail(), None);
+
         let value: serde_json::Value = serde_json::from_slice(&err.to_json_bytes()).unwrap();
         assert_eq!(
             value,
@@ -264,6 +215,7 @@ mod tests {
                 cid,
             })
         );
+
         let swap_json: serde_json::Value = serde_json::from_slice(&swap.to_json_bytes()).unwrap();
         assert_eq!(
             swap_json,

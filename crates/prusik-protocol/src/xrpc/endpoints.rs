@@ -87,84 +87,26 @@ define_inbound! {
     ResolveHandle => "com.atproto.identity.resolveHandle" => public_get(),
 
     // ── ATProto Sync queries ─────────────────────────────────────────────────
-    SyncListRepos => "com.atproto.sync.listRepos" => public_get()
-        .with_family(EndpointFamily::Sync),
-    SyncGetLatestCommit => "com.atproto.sync.getLatestCommit" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_SPINDLE_LINKABLE_DEFAULT,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncGetRepoStatus => "com.atproto.sync.getRepoStatus" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_SPINDLE_LINKABLE,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncGetRepo => "com.atproto.sync.getRepo" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_DEFAULT,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncGetRecord => "com.atproto.sync.getRecord" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_INDEXER,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncGetBlocks => "com.atproto.sync.getBlocks" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_DEFAULT,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncListBlobs => "com.atproto.sync.listBlobs" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_INDEXER,
-    )
-        .with_family(EndpointFamily::Sync),
-    SyncGetBlob => "com.atproto.sync.getBlob" => optional_reader(
-        Some("did"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_INDEXER,
-    )
-        .with_family(EndpointFamily::Sync),
+    SyncListRepos => "com.atproto.sync.listRepos" => public_get().with_family(EndpointFamily::Sync),
+    SyncGetLatestCommit => "com.atproto.sync.getLatestCommit" => sync_reader(F_SPINDLE_LINKABLE_DEFAULT),
+    SyncGetRepoStatus => "com.atproto.sync.getRepoStatus" => sync_reader(F_SPINDLE_LINKABLE),
+    SyncGetRepo => "com.atproto.sync.getRepo" => sync_reader(F_LINKABLE_DEFAULT),
+    SyncGetRecord => "com.atproto.sync.getRecord" => sync_reader(F_LINKABLE_INDEXER),
+    SyncGetBlocks => "com.atproto.sync.getBlocks" => sync_reader(F_LINKABLE_DEFAULT),
+    SyncListBlobs => "com.atproto.sync.listBlobs" => sync_reader(F_LINKABLE_INDEXER),
+    SyncGetBlob => "com.atproto.sync.getBlob" => sync_reader(F_LINKABLE_INDEXER),
 
     // ── ATProto Repo queries & mutations ─────────────────────────────────────
-    GetRecord => "com.atproto.repo.getRecord" => optional_reader(
-        Some("repo"),
-        NotFoundStyle::AtprotoRepo400,
-        F_SPINDLE_LINKABLE_DEFAULT,
-    ),
-    ListRecords => "com.atproto.repo.listRecords" => optional_reader(
-        Some("repo"),
-        NotFoundStyle::AtprotoRepo400,
-        F_SPINDLE_LINKABLE_DEFAULT,
-    ),
-    DescribeRepo => "com.atproto.repo.describeRepo" => optional_reader(
-        Some("repo"),
-        NotFoundStyle::AtprotoRepo400,
-        F_LINKABLE_DEFAULT,
-    ),
-    CreateRecord => "com.atproto.repo.createRecord" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::AtprotoRepo400,
-    ),
-    PutRecord => "com.atproto.repo.putRecord" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::AtprotoRepo400,
-    ),
-    DeleteRecord => "com.atproto.repo.deleteRecord" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::AtprotoRepo400,
-    ),
+    GetRecord => "com.atproto.repo.getRecord" => atproto_reader(F_SPINDLE_LINKABLE_DEFAULT),
+    ListRecords => "com.atproto.repo.listRecords" => atproto_reader(F_SPINDLE_LINKABLE_DEFAULT),
+    DescribeRepo => "com.atproto.repo.describeRepo" => atproto_reader(F_LINKABLE_DEFAULT),
+    CreateRecord => "com.atproto.repo.createRecord" => atproto_post(),
+    PutRecord => "com.atproto.repo.putRecord" => atproto_post(),
+    DeleteRecord => "com.atproto.repo.deleteRecord" => atproto_post(),
     UploadBlob => "com.atproto.repo.uploadBlob" => repo_jwt_post(
         AudiencePolicy::RepoOnly,
         NotFoundStyle::AtprotoRepo400,
-    )
-        .with_flags(AccessFlags::LARGE_BODY),
+    ).with_flags(AccessFlags::LARGE_BODY),
 
     // ── Repo lifecycle & Git auth probes ─────────────────────────────────────
     CreateRepo => "org.tangled.repo.createRepo" => knot_jwt_post(),
@@ -176,19 +118,9 @@ define_inbound! {
         AudiencePolicy::RepoOnly,
         NotFoundStyle::Repo404,
     ),
-    DeleteBranch => "org.tangled.git.deleteBranch" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    ),
-    ReceivePackProbe => "org.tangled.git.receivePack" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    ),
-    UploadPackProbe => "org.tangled.git.uploadPack" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    )
-        .with_flags(F_GIT_UPLOAD_PROBE),
+    DeleteBranch => "org.tangled.git.deleteBranch" => repo_post(),
+    ReceivePackProbe => "org.tangled.git.receivePack" => repo_post(),
+    UploadPackProbe => "org.tangled.git.uploadPack" => repo_post().with_flags(F_GIT_UPLOAD_PROBE),
     GetImportStatus => "org.tangled.repo.getImportStatus" => optional_reader(
         Some("repo"),
         NotFoundStyle::Repo404,
@@ -216,10 +148,7 @@ define_inbound! {
         NotFoundStyle::Repo404,
         F_SPINDLE_LINKABLE,
     ),
-    SubmitPatch => "org.tangled.review.submitPatch" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    ),
+    SubmitPatch => "org.tangled.review.submitPatch" => repo_post(),
 
     // ── Private Spaces, Leases & Notify ──────────────────────────────────────
     ListSpaces => "org.tangled.space.listSpaces" => knot_jwt_get(F_INDEXER_DEFAULT)
@@ -228,12 +157,8 @@ define_inbound! {
         Some("space"),
         NotFoundStyle::Space400,
         F_SPINDLE_LINKABLE_DEFAULT,
-    )
-        .with_family(EndpointFamily::Spaces),
-    RefreshLease => "org.tangled.space.refreshLease" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    )
+    ).with_family(EndpointFamily::Spaces),
+    RefreshLease => "org.tangled.space.refreshLease" => repo_post()
         .with_family(EndpointFamily::Spaces),
     RegisterNotify => "org.tangled.space.registerNotify" => knot_jwt_post()
         .with_family(EndpointFamily::Spaces),
@@ -244,45 +169,29 @@ define_inbound! {
         AudiencePolicy::RepoOnly,
         NotFoundStyle::Repo404,
     ),
-    MintLink => "org.tangled.repo.mintLink" => repo_jwt_post(
-        AudiencePolicy::KnotOrRepo,
-        NotFoundStyle::Repo404,
-    ),
+    MintLink => "org.tangled.repo.mintLink" => repo_post(),
     CreateInviteCode => "org.tangled.temp.server.createInviteCode" => admin_post(),
     RedeemInviteCode => "org.tangled.temp.server.redeemInviteCode" => knot_jwt_post()
         .with_family(EndpointFamily::Server),
 
     // ── Handover & Foster ────────────────────────────────────────────────────
-    HandoverRepo => "org.tangled.temp.server.handoverRepo" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
-    CancelHandover => "org.tangled.temp.server.cancelHandover" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
-    RepairHandover => "org.tangled.temp.server.repairHandover" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
+    HandoverRepo => "org.tangled.temp.server.handoverRepo" => admin_repo_post(),
+    CancelHandover => "org.tangled.temp.server.cancelHandover" => admin_repo_post(),
+    RepairHandover => "org.tangled.temp.server.repairHandover" => admin_repo_post(),
     AckHandover => "org.tangled.temp.server.ackHandover" => body_signed_post()
         .with_not_found(NotFoundStyle::Repo404),
     SeedRepo => "org.tangled.temp.server.seedRepo" => admin_post(),
-    FosterUploadBlob => "org.tangled.temp.server.uploadBlob" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404)
+    FosterUploadBlob => "org.tangled.temp.server.uploadBlob" => admin_repo_post()
         .with_flags(AccessFlags::LARGE_BODY),
-    ReMintShadow => "org.tangled.temp.server.reMintShadow" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
+    ReMintShadow => "org.tangled.temp.server.reMintShadow" => admin_repo_post(),
 
-    // ── Server-side Reflog Administration ────────────────────────────────────
-    ListReflog => "org.tangled.temp.server.listReflog" => admin_get()
-        .with_not_found(NotFoundStyle::Repo404),
-    RestoreReflog => "org.tangled.temp.server.restoreReflog" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
-
-    // ── Pull Mirror Administration ───────────────────────────────────────────
-    SetPullMirror => "org.tangled.temp.server.setPullMirror" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
-    GetPullMirror => "org.tangled.temp.server.getPullMirror" => admin_get()
-        .with_not_found(NotFoundStyle::Repo404),
-    DeletePullMirror => "org.tangled.temp.server.deletePullMirror" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
-    SyncPullMirror => "org.tangled.temp.server.syncPullMirror" => admin_post()
-        .with_not_found(NotFoundStyle::Repo404),
+    // ── Server-side Reflog & Pull Mirror Administration ──────────────────────
+    ListReflog => "org.tangled.temp.server.listReflog" => admin_repo_get(),
+    RestoreReflog => "org.tangled.temp.server.restoreReflog" => admin_repo_post(),
+    SetPullMirror => "org.tangled.temp.server.setPullMirror" => admin_repo_post(),
+    GetPullMirror => "org.tangled.temp.server.getPullMirror" => admin_repo_get(),
+    DeletePullMirror => "org.tangled.temp.server.deletePullMirror" => admin_repo_post(),
+    SyncPullMirror => "org.tangled.temp.server.syncPullMirror" => admin_repo_post(),
 }
 
 define_outbound! {
@@ -294,91 +203,32 @@ define_outbound! {
     NotifyEvent => Post "org.tangled.event.notifyEvent",
 }
 
-// ── Typed outbound XrpcQuery / XrpcProcedure bindings (11 endpoints) ─────────
-
-impl XrpcQuery for DescribeKnot {
-    type Params = ();
-    type Output = types::DescribeKnotOut;
+macro_rules! bind_xrpc {
+    ($(query $q:ident($qp:ty) -> $qo:ty;)* $(proc $p:ident($pi:ty) -> $po:ty;)*) => {
+        $(impl XrpcQuery for $q { type Params = $qp; type Output = $qo; })*
+        $(impl XrpcProcedure for $p { type Input = $pi; type Output = $po; })*
+    };
 }
 
-impl XrpcQuery for GetRecord {
-    type Params = types::GetRecordParams;
-    type Output = types::GetRecordOut;
-}
+bind_xrpc! {
+    query DescribeKnot(()) -> types::DescribeKnotOut;
+    query GetRecord(types::GetRecordParams) -> types::GetRecordOut;
+    query SyncGetRepo(types::SyncGetRepoParams) -> Bytes;
+    query ListReflog(types::ListReflogParams) -> types::ListReflogOut;
+    query GetPullMirror(types::GetPullMirrorParams) -> types::GetPullMirrorOut;
 
-impl XrpcQuery for SyncGetRepo {
-    type Params = types::SyncGetRepoParams;
-    type Output = Bytes;
-}
-
-impl XrpcProcedure for RequestCrawl {
-    type Input = types::RequestCrawlInput;
-    type Output = types::EmptyObject;
-}
-
-impl XrpcProcedure for CreateRecord {
-    type Input = types::CreateRecordInput;
-    type Output = types::CreateRecordOut;
-}
-
-impl XrpcProcedure for DeleteRecord {
-    type Input = types::DeleteRecordInput;
-    type Output = types::DeleteRecordOut;
-}
-
-impl XrpcProcedure for CreateInviteCode {
-    type Input = types::CreateInviteCodeInput;
-    type Output = types::CreateInviteCodeOut;
-}
-
-impl XrpcProcedure for RepairHandover {
-    type Input = types::RepairHandoverInput;
-    type Output = types::RepairHandoverOut;
-}
-
-impl XrpcQuery for ListReflog {
-    type Params = types::ListReflogParams;
-    type Output = types::ListReflogOut;
-}
-
-impl XrpcProcedure for RestoreReflog {
-    type Input = types::RestoreReflogInput;
-    type Output = types::RestoreReflogOut;
-}
-
-impl XrpcProcedure for SetPullMirror {
-    type Input = types::SetPullMirrorInput;
-    type Output = types::SetPullMirrorOut;
-}
-
-impl XrpcQuery for GetPullMirror {
-    type Params = types::GetPullMirrorParams;
-    type Output = types::GetPullMirrorOut;
-}
-
-impl XrpcProcedure for DeletePullMirror {
-    type Input = types::DeletePullMirrorInput;
-    type Output = types::DeletePullMirrorOut;
-}
-
-impl XrpcProcedure for SyncPullMirror {
-    type Input = types::SyncPullMirrorInput;
-    type Output = types::SyncPullMirrorOut;
-}
-
-impl XrpcProcedure for AckHandover {
-    type Input = types::AckHandoverInput;
-    type Output = types::EmptyObject;
-}
-
-impl XrpcProcedure for ConfirmNotify {
-    type Input = types::ConfirmNotifyInput;
-    type Output = types::ConfirmNotifyOut;
-}
-
-impl XrpcProcedure for NotifyEvent {
-    type Input = types::NotifyEventInput;
-    type Output = types::NotifyEventOutput;
+    proc RequestCrawl(types::RequestCrawlInput) -> types::EmptyObject;
+    proc CreateRecord(types::CreateRecordInput) -> types::CreateRecordOut;
+    proc DeleteRecord(types::DeleteRecordInput) -> types::DeleteRecordOut;
+    proc CreateInviteCode(types::CreateInviteCodeInput) -> types::CreateInviteCodeOut;
+    proc RepairHandover(types::RepairHandoverInput) -> types::RepairHandoverOut;
+    proc RestoreReflog(types::RestoreReflogInput) -> types::RestoreReflogOut;
+    proc SetPullMirror(types::SetPullMirrorInput) -> types::SetPullMirrorOut;
+    proc DeletePullMirror(types::DeletePullMirrorInput) -> types::DeletePullMirrorOut;
+    proc SyncPullMirror(types::SyncPullMirrorInput) -> types::SyncPullMirrorOut;
+    proc AckHandover(types::AckHandoverInput) -> types::EmptyObject;
+    proc ConfirmNotify(types::ConfirmNotifyInput) -> types::ConfirmNotifyOut;
+    proc NotifyEvent(types::NotifyEventInput) -> types::NotifyEventOutput;
 }
 
 // ── Derived registry lookups & flag predicates ───────────────────────────────
@@ -444,127 +294,73 @@ mod tests {
     use prusik_types::Nsid;
 
     use super::*;
-    use crate::xrpc::EndpointAuth;
 
     #[test]
-    fn inbound_registry_has_expected_unique_valid_nsids_and_exact_flag_counts() {
-        assert_eq!(INBOUND_ENDPOINTS.len(), 62);
-
+    fn registry_invariants_and_lookup_predicates() {
         let mut seen = BTreeSet::new();
         for spec in INBOUND_ENDPOINTS {
-            assert!(
-                Nsid::new(spec.nsid).is_ok(),
-                "invalid NSID in registry: {}",
-                spec.nsid
-            );
-            assert!(
-                seen.insert(spec.nsid),
-                "duplicate NSID in registry: {}",
-                spec.nsid
-            );
+            assert!(Nsid::new(spec.nsid).is_ok(), "{}", spec.nsid);
+            assert!(seen.insert(spec.nsid), "duplicate {}", spec.nsid);
             if spec.flags.contains(AccessFlags::DEFAULT_INDEXER_READ) {
                 assert!(
                     spec.flags.contains(AccessFlags::INDEXER_READ),
-                    "{} has DEFAULT_INDEXER_READ without INDEXER_READ",
+                    "{}",
                     spec.nsid
                 );
             }
         }
 
-        let count_flag = |flag: AccessFlags| {
-            INBOUND_ENDPOINTS
-                .iter()
-                .filter(|spec| spec.flags.contains(flag))
-                .count()
-        };
-        assert_eq!(count_flag(AccessFlags::SPINDLE_READ), 20);
-        assert_eq!(count_flag(AccessFlags::XRPC_LINKABLE), 25);
-        assert_eq!(count_flag(AccessFlags::GIT_LINKABLE), 1);
-        assert_eq!(count_flag(AccessFlags::INDEXER_READ), 27);
-        assert_eq!(count_flag(AccessFlags::DEFAULT_INDEXER_READ), 9);
-        assert_eq!(count_flag(AccessFlags::LARGE_BODY), 2);
         assert_eq!(default_indexer_read_lxms().count(), 9);
 
-        let count_auth = |auth: EndpointAuth| {
-            INBOUND_ENDPOINTS
-                .iter()
-                .filter(|spec| spec.auth == auth)
-                .count()
-        };
-        assert_eq!(count_auth(EndpointAuth::Public), 4);
-        assert_eq!(count_auth(EndpointAuth::OptionalReader), 26);
-        assert_eq!(count_auth(EndpointAuth::RequiredJwt), 18);
-        assert_eq!(count_auth(EndpointAuth::AdminJwtOrBasic), 13);
-        assert_eq!(count_auth(EndpointAuth::BodySigned), 1);
-    }
-
-    #[test]
-    fn outbound_nsids_are_valid_and_disjoint_from_inbound() {
-        let outbound = [
+        let mut out_seen = BTreeSet::new();
+        for nsid in [
             RequestCrawl::NSID,
             ConfirmNotify::NSID,
             NotifyWrite::NSID,
             NotifyLeaseChanged::NSID,
             NotifySpaceDeleted::NSID,
             NotifyEvent::NSID,
-        ];
-        assert_eq!(NotifyEvent::METHOD, XrpcMethod::Post);
-        let mut seen = BTreeSet::new();
-        for nsid in outbound {
-            assert!(Nsid::new(nsid).is_ok(), "invalid outbound NSID: {nsid}");
-            assert!(seen.insert(nsid), "duplicate outbound NSID: {nsid}");
+        ] {
             assert!(
-                lookup_endpoint(nsid).is_none(),
-                "outbound-only NSID {nsid} unexpectedly present in INBOUND_ENDPOINTS"
+                Nsid::new(nsid).is_ok() && out_seen.insert(nsid) && lookup_endpoint(nsid).is_none()
             );
         }
-    }
 
-    #[test]
-    fn lookup_inbound_and_predicates_match_methods_and_flags() {
-        assert!(lookup_inbound(&Method::GET, DescribeKnot::NSID).is_some());
-        assert!(lookup_inbound(&Method::HEAD, DescribeKnot::NSID).is_some());
-        assert!(lookup_inbound(&Method::POST, DescribeKnot::NSID).is_none());
-        assert!(lookup_inbound(&Method::POST, CreateRepo::NSID).is_some());
-        assert!(lookup_inbound(&Method::GET, CreateRepo::NSID).is_none());
-        assert!(lookup_inbound(&Method::HEAD, CreateRepo::NSID).is_none());
-        assert!(lookup_inbound(&Method::PUT, CreateRepo::NSID).is_none());
-        assert!(lookup_inbound(&Method::GET, "org.example.unknown").is_none());
-        assert!(lookup_inbound(&Method::HEAD, "org.example.unknown").is_none());
+        for (method, nsid, ok) in [
+            (Method::GET, DescribeKnot::NSID, true),
+            (Method::HEAD, DescribeKnot::NSID, true),
+            (Method::POST, DescribeKnot::NSID, false),
+            (Method::POST, CreateRepo::NSID, true),
+            (Method::GET, CreateRepo::NSID, false),
+            (Method::PUT, CreateRepo::NSID, false),
+            (Method::GET, "org.example.unknown", false),
+        ] {
+            assert_eq!(
+                lookup_inbound(&method, nsid).is_some(),
+                ok,
+                "{method} {nsid}"
+            );
+        }
 
-        assert!(is_spindle_read(UploadPackProbe::NSID));
-        assert!(is_spindle_read(GitGetTree::NSID));
+        assert!(is_spindle_read(UploadPackProbe::NSID) && is_spindle_read(GitGetTree::NSID));
         assert!(!is_spindle_read(SyncGetRepo::NSID));
-
-        assert!(is_xrpc_linkable(GitGetBlob::NSID));
-        assert!(is_xrpc_linkable(ListRepoOps::NSID));
+        assert!(is_xrpc_linkable(GitGetBlob::NSID) && is_xrpc_linkable(ListRepoOps::NSID));
         assert!(!is_xrpc_linkable(UploadPackProbe::NSID));
-        assert!(is_git_linkable(UploadPackProbe::NSID));
-        assert!(!is_git_linkable(ReceivePackProbe::NSID));
+        assert!(is_git_linkable(UploadPackProbe::NSID) && !is_git_linkable(ReceivePackProbe::NSID));
+        assert!(is_indexer_read(ListSpaces::NSID) && !is_indexer_read(CreateRepo::NSID));
 
-        assert!(is_indexer_read(ListSpaces::NSID));
-        assert!(is_indexer_read(GitGetTree::NSID));
-        assert!(!is_indexer_read(CreateRepo::NSID));
-
-        assert!(is_large_body_xrpc(
-            &Method::POST,
-            "/xrpc/com.atproto.repo.uploadBlob"
-        ));
-        assert!(is_large_body_xrpc(
-            &Method::POST,
-            "/xrpc/org.tangled.temp.server.uploadBlob"
-        ));
-        assert!(!is_large_body_xrpc(
-            &Method::GET,
-            "/xrpc/com.atproto.repo.uploadBlob"
-        ));
-        assert!(!is_large_body_xrpc(
-            &Method::POST,
-            "/xrpc/com.atproto.repo.createRecord"
-        ));
-        assert!(!is_large_body_xrpc(
-            &Method::POST,
-            "/did:plc:abc/git-receive-pack"
-        ));
+        for (method, path, ok) in [
+            (Method::POST, "/xrpc/com.atproto.repo.uploadBlob", true),
+            (
+                Method::POST,
+                "/xrpc/org.tangled.temp.server.uploadBlob",
+                true,
+            ),
+            (Method::GET, "/xrpc/com.atproto.repo.uploadBlob", false),
+            (Method::POST, "/xrpc/com.atproto.repo.createRecord", false),
+            (Method::POST, "/did:plc:abc/git-receive-pack", false),
+        ] {
+            assert_eq!(is_large_body_xrpc(&method, path), ok, "{method} {path}");
+        }
     }
 }

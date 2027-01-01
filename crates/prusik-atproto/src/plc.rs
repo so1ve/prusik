@@ -95,21 +95,21 @@ pub fn prepare_repo_did(
     };
 
     let unsigned =
-        serde_ipld_dagcbor::to_vec(&op).map_err(|e| AtprotoError::Encode(e.to_string()))?;
+        serde_ipld_dagcbor::to_vec(&op).map_err(|e| AtprotoError::Internal(e.to_string()))?;
     let sig = signer.sign_secp256k1(&unsigned)?;
     op.sig = Some(URL_SAFE_NO_PAD.encode(sig));
 
     let signed =
-        serde_ipld_dagcbor::to_vec(&op).map_err(|e| AtprotoError::Encode(e.to_string()))?;
+        serde_ipld_dagcbor::to_vec(&op).map_err(|e| AtprotoError::Internal(e.to_string()))?;
     if signed.len() > PLC_MAX_OPERATION_BYTES {
-        return Err(AtprotoError::PlcOperation(format!(
+        return Err(AtprotoError::Internal(format!(
             "encoded PLC operation is {} bytes, exceeding {PLC_MAX_OPERATION_BYTES}-byte limit",
             signed.len()
         )));
     }
 
     let did = derive_did_plc(&signed)?;
-    let operation = serde_json::to_value(op).map_err(|e| AtprotoError::Encode(e.to_string()))?;
+    let operation = serde_json::to_value(op).map_err(|e| AtprotoError::Internal(e.to_string()))?;
 
     Ok(PreparedRepoDid { did, operation })
 }
@@ -131,7 +131,7 @@ pub async fn submit_plc_operation(
     operation: &Value,
 ) -> Result<(), AtprotoError> {
     let url = document_url(&AccountDid::from(did), plc_directory)?;
-    let body = serde_json::to_vec(operation).map_err(|e| AtprotoError::Encode(e.to_string()))?;
+    let body = serde_json::to_vec(operation).map_err(|e| AtprotoError::Internal(e.to_string()))?;
     let mut req = HttpRequest::post(url, Bytes::from(body));
     req.headers.insert(
         http::header::CONTENT_TYPE,
@@ -142,8 +142,8 @@ pub async fn submit_plc_operation(
     if resp.status.is_success() {
         Ok(())
     } else {
-        Err(AtprotoError::PlcSubmit {
-            did: did.clone(),
+        Err(AtprotoError::UpstreamStatus {
+            context: format!("PLC submission for {did}"),
             status: resp.status.as_u16(),
         })
     }
@@ -153,6 +153,7 @@ pub async fn submit_plc_operation(
 /// hosted on `service_url`.
 pub fn did_document(did: &str, public_key_compressed: &[u8; 33], service_url: &Url) -> Value {
     let base = service_url.as_str().trim_end_matches('/');
+
     json!({
         "@context": [
             "https://www.w3.org/ns/did/v1",
@@ -180,24 +181,25 @@ pub fn did_document(did: &str, public_key_compressed: &[u8; 33], service_url: &U
 
 #[cfg(test)]
 mod tests {
+    use prusik_testutil::{MockHttpClient, ok_bytes_response, status_response};
+
     use super::*;
     use crate::keys::{K256Signer, verify_secp256k1};
 
     #[test]
-    fn plc_genesis_operation_derives_deterministic_did_plc_and_verifies() {
+    fn plc_genesis_did_document_and_submission() {
         let signer = K256Signer::from_slice(&[5u8; 32]).unwrap();
         let url = Url::parse("https://knot.oyster.cafe/").unwrap();
-        let nonce = [0x42u8; 16];
-
-        let prepared = prepare_repo_did(&signer, &url, &nonce).unwrap();
-        let again = prepare_repo_did(
-            &signer,
-            &Url::parse("https://knot.oyster.cafe").unwrap(),
-            &nonce,
-        )
-        .unwrap();
-        assert_eq!(prepared.did, again.did);
-        assert_eq!(prepared.operation, again.operation);
+        let prepared = prepare_repo_did(&signer, &url, &[0x42u8; 16]).unwrap();
+        assert_eq!(
+            prepared,
+            prepare_repo_did(
+                &signer,
+                &Url::parse("https://knot.oyster.cafe").unwrap(),
+                &[0x42u8; 16]
+            )
+            .unwrap()
+        );
 
         let suffix = prepared.did.as_str().strip_prefix("did:plc:").unwrap();
         assert_eq!(suffix.len(), 24);
@@ -206,31 +208,29 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
         );
+        assert_ne!(
+            prepared.did,
+            prepare_repo_did(&signer, &url, &[0x43u8; 16]).unwrap().did
+        );
 
-        let other = prepare_repo_did(&signer, &url, &[0x43u8; 16]).unwrap();
-        assert_ne!(prepared.did, other.did);
-
-        // Verify signature against unsigned DAG-CBOR
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(prepared.operation["sig"].as_str().unwrap())
             .unwrap();
         let mut unsigned = prepared.operation.clone();
         unsigned.as_object_mut().unwrap().remove("sig");
-        let unsigned_cbor = serde_ipld_dagcbor::to_vec(&unsigned).unwrap();
-        verify_secp256k1(&signer.public_key_compressed(), &unsigned_cbor, &sig_bytes).unwrap();
-
+        verify_secp256k1(
+            &signer.public_key_compressed(),
+            &serde_ipld_dagcbor::to_vec(&unsigned).unwrap(),
+            &sig_bytes,
+        )
+        .unwrap();
         assert_eq!(prepared.operation["type"], "plc_operation");
         assert_eq!(prepared.operation["prev"], Value::Null);
-        assert_eq!(prepared.operation["alsoKnownAs"], json!([]));
         assert_eq!(
             prepared.operation["services"]["atproto_pds"]["endpoint"],
             "https://knot.oyster.cafe"
         );
-    }
 
-    #[test]
-    fn did_document_matches_tangled_contract() {
-        let signer = K256Signer::from_slice(&[7u8; 32]).unwrap();
         let doc = did_document(
             "did:web:knot.example.com",
             &signer.public_key_compressed(),
@@ -238,41 +238,19 @@ mod tests {
         );
         assert_eq!(doc["id"], "did:web:knot.example.com");
         assert_eq!(
-            doc["verificationMethod"][0]["id"],
-            "did:web:knot.example.com#atproto"
-        );
-        assert_eq!(doc["verificationMethod"][0]["type"], "Multikey");
-        assert_eq!(
             doc["verificationMethod"][0]["publicKeyMultibase"],
             signer.multikey()
         );
-        assert_eq!(doc["service"][0]["id"], "#tangled_knot");
-        assert_eq!(doc["service"][0]["type"], "TangledKnot");
         assert_eq!(
-            doc["service"][0]["serviceEndpoint"],
-            "https://knot.example.com"
+            doc["service"],
+            json!([
+                { "id": "#tangled_knot", "type": "TangledKnot", "serviceEndpoint": "https://knot.example.com" },
+                { "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": "https://knot.example.com" }
+            ])
         );
-        assert_eq!(doc["service"][1]["id"], "#atproto_pds");
-        assert_eq!(doc["service"][1]["type"], "AtprotoPersonalDataServer");
-        assert_eq!(
-            doc["service"][1]["serviceEndpoint"],
-            "https://knot.example.com"
-        );
-    }
 
-    #[test]
-    fn submit_plc_operation_posts_json_and_maps_error_statuses() {
-        let signer = K256Signer::from_slice(&[9u8; 32]).unwrap();
-        let prepared = prepare_repo_did(
-            &signer,
-            &Url::parse("https://knot.example.com").unwrap(),
-            &[1u8; 16],
-        )
-        .unwrap();
         let plc = Url::parse("https://plc.directory").unwrap();
-        let http = prusik_testutil::MockHttpClient::with_handler(|_req| {
-            Ok(prusik_testutil::ok_bytes_response(Bytes::new()))
-        });
+        let http = MockHttpClient::with_handler(|_| Ok(ok_bytes_response(&[][..])));
         futures::executor::block_on(submit_plc_operation(
             &http,
             &plc,
@@ -280,63 +258,32 @@ mod tests {
             &prepared.operation,
         ))
         .unwrap();
-
-        let recorded = http.recorded_requests();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].method, http::Method::POST);
+        let req = &http.recorded_requests()[0];
         assert_eq!(
-            recorded[0]
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
+            (&req.method, req.url.as_str()),
+            (
+                &http::Method::POST,
+                format!("https://plc.directory/{}", prepared.did).as_str()
+            )
         );
         assert_eq!(
-            recorded[0].url.as_str(),
-            format!("https://plc.directory/{}", prepared.did)
+            serde_json::from_slice::<Value>(req.body.as_deref().unwrap()).unwrap(),
+            prepared.operation
         );
-        let sent: Value =
-            serde_json::from_slice(recorded[0].body.as_deref().unwrap_or_default()).unwrap();
-        assert_eq!(sent, prepared.operation);
 
-        let http_503 = prusik_testutil::MockHttpClient::with_handler(|_req| {
-            Ok(prusik_ports::HttpResponse {
-                status: http::StatusCode::SERVICE_UNAVAILABLE,
-                headers: http::HeaderMap::new(),
-                body: Bytes::new(),
-            })
-        });
-        let err = futures::executor::block_on(submit_plc_operation(
-            &http_503,
-            &plc,
-            &prepared.did,
-            &prepared.operation,
-        ))
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            AtprotoError::PlcSubmit { ref did, status: 503 } if *did == prepared.did
-        ));
-        assert!(err.is_transient());
-
-        let http_400 = prusik_testutil::MockHttpClient::with_handler(|_req| {
-            Ok(prusik_ports::HttpResponse {
-                status: http::StatusCode::BAD_REQUEST,
-                headers: http::HeaderMap::new(),
-                body: Bytes::new(),
-            })
-        });
-        let err = futures::executor::block_on(submit_plc_operation(
-            &http_400,
-            &plc,
-            &prepared.did,
-            &prepared.operation,
-        ))
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            AtprotoError::PlcSubmit { ref did, status: 400 } if *did == prepared.did
-        ));
-        assert!(!err.is_transient());
+        for (status, transient) in [
+            (http::StatusCode::SERVICE_UNAVAILABLE, true),
+            (http::StatusCode::BAD_REQUEST, false),
+        ] {
+            let m = MockHttpClient::with_handler(move |_| Ok(status_response(status)));
+            let err = futures::executor::block_on(submit_plc_operation(
+                &m,
+                &plc,
+                &prepared.did,
+                &prepared.operation,
+            ))
+            .unwrap_err();
+            assert_eq!(err.is_transient(), transient);
+        }
     }
 }

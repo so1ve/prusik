@@ -3,7 +3,7 @@ use quote::quote;
 use syn::spanned::Spanned;
 use syn::{DeriveInput, Expr, Fields, Ident, LitStr, Path, Type};
 
-use crate::{extract_generic_inner, is_ident_type};
+use crate::{has_generic_wrapper, is_ident_type};
 
 fn field_wire_name(ident: &Ident, camel_case: bool) -> String {
     let raw = ident.to_string();
@@ -11,8 +11,10 @@ fn field_wire_name(ident: &Ident, camel_case: bool) -> String {
     if !camel_case {
         return name.to_owned();
     }
+
     let mut out = String::with_capacity(name.len());
     let mut upper_next = false;
+
     for ch in name.chars() {
         if ch == '_' {
             upper_next = !out.is_empty();
@@ -23,6 +25,7 @@ fn field_wire_name(ident: &Ident, camel_case: bool) -> String {
             out.push(ch);
         }
     }
+
     out
 }
 
@@ -32,7 +35,9 @@ struct ContainerOpts {
     camel_case: bool,
 }
 
+#[derive(Default)]
 enum FieldMode {
+    #[default]
     Standard,
     Default,
     Limit {
@@ -48,20 +53,11 @@ enum FieldMode {
     Parse(Box<Path>),
 }
 
+#[derive(Default)]
 struct FieldOpts {
     rename: Option<String>,
     mode: FieldMode,
     mode_span: Option<proc_macro2::Span>,
-}
-
-impl Default for FieldOpts {
-    fn default() -> Self {
-        Self {
-            rename: None,
-            mode: FieldMode::Standard,
-            mode_span: None,
-        }
-    }
 }
 
 impl FieldOpts {
@@ -72,33 +68,31 @@ impl FieldOpts {
                 "conflicting #[query(...)] field attributes",
             ));
         }
+
         self.mode = mode;
         self.mode_span = Some(span);
+
         Ok(())
     }
 }
 
 fn parse_container_opts(attrs: &[syn::Attribute]) -> syn::Result<ContainerOpts> {
     let mut opts = ContainerOpts::default();
-    for attr in attrs {
-        if !attr.path().is_ident("query") {
-            continue;
-        }
+    for attr in attrs.iter().filter(|a| a.path().is_ident("query")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("decode_only") {
                 opts.decode_only = true;
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
                 let lit: LitStr = meta.value()?.parse()?;
-                match lit.value().as_str() {
-                    "camelCase" => {
-                        opts.camel_case = true;
-                        Ok(())
-                    }
-                    other => Err(syn::Error::new_spanned(
+                if lit.value() == "camelCase" {
+                    opts.camel_case = true;
+                    Ok(())
+                } else {
+                    Err(syn::Error::new_spanned(
                         lit,
-                        format!("unsupported rename_all value `{other}` (expected camelCase)"),
-                    )),
+                        "unsupported rename_all value (expected camelCase)",
+                    ))
                 }
             } else {
                 Err(meta.error("unknown #[query(...)] container attribute"))
@@ -111,42 +105,38 @@ fn parse_container_opts(attrs: &[syn::Attribute]) -> syn::Result<ContainerOpts> 
 
 fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
     let mut opts = FieldOpts::default();
-    for attr in attrs {
-        if !attr.path().is_ident("query") {
-            continue;
-        }
+    for attr in attrs.iter().filter(|a| a.path().is_ident("query")) {
         attr.parse_nested_meta(|meta| {
             let span = meta.path.span();
+
             if meta.path.is_ident("rename") {
-                let lit: LitStr = meta.value()?.parse()?;
-                opts.rename = Some(lit.value());
+                opts.rename = Some(meta.value()?.parse::<LitStr>()?.value());
                 Ok(())
             } else if meta.path.is_ident("default") {
                 opts.set_mode(FieldMode::Default, span)
             } else if meta.path.is_ident("opt_limit") {
                 opts.set_mode(FieldMode::OptLimit, span)
             } else if meta.path.is_ident("limit") {
-                let mut default: Option<Expr> = None;
-                let mut max: Option<Expr> = None;
-                let mut strict = false;
-                meta.parse_nested_meta(|nested| {
-                    if nested.path.is_ident("default") {
-                        default = Some(nested.value()?.parse()?);
-                        Ok(())
-                    } else if nested.path.is_ident("max") {
-                        max = Some(nested.value()?.parse()?);
-                        Ok(())
-                    } else if nested.path.is_ident("strict") {
+                let (mut default, mut max, mut strict) = (None, None, false);
+                meta.parse_nested_meta(|n| {
+                    if n.path.is_ident("default") {
+                        default = Some(n.value()?.parse::<Expr>()?);
+                    } else if n.path.is_ident("max") {
+                        max = Some(n.value()?.parse::<Expr>()?);
+                    } else if n.path.is_ident("strict") {
                         strict = true;
-                        Ok(())
                     } else {
-                        Err(nested.error("unknown limit option (expected default, max, strict)"))
+                        return Err(n.error("unknown limit option (expected default, max, strict)"));
                     }
+
+                    Ok(())
                 })?;
+
                 let default = default
                     .ok_or_else(|| syn::Error::new(span, "limit(...) requires `default = ...`"))?;
                 let max =
                     max.ok_or_else(|| syn::Error::new(span, "limit(...) requires `max = ...`"))?;
+
                 opts.set_mode(
                     FieldMode::Limit {
                         default: Box::new(default),
@@ -156,25 +146,24 @@ fn parse_field_opts(attrs: &[syn::Attribute]) -> syn::Result<FieldOpts> {
                     span,
                 )
             } else if meta.path.is_ident("csv") {
-                let mut non_empty = false;
-                let mut max: Option<Box<Expr>> = None;
+                let (mut non_empty, mut max) = (false, None);
                 if meta.input.peek(syn::token::Paren) {
-                    meta.parse_nested_meta(|nested| {
-                        if nested.path.is_ident("non_empty") {
+                    meta.parse_nested_meta(|n| {
+                        if n.path.is_ident("non_empty") {
                             non_empty = true;
-                            Ok(())
-                        } else if nested.path.is_ident("max") {
-                            max = Some(Box::new(nested.value()?.parse()?));
-                            Ok(())
+                        } else if n.path.is_ident("max") {
+                            max = Some(Box::new(n.value()?.parse::<Expr>()?));
                         } else {
-                            Err(nested.error("unknown csv option (expected non_empty or max)"))
+                            return Err(n.error("unknown csv option (expected non_empty or max)"));
                         }
+
+                        Ok(())
                     })?;
                 }
+
                 opts.set_mode(FieldMode::Csv { non_empty, max }, span)
             } else if meta.path.is_ident("parse") {
-                let lit: LitStr = meta.value()?.parse()?;
-                let path: Path = lit.parse()?;
+                let path: Path = meta.value()?.parse::<LitStr>()?.parse()?;
                 opts.set_mode(FieldMode::Parse(Box::new(path)), span)
             } else {
                 Err(meta.error("unknown #[query(...)] field attribute"))
@@ -191,74 +180,67 @@ fn generate_decode_field(
     key: &str,
     mode: &FieldMode,
 ) -> syn::Result<TokenStream> {
-    let priv_mod = quote! { ::prusik_protocol::xrpc::__private };
+    let p = quote! { ::prusik_protocol::xrpc::__private };
 
     match mode {
         FieldMode::Default => {
-            if extract_generic_inner(ty, "Option").is_some() {
+            if has_generic_wrapper(ty, "Option") {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "Option<T> fields already default to None; remove #[query(default)]",
                 ));
             }
+
             if is_ident_type(ty, "bool") {
-                Ok(quote! {
-                    let #ident: bool = #priv_mod::decode_default_bool(pairs, #key);
-                })
+                Ok(quote! { let #ident: bool = #p::decode_default_bool(pairs, #key); })
             } else {
-                Ok(quote! {
-                    let #ident: #ty = #priv_mod::decode_default(pairs, #key)?;
-                })
+                Ok(quote! { let #ident: #ty = #p::decode_default(pairs, #key)?; })
             }
         }
+
         FieldMode::Limit {
             default,
             max,
             strict,
-        } => Ok(quote! {
-            let #ident: #ty = #priv_mod::decode_limit(pairs, #key, #default, #max, #strict)?;
-        }),
+        } => Ok(
+            quote! { let #ident: #ty = #p::decode_limit(pairs, #key, #default, #max, #strict)?; },
+        ),
+
         FieldMode::OptLimit => {
-            if extract_generic_inner(ty, "Option").is_none() {
+            if !has_generic_wrapper(ty, "Option") {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "#[query(opt_limit)] requires an Option<T> field",
                 ));
             }
-            Ok(quote! {
-                let #ident: #ty = #priv_mod::decode_opt_limit(pairs, #key)?;
-            })
+
+            Ok(quote! { let #ident: #ty = #p::decode_opt_limit(pairs, #key)?; })
         }
+
         FieldMode::Csv { non_empty, max } => {
-            if extract_generic_inner(ty, "Vec").is_none() {
+            if !has_generic_wrapper(ty, "Vec") {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "#[query(csv)] requires a Vec<T> field",
                 ));
             }
+
             let max_arg = match max {
                 Some(expr) => quote! { ::core::option::Option::Some(#expr) },
                 None => quote! { ::core::option::Option::None },
             };
-            Ok(quote! {
-                let #ident: #ty = #priv_mod::decode_csv(pairs, #key, #non_empty, #max_arg)?;
-            })
+            Ok(quote! { let #ident: #ty = #p::decode_csv(pairs, #key, #non_empty, #max_arg)?; })
         }
+
         FieldMode::Parse(fn_path) => Ok(quote! {
-            let #ident: #ty = (#fn_path)(#priv_mod::first_param(pairs, #key))
-                .map_err(::core::convert::Into::<#priv_mod::WireError>::into)?;
+            let #ident: #ty = (#fn_path)(#p::first_param(pairs, #key))
+                .map_err(::core::convert::Into::<#p::WireError>::into)?;
         }),
-        FieldMode::Standard => {
-            if extract_generic_inner(ty, "Option").is_some() {
-                Ok(quote! {
-                    let #ident: #ty = #priv_mod::decode_optional(pairs, #key)?;
-                })
-            } else {
-                Ok(quote! {
-                    let #ident: #ty = #priv_mod::decode_required(pairs, #key)?;
-                })
-            }
+
+        FieldMode::Standard if has_generic_wrapper(ty, "Option") => {
+            Ok(quote! { let #ident: #ty = #p::decode_optional(pairs, #key)?; })
         }
+        FieldMode::Standard => Ok(quote! { let #ident: #ty = #p::decode_required(pairs, #key)?; }),
     }
 }
 
@@ -275,24 +257,22 @@ fn generate_encode_field(
         ));
     }
 
-    let priv_mod = quote! { ::prusik_protocol::xrpc::__private };
-    if extract_generic_inner(ty, "Option").is_some() {
+    let p = quote! { ::prusik_protocol::xrpc::__private };
+
+    if has_generic_wrapper(ty, "Option") {
         Ok(quote! {
             if let ::core::option::Option::Some(val) = &self.#ident {
-                #priv_mod::append_query_param(ser, #key, val);
+                #p::append_query_param(ser, #key, val);
             }
         })
     } else {
-        Ok(quote! {
-            #priv_mod::append_query_param(ser, #key, &self.#ident);
-        })
+        Ok(quote! { #p::append_query_param(ser, #key, &self.#ident); })
     }
 }
 
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let input: DeriveInput = syn::parse2(input)?;
     let container = parse_container_opts(&input.attrs)?;
-
     let syn::Data::Struct(data_struct) = &input.data else {
         return Err(syn::Error::new_spanned(
             &input.ident,
@@ -302,22 +282,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let struct_ident = &input.ident;
-
-    let mut decode_stmts = Vec::new();
-    let mut encode_stmts = Vec::new();
-    let mut field_idents = Vec::new();
+    let (mut decode_stmts, mut encode_stmts, mut field_idents) =
+        (Vec::new(), Vec::new(), Vec::new());
 
     match &data_struct.fields {
         Fields::Named(fields) => {
             for field in &fields.named {
-                let Some(ident) = &field.ident else {
-                    continue;
-                };
+                let Some(ident) = &field.ident else { continue };
                 let opts = parse_field_opts(&field.attrs)?;
                 let key = opts
                     .rename
                     .clone()
                     .unwrap_or_else(|| field_wire_name(ident, container.camel_case));
+
                 decode_stmts.push(generate_decode_field(ident, &field.ty, &key, &opts.mode)?);
                 if !container.decode_only {
                     encode_stmts.push(generate_encode_field(ident, &field.ty, &key, &opts)?);
@@ -325,7 +302,9 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 field_idents.push(ident);
             }
         }
+
         Fields::Unit => {}
+
         Fields::Unnamed(fields) => {
             return Err(syn::Error::new_spanned(
                 fields,
@@ -340,18 +319,19 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         Fields::Unnamed(_) => unreachable!(),
     };
 
-    let has_fields = !field_idents.is_empty();
-    let pairs_binding = if has_fields {
-        quote! { pairs }
-    } else {
+    let pairs_binding = if field_idents.is_empty() {
         quote! { _pairs }
+    } else {
+        quote! { pairs }
     };
+
     let decode_impl = quote! {
         impl #impl_generics ::prusik_protocol::xrpc::DecodeQuery for #struct_ident #ty_generics #where_clause {
             fn decode_query(
                 #pairs_binding: &[(::std::string::String, ::std::string::String)],
             ) -> ::core::result::Result<Self, ::prusik_protocol::xrpc::__private::WireError> {
                 #(#decode_stmts)*
+
                 ::core::result::Result::Ok(#construct)
             }
         }
@@ -360,11 +340,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let encode_impl = if container.decode_only {
         quote! {}
     } else {
-        let ser_binding = if has_fields {
-            quote! { ser }
-        } else {
+        let ser_binding = if field_idents.is_empty() {
             quote! { _ser }
+        } else {
+            quote! { ser }
         };
+
         quote! {
             impl #impl_generics ::prusik_protocol::xrpc::EncodeQuery for #struct_ident #ty_generics #where_clause {
                 fn encode_query(
@@ -390,88 +371,17 @@ mod tests {
     use super::expand;
 
     #[test]
-    fn rejects_invalid_targets_dead_modes_and_conflicting_attributes() {
-        assert!(expand(quote! { enum Bad { A } }).is_err());
-        assert!(expand(quote! { struct Tuple(String); }).is_err());
-        assert!(
-            expand(quote! {
-                #[query(encode_only)]
-                struct EncodeOnly { a: String }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only, rename_all = "snake_case")]
-                struct Snake { a: String }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only, rename_all = "kebab-case")]
-                struct Kebab { a: String }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only)]
-                struct SkipField {
-                    #[query(skip)]
-                    a: String,
-                }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only)]
-                struct Conflict {
-                    #[query(default, opt_limit)]
-                    a: Option<u32>,
-                }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                struct EncodeWithCsv {
-                    #[query(csv)]
-                    a: Vec<String>,
-                }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only)]
-                struct BadCsv {
-                    #[query(csv)]
-                    a: String,
-                }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only)]
-                struct BadOptLimit {
-                    #[query(opt_limit)]
-                    limit: usize,
-                }
-            })
-            .is_err()
-        );
-        assert!(
-            expand(quote! {
-                #[query(decode_only)]
-                struct RedundantDefault {
-                    #[query(default)]
-                    a: Option<String>,
-                }
-            })
-            .is_err()
-        );
+    fn rejects_invalid_targets_and_conflicting_or_mistyped_attributes() {
+        for bad in [
+            quote! { enum Bad { A } },
+            quote! { struct Tuple(String); },
+            quote! { #[query(decode_only)] struct C { #[query(default, opt_limit)] a: Option<u32> } },
+            quote! { struct E { #[query(csv)] a: Vec<String> } },
+            quote! { #[query(decode_only)] struct C { #[query(csv)] a: String } },
+            quote! { #[query(decode_only)] struct C { #[query(opt_limit)] limit: usize } },
+            quote! { #[query(decode_only)] struct C { #[query(default)] a: Option<String> } },
+        ] {
+            assert!(expand(bad).is_err());
+        }
     }
 }

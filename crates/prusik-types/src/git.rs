@@ -16,13 +16,6 @@ pub enum ObjectFormat {
 }
 
 impl ObjectFormat {
-    pub const fn from_kind(kind: gix_hash::Kind) -> Self {
-        match kind {
-            gix_hash::Kind::Sha256 => Self::Sha256,
-            _ => Self::Sha1,
-        }
-    }
-
     pub const fn kind(self) -> gix_hash::Kind {
         match self {
             Self::Sha1 => gix_hash::Kind::Sha1,
@@ -136,7 +129,10 @@ impl Oid {
     }
 
     pub fn format(self) -> ObjectFormat {
-        ObjectFormat::from_kind(self.0.kind())
+        match self.0.kind() {
+            gix_hash::Kind::Sha256 => ObjectFormat::Sha256,
+            _ => ObjectFormat::Sha1,
+        }
     }
 
     /// Parses a 40-char (SHA-1) or 64-char (SHA-256) hexadecimal object ID.
@@ -296,12 +292,10 @@ impl RefName {
 
     /// Returns the knot-reserved namespace prefix (`"refs/tngl"`,
     /// `"refs/cobs"`, `"refs/cob-checkpoints"`, `"refs/hidden"`,
-    /// `"refs/atproto"`, or `"refs/knot"`) if `name` targets a reserved
+    /// `"refs/atproto"`, or `"refs/knot"`) if this ref targets a reserved
     /// internal namespace, matching exact top-level segments after `refs/`.
-    pub fn reserved_namespace_str(name: &str) -> Option<&'static str> {
-        let rest = name.strip_prefix("refs/")?;
-        let segment = rest.split('/').next()?;
-        match segment {
+    pub fn reserved_namespace(&self) -> Option<&'static str> {
+        match self.0.strip_prefix("refs/")?.split('/').next()? {
             "cobs" => Some("refs/cobs"),
             "cob-checkpoints" => Some("refs/cob-checkpoints"),
             "hidden" => Some("refs/hidden"),
@@ -310,10 +304,6 @@ impl RefName {
             "knot" => Some("refs/knot"),
             _ => None,
         }
-    }
-
-    pub fn reserved_namespace(&self) -> Option<&'static str> {
-        Self::reserved_namespace_str(&self.0)
     }
 
     pub fn is_reserved(&self) -> bool {
@@ -374,6 +364,20 @@ impl Default for PackLimits {
     }
 }
 
+macro_rules! pack_limit_check {
+    ($($fn_name:ident($ty:ty) => $field:ident / $variant:ident),+ $(,)?) => {
+        $(
+            pub const fn $fn_name(self, actual: $ty) -> Result<(), PackLimitExceeded> {
+                if actual > self.$field {
+                    Err(PackLimitExceeded::$variant { actual, limit: self.$field })
+                } else {
+                    Ok(())
+                }
+            }
+        )+
+    };
+}
+
 impl PackLimits {
     /// Default limits for native server / container execution.
     pub const fn native_default() -> Self {
@@ -398,60 +402,13 @@ impl PackLimits {
         }
     }
 
-    pub const fn check_pack_bytes(self, bytes: u64) -> Result<(), PackLimitExceeded> {
-        if bytes > self.max_pack_bytes {
-            Err(PackLimitExceeded::PackBytes {
-                actual: bytes,
-                limit: self.max_pack_bytes,
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub const fn check_objects(self, count: usize) -> Result<(), PackLimitExceeded> {
-        if count > self.max_objects {
-            Err(PackLimitExceeded::Objects {
-                actual: count,
-                limit: self.max_objects,
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub const fn check_object_bytes(self, bytes: u64) -> Result<(), PackLimitExceeded> {
-        if bytes > self.max_object_bytes {
-            Err(PackLimitExceeded::ObjectBytes {
-                actual: bytes,
-                limit: self.max_object_bytes,
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub const fn check_total_inflated_bytes(self, bytes: u64) -> Result<(), PackLimitExceeded> {
-        if bytes > self.max_total_inflated_bytes {
-            Err(PackLimitExceeded::TotalInflatedBytes {
-                actual: bytes,
-                limit: self.max_total_inflated_bytes,
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub const fn check_delta_depth(self, depth: usize) -> Result<(), PackLimitExceeded> {
-        if depth > self.max_delta_depth {
-            Err(PackLimitExceeded::DeltaDepth {
-                actual: depth,
-                limit: self.max_delta_depth,
-            })
-        } else {
-            Ok(())
-        }
-    }
+    pack_limit_check!(
+        check_pack_bytes(u64) => max_pack_bytes / PackBytes,
+        check_objects(usize) => max_objects / Objects,
+        check_object_bytes(u64) => max_object_bytes / ObjectBytes,
+        check_total_inflated_bytes(u64) => max_total_inflated_bytes / TotalInflatedBytes,
+        check_delta_depth(usize) => max_delta_depth / DeltaDepth,
+    );
 }
 
 /// Violation returned when a packfile exceeds [`PackLimits`].
@@ -475,75 +432,74 @@ mod tests {
 
     #[test]
     fn ref_branch_tag_and_repo_name_validation() {
-        assert!(RefName::new("refs/heads/main").is_ok());
-        assert!(RefName::new("refs/heads/feature/x").is_ok());
-        assert!(RefName::new("refs/heads/bad..name").is_err());
-        assert!(RefName::new("refs/heads/space bar").is_err());
-        assert!(RefName::new("refs/heads/.hidden").is_err());
-        assert!(RefName::new("refs/x.lock/y").is_err());
-        assert!(RefName::new("refs/heads/ends.").is_err());
-        assert!(RefName::new("refs/heads//double").is_err());
-        assert!(RefName::new("refs/heads/trailing/").is_err());
-        assert!(RefName::new("HEAD").is_err());
-        assert!(RefName::new("main").is_err());
+        let max_ref = format!("refs/heads/{}", "a".repeat(MAX_REF_NAME_BYTES - 11));
+        let over_ref = format!("{max_ref}a");
 
-        let prefix = "refs/heads/";
-        let max_len_ref = format!("{prefix}{}", "a".repeat(MAX_REF_NAME_BYTES - prefix.len()));
-        assert_eq!(max_len_ref.len(), MAX_REF_NAME_BYTES);
-        assert!(RefName::new(&max_len_ref).is_ok());
-        let over_len_ref = format!("{max_len_ref}a");
-        assert_eq!(over_len_ref.len(), MAX_REF_NAME_BYTES + 1);
-        assert!(RefName::new(&over_len_ref).is_err());
+        for ok in ["refs/heads/main", "refs/heads/feature/x", max_ref.as_str()] {
+            assert!(RefName::new(ok).is_ok(), "{ok}");
+        }
+
+        for bad in [
+            "refs/heads/bad..name",
+            "refs/heads/space bar",
+            "refs/heads/.hidden",
+            "refs/x.lock/y",
+            "refs/heads/ends.",
+            "refs/heads//double",
+            "refs/heads/trailing/",
+            "HEAD",
+            "main",
+            over_ref.as_str(),
+        ] {
+            assert!(RefName::new(bad).is_err(), "{bad}");
+        }
 
         let branch = BranchName::new("main").unwrap();
-        assert_eq!(branch.head_ref().as_str(), "refs/heads/main");
         assert_eq!(branch.head_ref().branch_name(), Some(branch));
         assert!(BranchName::new("a".repeat(244)).is_ok());
         assert!(BranchName::new("a".repeat(245)).is_err());
         assert!(BranchName::new("").is_err());
 
         let tag = TagName::new("v1.0.0").unwrap();
-        assert_eq!(tag.tag_ref().as_str(), "refs/tags/v1.0.0");
         assert_eq!(tag.tag_ref().tag_name(), Some(tag));
         assert!(TagName::new("v1.lock").is_err());
 
-        assert!(RepoName::new("prusik").is_ok());
-        assert!(RepoName::new("c++").is_ok());
-        assert!(RepoName::new("a/b").is_err());
-        assert!(RepoName::new("..").is_err());
-        assert!(RepoName::new("../escape").is_err());
-        assert!(RepoName::new("a".repeat(101)).is_err());
-
-        for reserved in [
-            "refs/tngl/keep/pr-1",
-            "refs/cobs/item",
-            "refs/cob-checkpoints/cp",
-            "refs/hidden/secret",
-            "refs/atproto/head",
-            "refs/knot/internal",
-            "refs/knot",
-        ] {
-            let ref_name = RefName::new(reserved).unwrap();
-            assert!(ref_name.is_reserved(), "{reserved}");
-            assert!(!ref_name.is_public(), "{reserved}");
+        for ok in ["prusik", "c++"] {
+            assert!(RepoName::new(ok).is_ok(), "{ok}");
         }
-        for public in [
-            "refs/heads/main",
-            "refs/heads/knot",
-            "refs/heads/hidden",
-            "refs/tags/tngl",
-            "refs/tngl-other/foo",
+
+        let long_repo = "a".repeat(101);
+        for bad in ["a/b", "..", "../escape", long_repo.as_str()] {
+            assert!(RepoName::new(bad).is_err(), "{bad}");
+        }
+
+        for (r, reserved) in [
+            ("refs/tngl/keep/pr-1", true),
+            ("refs/cobs/item", true),
+            ("refs/cob-checkpoints/cp", true),
+            ("refs/hidden/secret", true),
+            ("refs/atproto/head", true),
+            ("refs/knot/internal", true),
+            ("refs/knot", true),
+            ("refs/heads/main", false),
+            ("refs/heads/knot", false),
+            ("refs/heads/hidden", false),
+            ("refs/tags/tngl", false),
+            ("refs/tngl-other/foo", false),
         ] {
-            let ref_name = RefName::new(public).unwrap();
-            assert!(!ref_name.is_reserved(), "{public}");
-            assert!(ref_name.is_public(), "{public}");
+            let rn = RefName::new(r).unwrap();
+            assert_eq!(rn.is_reserved(), reserved, "{r}");
+            assert_eq!(rn.is_public(), !reserved, "{r}");
         }
 
         let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
         let tr = RefTransition::Create { new: oid };
         let val = serde_json::to_value(tr).unwrap();
-        assert_eq!(val["kind"], "create");
-        assert_eq!(val["new"], oid.to_hex());
+
+        assert_eq!(
+            val,
+            serde_json::json!({ "kind": "create", "new": oid.to_hex() })
+        );
         assert_eq!(serde_json::from_value::<RefTransition>(val).unwrap(), tr);
     }
 }

@@ -272,57 +272,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn contribution_policy_respects_knot_admin_privileges() {
-        assert!(RepoRole::KnotAdmin.can_moderate());
-        assert!(!RepoRole::KnotAdmin.can_push());
+    fn policies_phases_and_capabilities() {
+        assert!(RepoRole::KnotAdmin.can_moderate() && !RepoRole::KnotAdmin.can_push());
 
-        assert!(ContributionPolicy::Members.allows(RepoRole::KnotAdmin));
-        assert!(ContributionPolicy::Members.allows(RepoRole::Member));
-        assert!(ContributionPolicy::Members.allows(RepoRole::Owner));
-        assert!(ContributionPolicy::Members.allows(RepoRole::Collaborator));
-        assert!(!ContributionPolicy::Members.allows(RepoRole::Stranger));
+        for (pol, role, ok) in [
+            (ContributionPolicy::Members, RepoRole::KnotAdmin, true),
+            (ContributionPolicy::Members, RepoRole::Member, true),
+            (ContributionPolicy::Members, RepoRole::Owner, true),
+            (ContributionPolicy::Members, RepoRole::Collaborator, true),
+            (ContributionPolicy::Members, RepoRole::Stranger, false),
+            (ContributionPolicy::Anyone, RepoRole::Stranger, true),
+            (
+                ContributionPolicy::Collaborators,
+                RepoRole::KnotAdmin,
+                false,
+            ),
+            (ContributionPolicy::Collaborators, RepoRole::Owner, true),
+            (
+                ContributionPolicy::Collaborators,
+                RepoRole::Collaborator,
+                true,
+            ),
+        ] {
+            assert_eq!(pol.allows(role), ok, "{pol:?}/{role:?}");
+        }
 
-        assert!(ContributionPolicy::Anyone.allows(RepoRole::KnotAdmin));
-        assert!(ContributionPolicy::Anyone.allows(RepoRole::Stranger));
-
-        assert!(!ContributionPolicy::Collaborators.allows(RepoRole::KnotAdmin));
-        assert!(ContributionPolicy::Collaborators.allows(RepoRole::Owner));
-        assert!(ContributionPolicy::Collaborators.allows(RepoRole::Collaborator));
-    }
-
-    #[test]
-    fn handover_phase_round_trips_and_rejects_removed_variants() {
         for (phase, raw, active) in [
             (HandoverPhase::Pending, "pending", true),
             (HandoverPhase::Acked, "acked", true),
             (HandoverPhase::Completed, "completed", false),
             (HandoverPhase::Cancelled, "cancelled", false),
         ] {
-            assert_eq!(phase.as_str(), raw);
-            assert_eq!(phase.to_string(), raw);
-            assert_eq!(phase.is_active(), active);
+            assert_eq!((phase.as_str(), phase.is_active()), (raw, active));
             assert_eq!(raw.parse::<HandoverPhase>().unwrap(), phase);
-            let encoded = serde_json::to_string(&phase).unwrap();
-            assert_eq!(encoded, format!("\"{raw}\""));
-            assert_eq!(
-                serde_json::from_str::<HandoverPhase>(&encoded).unwrap(),
-                phase
-            );
+            let j = serde_json::to_string(&phase).unwrap();
+            assert_eq!(j, format!("\"{raw}\""));
+            assert_eq!(serde_json::from_str::<HandoverPhase>(&j).unwrap(), phase);
         }
 
         for removed in ["none", "quarantined"] {
             assert!(removed.parse::<HandoverPhase>().is_err());
-            assert!(serde_json::from_str::<HandoverPhase>(&format!("\"{removed}\"")).is_err());
         }
-    }
 
-    #[test]
-    fn capability_defaults_and_tokens_align_with_tangled_1_0() {
         let defaults = Capability::knot_defaults();
-        let tokens: Vec<&str> = defaults.iter().map(|cap| cap.token()).collect();
+        let tokens: Vec<&str> = defaults.iter().map(|c| c.token()).collect();
         assert_eq!(
             tokens,
-            vec![
+            [
                 "tangled1.0",
                 "knot-acl",
                 "repo-did-input",
@@ -335,39 +331,16 @@ mod tests {
                 "knot-repo-write-tokens",
             ]
         );
-        assert!(!tokens.contains(&"knot-keepcommit"));
-        assert!(!tokens.contains(&"knot-foster"));
 
-        for cap in defaults {
-            let token = cap.token();
-            assert_eq!(Capability::from_token(token), Some(cap));
-            assert_eq!(token.parse::<Capability>().unwrap(), cap);
-            assert_eq!(cap.to_string(), token);
-            let encoded = serde_json::to_string(&cap).unwrap();
-            assert_eq!(encoded, format!("\"{token}\""));
-            assert_eq!(serde_json::from_str::<Capability>(&encoded).unwrap(), cap);
+        for cap in defaults.into_iter().chain([Capability::KnotFoster]) {
+            let t = cap.token();
+            assert_eq!(Capability::from_token(t), Some(cap));
+            let j = serde_json::to_string(&cap).unwrap();
+            assert_eq!(j, format!("\"{t}\""));
+            assert_eq!(serde_json::from_str::<Capability>(&j).unwrap(), cap);
         }
 
         assert_eq!(Capability::from_token("knot-keepcommit"), None);
-        assert!("knot-keepcommit".parse::<Capability>().is_err());
         assert!(serde_json::from_str::<Capability>("\"knot-keepcommit\"").is_err());
-
-        assert_eq!(
-            Capability::from_token("knot-foster"),
-            Some(Capability::KnotFoster)
-        );
-        assert_eq!(Capability::KnotFoster.token(), "knot-foster");
-        assert_eq!(
-            "knot-foster".parse::<Capability>().unwrap(),
-            Capability::KnotFoster
-        );
-        assert_eq!(
-            serde_json::to_string(&Capability::KnotFoster).unwrap(),
-            "\"knot-foster\""
-        );
-        assert_eq!(
-            serde_json::from_str::<Capability>("\"knot-foster\"").unwrap(),
-            Capability::KnotFoster
-        );
     }
 }

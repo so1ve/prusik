@@ -11,23 +11,23 @@ use super::handle::resolve_handle_did;
 use crate::AtprotoError;
 
 const DEFAULT_POSITIVE_TTL_SECS: i64 = 300;
-pub(super) const DEFAULT_NEGATIVE_TTL_SECS: i64 = 30;
+const DEFAULT_NEGATIVE_TTL_SECS: i64 = 30;
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone)]
-pub(super) enum CachedOutcome<T> {
+enum CachedOutcome<T> {
     Found(T),
     Negative,
 }
 
-pub(super) struct TtlEntry<V> {
+struct TtlEntry<V> {
     value: V,
     expires_at_secs: i64,
 }
 
-pub(super) struct TtlMap<K, V> {
-    pub(super) entries: HashMap<K, TtlEntry<V>>,
-    pub(super) max_entries: usize,
+struct TtlMap<K, V> {
+    entries: HashMap<K, TtlEntry<V>>,
+    max_entries: usize,
 }
 
 impl<K: Eq + Hash, V: Clone> TtlMap<K, V> {
@@ -53,6 +53,7 @@ impl<K: Eq + Hash, V: Clone> TtlMap<K, V> {
                 self.entries.clear();
             }
         }
+
         if self.max_entries > 0 {
             self.entries.insert(
                 key,
@@ -72,8 +73,8 @@ impl<K: Eq + Hash, V: Clone> TtlMap<K, V> {
 pub struct IdentityCache {
     plc_directory: Url,
     clock: Arc<dyn Clock>,
-    pub(super) dids: Mutex<TtlMap<AccountDid, CachedOutcome<ResolvedIdentity>>>,
-    pub(super) handles: Mutex<TtlMap<Handle, CachedOutcome<AccountDid>>>,
+    dids: Mutex<TtlMap<AccountDid, CachedOutcome<ResolvedIdentity>>>,
+    handles: Mutex<TtlMap<Handle, CachedOutcome<AccountDid>>>,
 }
 
 impl IdentityCache {
@@ -165,6 +166,7 @@ impl IdentityCache {
                 if err.warrants_negative_cache() {
                     self.cache_negative(&self.dids, did.clone());
                 }
+
                 Err(err)
             }
         }
@@ -190,6 +192,7 @@ impl IdentityCache {
                     if err.warrants_negative_cache() {
                         self.cache_negative(&self.handles, handle.clone());
                     }
+
                     return Err(err);
                 }
             },
@@ -201,10 +204,9 @@ impl IdentityCache {
         }
         if !identity.claims_handle(handle) {
             self.cache_negative(&self.handles, handle.clone());
-            return Err(AtprotoError::HandleMismatch {
-                handle: handle.clone(),
-                did,
-            });
+            return Err(AtprotoError::Resolution(format!(
+                "handle {handle} resolved to {did} which does not claim it"
+            )));
         }
 
         if !handle_was_cached {
@@ -212,5 +214,52 @@ impl IdentityCache {
         }
 
         Ok(identity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prusik_testutil::{ManualClock, MockHttpClient};
+
+    use super::*;
+
+    #[test]
+    fn identity_cache_bounds_dids_and_handles() {
+        futures::executor::block_on(async {
+            let bounded = IdentityCache::new(
+                Url::parse("https://plc.directory").unwrap(),
+                Arc::new(ManualClock::new(2_000_000_000)),
+            );
+            bounded.dids.lock().unwrap().max_entries = 2;
+            bounded.handles.lock().unwrap().max_entries = 2;
+            let empty = MockHttpClient::new();
+
+            for i in 0..4 {
+                let _ = bounded
+                    .resolve(
+                        &empty,
+                        &AccountDid::new(format!("did:plc:absent{i}")).unwrap(),
+                    )
+                    .await;
+                let _ = bounded
+                    .resolve_handle(
+                        &empty,
+                        &Handle::new(format!("absent{i}.example.com")).unwrap(),
+                    )
+                    .await;
+                assert!(
+                    bounded.dids.lock().unwrap().entries.len() <= 2
+                        && bounded.handles.lock().unwrap().entries.len() <= 2
+                );
+            }
+
+            let n = empty.recorded_requests().len();
+            let h3 = Handle::new("absent3.example.com").unwrap();
+            assert!(matches!(
+                bounded.resolve_handle(&empty, &h3).await.unwrap_err(),
+                AtprotoError::NegativelyCached(_)
+            ));
+            assert_eq!(empty.recorded_requests().len(), n);
+        });
     }
 }

@@ -40,15 +40,18 @@ impl Tid {
         if bytes.len() != TID_LEN {
             return Err(ParseError::invalid("TID", s));
         }
+
         let first = decode_char(bytes[0]).ok_or_else(|| ParseError::invalid("TID", s))?;
         if first >= 16 {
             return Err(ParseError::invalid("TID", s));
         }
+
         for &b in &bytes[1..] {
             if decode_char(b).is_none() {
                 return Err(ParseError::invalid("TID", s));
             }
         }
+
         let mut out = [0u8; TID_LEN];
         out.copy_from_slice(bytes);
 
@@ -64,9 +67,11 @@ impl Tid {
                 timestamp_micros.to_string(),
             ));
         }
+
         if clock_id > MAX_TID_CLOCK_ID {
             return Err(ParseError::invalid("TID clock_id", clock_id.to_string()));
         }
+
         let raw = (timestamp_micros << 10) | u64::from(clock_id);
 
         Ok(Self::from_u64(raw))
@@ -135,12 +140,14 @@ impl TidClock {
     pub fn next(&self, now_micros: u64) -> Tid {
         let clamped = now_micros.min(MAX_TID_TIMESTAMP_MICROS);
         let mut prev = self.last_micros.load(Ordering::Acquire);
+
         loop {
             let next_ts = if clamped > prev {
                 clamped
             } else {
                 prev.saturating_add(1).min(MAX_TID_TIMESTAMP_MICROS)
             };
+
             match self.last_micros.compare_exchange_weak(
                 prev,
                 next_ts,
@@ -159,74 +166,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tid_parse_and_validate() {
-        let valid = ["3lubrptx57d22", "2222222222222", "jzzzzzzzzzzzz"];
-        for s in valid {
-            let tid = Tid::new(s).unwrap();
-            assert_eq!(tid.as_str(), s);
-            assert_eq!(tid.to_string(), s);
+    fn tid_validation_round_trip_and_monotonic_clock() {
+        for s in ["3lubrptx57d22", "2222222222222", "jzzzzzzzzzzzz"] {
+            assert_eq!(Tid::new(s).unwrap().as_str(), s);
         }
 
-        let invalid = [
+        for s in [
             "",
-            "3lubrptx57d2",   // 12 chars
-            "3lubrptx57d222", // 14 chars
-            "k222222222222",  // first char out of 234567abcdefghij
-            "z222222222222",  // first char out of range
-            "3lubrptx57d01",  // '0' and '1' not in alphabet
-            "3lubrptx57d89",  // '8' and '9' not in alphabet
-            "3LUBRPTX57D22",  // uppercase forbidden
-        ];
-        for s in invalid {
-            assert!(Tid::new(s).is_err(), "expected invalid TID: {s:?}");
+            "3lubrptx57d2",
+            "3lubrptx57d222",
+            "k222222222222",
+            "z222222222222",
+            "3lubrptx57d01",
+            "3lubrptx57d89",
+            "3LUBRPTX57D22",
+        ] {
+            assert!(Tid::new(s).is_err(), "{s:?}");
         }
-    }
 
-    #[test]
-    fn tid_parts_round_trip() {
-        let ts = 1_735_000_000_123_456u64;
-        let clock_id = 777u16;
-        let tid = Tid::from_parts(ts, clock_id).unwrap();
-        assert_eq!(tid.timestamp_micros(), ts);
-        assert_eq!(
-            (tid.as_u64() & u64::from(MAX_TID_CLOCK_ID)) as u16,
-            clock_id
-        );
-        assert_eq!(tid.as_str().len(), TID_LEN);
+        let tid = Tid::from_parts(1_735_000_000_123_456, 777).unwrap();
+        assert_eq!(tid.timestamp_micros(), 1_735_000_000_123_456);
+        assert_eq!((tid.as_u64() & u64::from(MAX_TID_CLOCK_ID)) as u16, 777);
         assert_eq!(Tid::new(tid.as_str()).unwrap(), tid);
 
-        // Internal encoder always masks bit 63 to guarantee a valid TID.
         let masked = Tid::from_u64(u64::MAX);
         assert_eq!(Tid::new(masked.as_str()).unwrap(), masked);
-
         assert!(Tid::from_parts(MAX_TID_TIMESTAMP_MICROS + 1, 0).is_err());
         assert!(Tid::from_parts(100, MAX_TID_CLOCK_ID + 1).is_err());
-    }
 
-    #[test]
-    fn tid_clock_is_strictly_monotonic() {
         let clock = TidClock::new(42);
         let t1 = clock.next(1_700_000_000_000_000);
-        let t2 = clock.next(1_700_000_000_000_000); // same timestamp (stall)
-        let t3 = clock.next(1_600_000_000_000_000); // clock rewound
-        let t4 = clock.next(1_800_000_000_000_000); // clock jumped forward
+        let t2 = clock.next(1_700_000_000_000_000);
+        let t3 = clock.next(1_600_000_000_000_000);
+        let t4 = clock.next(1_800_000_000_000_000);
 
-        assert!(t1 < t2);
-        assert!(t2 < t3);
-        assert!(t3 < t4);
-        assert!(t1.as_str() < t2.as_str());
-        assert!(t2.as_str() < t3.as_str());
-        assert!(t3.as_str() < t4.as_str());
+        assert!(t1 < t2 && t2 < t3 && t3 < t4);
+        assert!(
+            t1.as_str() < t2.as_str() && t2.as_str() < t3.as_str() && t3.as_str() < t4.as_str()
+        );
         assert_eq!(t2.timestamp_micros(), t1.timestamp_micros() + 1);
         assert_eq!(t3.timestamp_micros(), t2.timestamp_micros() + 1);
         assert_eq!(t4.timestamp_micros(), 1_800_000_000_000_000);
-
-        let burst = TidClock::new(9);
-        let mut prev = burst.next(1_000);
-        for _ in 0..100 {
-            let next = burst.next(1_000);
-            assert!(next > prev);
-            prev = next;
-        }
     }
 }

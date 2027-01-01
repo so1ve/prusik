@@ -20,9 +20,6 @@ use crate::ids::{AtUri, RecordCollection, RecordRkey, RepoDid};
 /// (`DECODE_MST_KEY_MAX_BYTES = 1024`) when reading arbitrary CAR/MST blocks.
 pub const MST_KEY_MAX_BYTES: usize = 256;
 
-/// Standard TID record key byte length.
-pub(crate) const RECORD_RKEY_BYTES: usize = 13;
-
 /// Maximum canonical DAG-CBOR record payload size in bytes.
 pub const MAX_RECORD_LEN: usize = 1_000_000;
 
@@ -109,54 +106,69 @@ impl<'de> Deserialize<'de> for Sha256Digest {
     }
 }
 
-/// Content identifier for an ATProto DAG-CBOR record or MST/commit block
-/// (CIDv1, codec `0x71`, SHA-256).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RecordCid([u8; SHA2_256_BYTES]);
+macro_rules! sha256_cid_newtype {
+    ($(#[$meta:meta])* $name:ident, $codec:expr, $label:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(Sha256Digest);
+
+        impl $name {
+            pub fn new(cid: Cid) -> Option<Self> {
+                let hash = cid.hash();
+                if cid.codec() != $codec || hash.code() != SHA2_256_CODE {
+                    return None;
+                }
+
+                hash.digest()
+                    .try_into()
+                    .ok()
+                    .map(|d| Self(Sha256Digest::new(d)))
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                s.parse::<Cid>().ok().and_then(Self::new)
+            }
+
+            pub fn cid(self) -> Cid {
+                Cid::new_v1($codec, sha2_256_multihash(&self.0.bytes()))
+            }
+
+            pub const fn digest(self) -> Sha256Digest {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&self.cid(), f)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ParseError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s).ok_or_else(|| ParseError::invalid($label, s))
+            }
+        }
+    };
+}
+
+sha256_cid_newtype!(
+    /// Content identifier for an ATProto DAG-CBOR record or MST/commit block
+    /// (CIDv1, codec `0x71`, SHA-256).
+    RecordCid,
+    DAG_CBOR_CODEC,
+    "record CID"
+);
 
 impl RecordCid {
-    pub fn new(cid: Cid) -> Option<Self> {
-        let hash = cid.hash();
-        if cid.codec() != DAG_CBOR_CODEC || hash.code() != SHA2_256_CODE {
-            return None;
-        }
-        let digest: [u8; SHA2_256_BYTES] = hash.digest().try_into().ok()?;
-
-        Some(Self(digest))
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        s.parse::<Cid>().ok().and_then(Self::new)
-    }
-
     pub fn from_dag_cbor(bytes: &[u8]) -> Self {
-        Self(Sha256::digest(bytes).into())
+        Self(Sha256Digest::hash(bytes))
     }
 
     pub fn of(body: &RecordBody) -> Self {
         Self::from_dag_cbor(body.as_bytes())
-    }
-
-    pub fn cid(self) -> Cid {
-        Cid::new_v1(DAG_CBOR_CODEC, sha2_256_multihash(&self.0))
-    }
-
-    pub const fn digest(self) -> Sha256Digest {
-        Sha256Digest(self.0)
-    }
-}
-
-impl fmt::Display for RecordCid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.cid(), f)
-    }
-}
-
-impl FromStr for RecordCid {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| ParseError::invalid("record CID", s))
     }
 }
 
@@ -172,41 +184,29 @@ impl Serialize for RecordCid {
 
 impl<'de> Deserialize<'de> for RecordCid {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            let raw = String::deserialize(deserializer)?;
-            Self::parse(&raw)
-                .ok_or_else(|| serde::de::Error::custom("record CID must be dag-cbor sha2-256"))
+        let parsed = if deserializer.is_human_readable() {
+            Self::parse(&String::deserialize(deserializer)?)
         } else {
-            let cid = Cid::deserialize(deserializer)?;
-            Self::new(cid)
-                .ok_or_else(|| serde::de::Error::custom("record CID must be dag-cbor sha2-256"))
-        }
+            Self::new(Cid::deserialize(deserializer)?)
+        };
+
+        parsed.ok_or_else(|| serde::de::Error::custom("record CID must be dag-cbor sha2-256"))
     }
 }
 
-/// Content identifier for an ATProto raw blob (CIDv1, codec `0x55`, SHA-256).
-///
-/// Serializes as `{"$link": "<cid>"}` in human-readable formats (JSON) and as a
-/// native IPLD link in binary formats (DAG-CBOR). Deserializes from either
-/// `"<cid>"` or `{"$link": "<cid>"}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlobCid(Sha256Digest);
+sha256_cid_newtype!(
+    /// Content identifier for an ATProto raw blob (CIDv1, codec `0x55`,
+    /// SHA-256).
+    ///
+    /// Serializes as `{"$link": "<cid>"}` in human-readable formats (JSON) and
+    /// as a native IPLD link in binary formats (DAG-CBOR). Deserializes from
+    /// either `"<cid>"` or `{"$link": "<cid>"}`.
+    BlobCid,
+    RAW_CODEC,
+    "blob CID"
+);
 
 impl BlobCid {
-    pub fn new(cid: Cid) -> Option<Self> {
-        let hash = cid.hash();
-        if cid.codec() != RAW_CODEC || hash.code() != SHA2_256_CODE {
-            return None;
-        }
-        let digest: [u8; SHA2_256_BYTES] = hash.digest().try_into().ok()?;
-
-        Some(Self(Sha256Digest::new(digest)))
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        s.parse::<Cid>().ok().and_then(Self::new)
-    }
-
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self(Sha256Digest::hash(bytes))
     }
@@ -214,34 +214,19 @@ impl BlobCid {
     pub const fn from_digest(digest: Sha256Digest) -> Self {
         Self(digest)
     }
-
-    pub fn cid(self) -> Cid {
-        Cid::new_v1(RAW_CODEC, sha2_256_multihash(&self.0.bytes()))
-    }
-
-    pub const fn digest(self) -> Sha256Digest {
-        self.0
-    }
-}
-
-impl fmt::Display for BlobCid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.cid(), f)
-    }
-}
-
-impl FromStr for BlobCid {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| ParseError::invalid("blob CID", s))
-    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct BlobLink {
     #[serde(rename = "$link")]
     link: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BlobCidJson {
+    Bare(String),
+    Linked(BlobLink),
 }
 
 impl Serialize for BlobCid {
@@ -257,37 +242,19 @@ impl Serialize for BlobCid {
     }
 }
 
-struct BlobCidVisitor;
-
-impl<'de> serde::de::Visitor<'de> for BlobCidVisitor {
-    type Value = BlobCid;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a blob CID string or a `{\"$link\": \"...\"}` object")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        BlobCid::parse(value)
-            .ok_or_else(|| E::custom("blob CID must be raw codec with sha2-256 hash"))
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        let link = BlobLink::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-        BlobCid::parse(&link.link).ok_or_else(|| {
-            serde::de::Error::custom("blob CID must be raw codec with sha2-256 hash")
-        })
-    }
-}
-
 impl<'de> Deserialize<'de> for BlobCid {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            deserializer.deserialize_any(BlobCidVisitor)
+        let parsed = if deserializer.is_human_readable() {
+            match BlobCidJson::deserialize(deserializer)? {
+                BlobCidJson::Bare(s) | BlobCidJson::Linked(BlobLink { link: s }) => Self::parse(&s),
+            }
         } else {
-            Self::new(Cid::deserialize(deserializer)?).ok_or_else(|| {
-                serde::de::Error::custom("blob CID must be raw codec with sha2-256 hash")
-            })
-        }
+            Self::new(Cid::deserialize(deserializer)?)
+        };
+
+        parsed.ok_or_else(|| {
+            serde::de::Error::custom("blob CID must be raw codec with sha2-256 hash")
+        })
     }
 }
 
@@ -311,10 +278,12 @@ impl RecordBody {
         if data.len() > MAX_RECORD_LEN {
             return Err(RecordBodyError::Oversized(data.len()));
         }
+
         let value: Ipld = serde_ipld_dagcbor::from_slice(&data)
             .map_err(|e| RecordBodyError::NotDagCbor(e.to_string()))?;
         let canonical = serde_ipld_dagcbor::to_vec(&value)
             .map_err(|e| RecordBodyError::NotDagCbor(e.to_string()))?;
+
         if canonical == data {
             Ok(Self(data))
         } else {
@@ -358,22 +327,6 @@ impl RecordBody {
 #[error("MST key of {0} bytes exceeds {MST_KEY_MAX_BYTES} byte limit")]
 pub struct MstKeyTooLong(pub usize);
 
-/// Validated ATProto MST key (`<collection>/<rkey>`, <= 256 bytes).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MstKey(String);
-
-impl MstKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for MstKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(&self.0)
-    }
-}
-
 /// Error parsing a record address from an AT-URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AddressParseError {
@@ -395,6 +348,7 @@ pub struct RecordAddress {
 impl RecordAddress {
     pub fn new(collection: RecordCollection, rkey: RecordRkey) -> Result<Self, MstKeyTooLong> {
         let len = collection.as_str().len() + 1 + rkey.as_str().len();
+
         if len > MST_KEY_MAX_BYTES {
             Err(MstKeyTooLong(len))
         } else {
@@ -410,12 +364,8 @@ impl RecordAddress {
         &self.rkey
     }
 
-    pub fn mst_key(&self) -> MstKey {
-        MstKey(format!(
-            "{}/{}",
-            self.collection.as_str(),
-            self.rkey.as_str()
-        ))
+    pub fn mst_key(&self) -> String {
+        format!("{}/{}", self.collection.as_str(), self.rkey.as_str())
     }
 
     pub fn at_uri(&self, repo: &RepoDid) -> AtUri {
@@ -445,7 +395,9 @@ impl<'de> Deserialize<'de> for RecordAddress {
             collection: RecordCollection,
             rkey: RecordRkey,
         }
+
         let raw = Raw::deserialize(deserializer)?;
+
         Self::new(raw.collection, raw.rkey).map_err(serde::de::Error::custom)
     }
 }
@@ -485,41 +437,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_digest_from_str_and_serde_round_trips() {
+    fn cids_digest_and_record_body_round_trips() {
         let digest = Sha256Digest::hash(b"prusik-sha256");
-        let hex = digest.to_hex();
-        assert_eq!(digest.to_string(), hex);
-        assert_eq!(hex.parse::<Sha256Digest>().unwrap(), digest);
+        assert_eq!(digest.to_hex().parse::<Sha256Digest>().unwrap(), digest);
         assert!("not-hex".parse::<Sha256Digest>().is_err());
 
-        let json = serde_json::to_value(digest).unwrap();
-        assert_eq!(json, serde_json::Value::String(hex));
+        let d_json = serde_json::to_value(digest).unwrap();
+        assert_eq!(d_json, serde_json::Value::String(digest.to_hex()));
         assert_eq!(
-            serde_json::from_value::<Sha256Digest>(json).unwrap(),
+            serde_json::from_value::<Sha256Digest>(d_json).unwrap(),
             digest
         );
 
-        let cbor = serde_ipld_dagcbor::to_vec(&digest).unwrap();
+        let d_cbor = serde_ipld_dagcbor::to_vec(&digest).unwrap();
         assert_eq!(
-            serde_ipld_dagcbor::from_slice::<Sha256Digest>(&cbor).unwrap(),
+            serde_ipld_dagcbor::from_slice::<Sha256Digest>(&d_cbor).unwrap(),
             digest
         );
-    }
 
-    #[test]
-    fn record_and_blob_cids_enforce_codecs() {
-        let body = RecordBody::from_cbor(&"prusik").unwrap();
-        let rec_cid = body.cid();
-        assert_eq!(RecordCid::parse(&rec_cid.to_string()), Some(rec_cid));
-
+        let rec_cid = RecordBody::from_cbor(&"prusik").unwrap().cid();
         let blob_cid = BlobCid::from_bytes(b"hello blob");
+        assert_eq!(RecordCid::parse(&rec_cid.to_string()), Some(rec_cid));
         assert_eq!(BlobCid::parse(&blob_cid.to_string()), Some(blob_cid));
-
-        // Wrong codecs are rejected
         assert_eq!(RecordCid::new(blob_cid.cid()), None);
         assert_eq!(BlobCid::new(rec_cid.cid()), None);
 
-        // RecordCid JSON serializes as plain CID string and round-trips cleanly
         let rec_json = serde_json::to_value(rec_cid).unwrap();
         assert_eq!(rec_json, serde_json::Value::String(rec_cid.to_string()));
         assert_eq!(
@@ -527,62 +469,54 @@ mod tests {
             rec_cid
         );
         assert!(
-            serde_json::from_value::<RecordCid>(serde_json::Value::String(blob_cid.to_string()))
-                .is_err()
+            serde_json::from_value::<RecordCid>(serde_json::json!(blob_cid.to_string())).is_err()
         );
 
-        // RecordCid DAG-CBOR serializes as native IPLD CID link (tag 42) and
-        // round-trips cleanly
         let rec_cbor = serde_ipld_dagcbor::to_vec(&rec_cid).unwrap();
         assert_eq!(
             serde_ipld_dagcbor::from_slice::<RecordCid>(&rec_cbor).unwrap(),
             rec_cid
         );
-        let raw_blob_cbor = serde_ipld_dagcbor::to_vec(&blob_cid.cid()).unwrap();
-        assert!(serde_ipld_dagcbor::from_slice::<RecordCid>(&raw_blob_cbor).is_err());
 
-        // BlobCid JSON serializes as {"$link": "..."} and deserializes both
-        // forms
-        let json = serde_json::to_value(blob_cid).unwrap();
-        assert_eq!(json, serde_json::json!({ "$link": blob_cid.to_string() }));
-        assert_eq!(serde_json::from_value::<BlobCid>(json).unwrap(), blob_cid);
+        let blob_json = serde_json::to_value(blob_cid).unwrap();
         assert_eq!(
-            serde_json::from_value::<BlobCid>(serde_json::Value::String(blob_cid.to_string()))
-                .unwrap(),
+            blob_json,
+            serde_json::json!({ "$link": blob_cid.to_string() })
+        );
+        assert_eq!(
+            serde_json::from_value::<BlobCid>(blob_json).unwrap(),
+            blob_cid
+        );
+        assert_eq!(
+            serde_json::from_value::<BlobCid>(serde_json::json!(blob_cid.to_string())).unwrap(),
             blob_cid
         );
 
-        // BlobCid DAG-CBOR round-trips as native IPLD CID link
         let blob_cbor = serde_ipld_dagcbor::to_vec(&blob_cid).unwrap();
         assert_eq!(
             serde_ipld_dagcbor::from_slice::<BlobCid>(&blob_cbor).unwrap(),
             blob_cid
         );
+        assert!(serde_ipld_dagcbor::from_slice::<RecordCid>(&blob_cbor).is_err());
         assert!(serde_ipld_dagcbor::from_slice::<BlobCid>(&rec_cbor).is_err());
-    }
 
-    #[test]
-    fn record_body_rejects_non_canonical_dag_cbor() {
         assert!(RecordBody::new(vec![0x05]).is_ok());
-        // Strict `serde_ipld_dagcbor` 0.7+ rejects non-minimal integers and
-        // unsorted map keys directly at decode time (`NotDagCbor`), with the
-        // re-encode comparison (`NotCanonical`) as defense in depth.
-        assert!(matches!(
-            RecordBody::new(vec![0x18, 0x05]),
-            Err(RecordBodyError::NotDagCbor(_) | RecordBodyError::NotCanonical(_))
-        ));
-        assert!(matches!(
-            RecordBody::new(vec![0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x01]),
-            Err(RecordBodyError::NotDagCbor(_) | RecordBodyError::NotCanonical(_))
-        ));
+
+        for bad in [
+            vec![0x18, 0x05],
+            vec![0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x01],
+        ] {
+            assert!(matches!(
+                RecordBody::new(bad),
+                Err(RecordBodyError::NotDagCbor(_) | RecordBodyError::NotCanonical(_))
+            ));
+        }
+
         assert!(matches!(
             RecordBody::new(vec![0; MAX_RECORD_LEN + 1]),
             Err(RecordBodyError::Oversized(_))
         ));
-    }
 
-    #[test]
-    fn record_address_round_trips() {
         let repo = RepoDid::new("did:plc:squid").unwrap();
         let addr = RecordAddress::new(
             RecordCollection::new("org.tangled.track.ticket").unwrap(),
@@ -590,6 +524,7 @@ mod tests {
         )
         .unwrap();
         let uri = addr.at_uri(&repo);
+
         assert_eq!(
             uri.as_str(),
             "at://did:plc:squid/org.tangled.track.ticket/3lubrptx57d22"

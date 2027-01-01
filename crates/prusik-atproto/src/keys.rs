@@ -62,14 +62,19 @@ pub fn encode_multikey(codec: KeyCodec, raw_bytes: &[u8]) -> String {
     format!("z{}", bs58::encode(prefixed).into_string())
 }
 
-/// Decodes a base58btc Multikey string (`z...`) into its [`PublicKey`].
-pub fn decode_multikey(multibase: &str) -> Result<PublicKey, KeyError> {
+pub(crate) fn decode_base58_multibase(multibase: &str) -> Result<Vec<u8>, KeyError> {
     let encoded = multibase
         .strip_prefix('z')
         .ok_or(KeyError::MissingMultibasePrefix)?;
-    let raw = bs58::decode(encoded)
+
+    bs58::decode(encoded)
         .into_vec()
-        .map_err(|e| KeyError::InvalidBase58(e.to_string()))?;
+        .map_err(|e| KeyError::InvalidBase58(e.to_string()))
+}
+
+/// Decodes a base58btc Multikey string (`z...`) into its [`PublicKey`].
+pub fn decode_multikey(multibase: &str) -> Result<PublicKey, KeyError> {
+    let raw = decode_base58_multibase(multibase)?;
     let (code, key_bytes) = decode_uvarint(&raw)?;
     let codec = match code {
         SECP256K1_MULTICODEC => KeyCodec::Secp256k1,
@@ -96,40 +101,32 @@ pub fn did_key_secp256k1(compressed: &[u8; 33]) -> String {
     format!("did:key:{}", multikey_secp256k1(compressed))
 }
 
-/// Verifies a 64-byte compact `R || S` ECDSA signature using secp256k1
-/// (`ES256K`).
-pub fn verify_secp256k1(
-    public_key_sec1: &[u8],
-    message: &[u8],
-    signature: &[u8],
-) -> Result<(), KeyError> {
-    let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(public_key_sec1)
-        .map_err(|e| KeyError::InvalidPublicKey(e.to_string()))?;
-    let sig = k256::ecdsa::Signature::from_slice(signature)
-        .map_err(|_| KeyError::InvalidSignatureEncoding)?;
-    // Normalize S so valid ECDSA signatures verify even if produced without
-    // low-S normalization, while invalid signatures are still rejected.
-    let normalized = sig.normalize_s();
+macro_rules! define_ecdsa_verify {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident, $curve:ident) => {
+        $(#[$meta])*
+        $vis fn $name(
+            public_key_sec1: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), KeyError> {
+            let vk = $curve::ecdsa::VerifyingKey::from_sec1_bytes(public_key_sec1)
+                .map_err(|e| KeyError::InvalidPublicKey(e.to_string()))?;
+            let sig = $curve::ecdsa::Signature::from_slice(signature)
+                .map_err(|_| KeyError::InvalidSignatureEncoding)?;
 
-    vk.verify(message, &normalized)
-        .map_err(|_| KeyError::VerificationFailed)
+            vk.verify(message, &sig.normalize_s())
+                .map_err(|_| KeyError::VerificationFailed)
+        }
+    };
 }
 
-/// Verifies a 64-byte compact `R || S` ECDSA signature using P-256 (`ES256`).
-pub fn verify_p256(
-    public_key_sec1: &[u8],
-    message: &[u8],
-    signature: &[u8],
-) -> Result<(), KeyError> {
-    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key_sec1)
-        .map_err(|e| KeyError::InvalidPublicKey(e.to_string()))?;
-    let sig = p256::ecdsa::Signature::from_slice(signature)
-        .map_err(|_| KeyError::InvalidSignatureEncoding)?;
-    let normalized = sig.normalize_s();
-
-    vk.verify(message, &normalized)
-        .map_err(|_| KeyError::VerificationFailed)
-}
+define_ecdsa_verify!(
+    /// Verifies a 64-byte compact `R || S` ECDSA signature using secp256k1
+    /// (`ES256K`).
+    pub fn verify_secp256k1,
+    k256
+);
+define_ecdsa_verify!(pub(crate) fn verify_p256, p256);
 
 /// Pure-Rust secp256k1 signer implementing [`prusik_ports::Signer`] with
 /// canonical low-S output.
@@ -153,6 +150,7 @@ impl K256Signer {
     pub fn from_slice(secret: &[u8]) -> Result<Self, KeyError> {
         let key =
             k256::ecdsa::SigningKey::from_slice(secret).map_err(|_| KeyError::InvalidSigningKey)?;
+
         Ok(Self { key })
     }
 
@@ -205,6 +203,7 @@ mod tests {
         let compressed = signer.public_key_compressed();
         let mk = multikey_secp256k1(&compressed);
         assert!(mk.starts_with("zQ3sh"));
+
         let decoded = decode_multikey(&mk).unwrap();
         assert_eq!(decoded.codec, KeyCodec::Secp256k1);
         assert_eq!(decoded.bytes, compressed);
@@ -213,12 +212,14 @@ mod tests {
         let p256_pub = p256_key.verifying_key().to_sec1_point(true);
         let p256_mk = encode_multikey(KeyCodec::P256, p256_pub.as_bytes());
         assert!(p256_mk.starts_with("zDn"));
+
         let decoded_p256 = decode_multikey(&p256_mk).unwrap();
         assert_eq!(decoded_p256.codec, KeyCodec::P256);
         assert_eq!(decoded_p256.bytes, p256_pub.as_bytes());
 
         let ed_mk = encode_multikey(KeyCodec::Ed25519, &[9u8; 32]);
         assert!(ed_mk.starts_with("z6Mk"));
+
         let decoded_ed = decode_multikey(&ed_mk).unwrap();
         assert_eq!(decoded_ed.codec, KeyCodec::Ed25519);
     }
@@ -229,6 +230,7 @@ mod tests {
         let sig = signer.sign_secp256k1(b"prusik").unwrap();
         let parsed = k256::ecdsa::Signature::from_slice(&sig).unwrap();
         assert_eq!(parsed.normalize_s(), parsed, "must be low-S");
+
         verify_secp256k1(&signer.public_key_compressed(), b"prusik", &sig).unwrap();
         assert!(verify_secp256k1(&signer.public_key_compressed(), b"other", &sig).is_err());
 

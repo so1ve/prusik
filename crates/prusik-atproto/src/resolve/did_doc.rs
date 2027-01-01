@@ -4,7 +4,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::AtprotoError;
-use crate::keys::{KeyCodec, KeyError, PublicKey, decode_multikey};
+use crate::keys::{KeyCodec, PublicKey, decode_base58_multibase, decode_multikey};
 use crate::plc::{
     ATPROTO_METHOD, ATPROTO_PDS_SERVICE, KNOT_HOME_SERVICE, KNOT_HOME_TYPE, PDS_SERVICE_TYPE,
     TANGLED_INDEXER_SERVICE, TANGLED_INDEXER_TYPE, TANGLED_SPINDLE_SERVICE, TANGLED_SPINDLE_TYPE,
@@ -32,7 +32,9 @@ pub struct ResolvedIdentity {
 
 impl ResolvedIdentity {
     pub fn pds(&self) -> Result<&Url, AtprotoError> {
-        self.pds.as_ref().ok_or(AtprotoError::MissingPds)
+        self.pds.as_ref().ok_or_else(|| {
+            AtprotoError::Resolution("DID document missing #atproto_pds service endpoint".into())
+        })
     }
 
     pub fn primary_handle(&self) -> Option<&Handle> {
@@ -82,14 +84,20 @@ fn has_fragment(id: &str, fragment: &str) -> bool {
 /// Computes the HTTP(S) document URL for a `did:plc` or `did:web` identifier.
 pub fn document_url(did: &AccountDid, plc_directory: &Url) -> Result<Url, AtprotoError> {
     let raw = did.as_str();
+
     if raw.starts_with("did:plc:") {
         let base = plc_directory.as_str().trim_end_matches('/');
-        Url::parse(&format!("{base}/{raw}"))
-            .map_err(|_| AtprotoError::UnresolvableDid(raw.to_owned()))
+        Url::parse(&format!("{base}/{raw}")).map_err(|_| {
+            AtprotoError::InvalidDid(format!("DID {raw} cannot be mapped to a document URL"))
+        })
     } else if let Some(rest) = raw.strip_prefix("did:web:") {
-        web_document_url(rest).ok_or_else(|| AtprotoError::UnresolvableDid(raw.to_owned()))
+        web_document_url(rest).ok_or_else(|| {
+            AtprotoError::InvalidDid(format!("DID {raw} cannot be mapped to a document URL"))
+        })
     } else {
-        Err(AtprotoError::UnsupportedDidMethod(raw.to_owned()))
+        Err(AtprotoError::InvalidDid(format!(
+            "unsupported DID method: {raw}"
+        )))
     }
 }
 
@@ -102,7 +110,9 @@ fn is_invalid_web_path_segment(seg: &str) -> bool {
     {
         return true;
     }
+
     let normalized = seg.replace("%2e", ".").replace("%2E", ".");
+
     matches!(normalized.as_str(), "." | "..")
 }
 
@@ -128,13 +138,14 @@ pub fn parse_did_document(
     expected_did: &AccountDid,
     body: &[u8],
 ) -> Result<ResolvedIdentity, AtprotoError> {
-    let doc: DidDocWire =
-        serde_json::from_slice(body).map_err(|e| AtprotoError::MalformedDocument(e.to_string()))?;
+    let doc: DidDocWire = serde_json::from_slice(body)
+        .map_err(|e| AtprotoError::Resolution(format!("malformed DID document: {e}")))?;
     if AccountDid::new(&doc.id).ok().as_ref() != Some(expected_did) {
-        return Err(AtprotoError::DidMismatch {
-            requested: expected_did.as_str().to_owned(),
-            document: doc.id,
-        });
+        return Err(AtprotoError::Resolution(format!(
+            "DID document id {:?} does not match requested {:?}",
+            doc.id,
+            expected_did.as_str()
+        )));
     }
 
     let signing_key = doc
@@ -148,7 +159,7 @@ pub fn parse_did_document(
                 )
                 && vm.public_key_multibase.is_some()
         })
-        .ok_or(AtprotoError::MissingSigningKey)
+        .ok_or_else(|| AtprotoError::Resolution("DID document missing #atproto signing key".into()))
         .and_then(extract_method_key)?;
 
     let pds = doc
@@ -214,34 +225,33 @@ fn extract_http_service_endpoint(service: &ServiceWire) -> Option<Url> {
 }
 
 fn extract_method_key(vm: &VerificationMethodWire) -> Result<PublicKey, AtprotoError> {
-    let multibase = vm
-        .public_key_multibase
-        .as_deref()
-        .ok_or(AtprotoError::MissingSigningKey)?;
+    let multibase = vm.public_key_multibase.as_deref().ok_or_else(|| {
+        AtprotoError::Resolution("DID document missing #atproto signing key".into())
+    })?;
 
     match vm.kind.as_str() {
         "Multikey" => Ok(decode_multikey(multibase)?),
-        LEGACY_K256_KIND => decode_legacy_key(KeyCodec::Secp256k1, multibase),
-        LEGACY_P256_KIND => decode_legacy_key(KeyCodec::P256, multibase),
-        _ => Err(AtprotoError::MissingSigningKey),
+        LEGACY_K256_KIND => Ok(PublicKey {
+            codec: KeyCodec::Secp256k1,
+            bytes: decode_base58_multibase(multibase)?,
+        }),
+        LEGACY_P256_KIND => Ok(PublicKey {
+            codec: KeyCodec::P256,
+            bytes: decode_base58_multibase(multibase)?,
+        }),
+        _ => Err(AtprotoError::Resolution(
+            "DID document missing #atproto signing key".into(),
+        )),
     }
 }
 
-fn decode_legacy_key(codec: KeyCodec, multibase: &str) -> Result<PublicKey, AtprotoError> {
-    let encoded = multibase
-        .strip_prefix('z')
-        .ok_or(KeyError::MissingMultibasePrefix)?;
-    let bytes = bs58::decode(encoded)
-        .into_vec()
-        .map_err(|e| KeyError::InvalidBase58(e.to_string()))?;
-
-    Ok(PublicKey { codec, bytes })
-}
-
 fn parse_http_url(raw: &str) -> Result<Url, AtprotoError> {
-    let url = Url::parse(raw).map_err(|_| AtprotoError::BadEndpoint(raw.to_owned()))?;
+    let url = Url::parse(raw)
+        .map_err(|_| AtprotoError::Resolution(format!("invalid service endpoint URL: {raw}")))?;
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-        return Err(AtprotoError::BadEndpoint(raw.to_owned()));
+        return Err(AtprotoError::Resolution(format!(
+            "invalid service endpoint URL: {raw}"
+        )));
     }
 
     Ok(url)
@@ -256,13 +266,13 @@ pub async fn resolve_did(
 ) -> Result<ResolvedIdentity, AtprotoError> {
     let url = document_url(did, plc_directory)?;
     let resp = http.execute(HttpRequest::get(url)).await?;
+
     if !resp.status.is_success() {
         let code = resp.status.as_u16();
         return if matches!(code, 404 | 410) {
-            Err(AtprotoError::DidGone {
-                did: did.clone(),
-                status: code,
-            })
+            Err(AtprotoError::Resolution(format!(
+                "DID {did} not found (HTTP {code})"
+            )))
         } else {
             Err(AtprotoError::HttpStatus { status: code })
         };

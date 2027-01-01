@@ -1,8 +1,6 @@
 //! Portable zero-IO XRPC HTTP client over [`prusik_ports::HttpClient`] and
 //! knot-signed Service JWT minting.
 
-use std::fmt;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -32,16 +30,18 @@ pub fn sign_knot_service_jwt(
     lxm: &str,
 ) -> Result<String, AtprotoError> {
     if audience.trim().is_empty() {
-        return Err(AtprotoError::Jwt(JwtError::MalformedAudience(
-            audience.to_owned(),
-        )));
+        return Err(AtprotoError::Jwt(JwtError::Invalid(format!(
+            "malformed audience DID {audience:?}"
+        ))));
     }
+
     let lxm_nsid = Nsid::new(lxm)?;
     let now = clock.now_unix_seconds();
     let mut nonce = [0u8; 16];
     entropy.fill_bytes(&mut nonce)?;
     let jti = lowercase_hex(&nonce);
-    let jwt = mint_service_jwt(
+
+    mint_service_jwt(
         signer,
         ServiceJwtClaims {
             iss: knot_id.as_str(),
@@ -51,9 +51,7 @@ pub fn sign_knot_service_jwt(
             iat: now,
             exp: now.saturating_add(KNOT_SERVICE_JWT_TTL_SECS),
         },
-    )?;
-
-    Ok(jwt.as_str().to_owned())
+    )
 }
 
 /// Authentication strategy attached to an outbound XRPC request.
@@ -78,30 +76,6 @@ pub enum XrpcAuth<'a> {
     },
 }
 
-impl fmt::Debug for XrpcAuth<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::None => f.write_str("XrpcAuth::None"),
-            Self::Bearer(_) => f
-                .debug_tuple("XrpcAuth::Bearer")
-                .field(&"<redacted>")
-                .finish(),
-            Self::Basic { username, .. } => f
-                .debug_struct("XrpcAuth::Basic")
-                .field("username", username)
-                .field("password", &"<redacted>")
-                .finish(),
-            Self::KnotServiceJwt {
-                knot_id, audience, ..
-            } => f
-                .debug_struct("XrpcAuth::KnotServiceJwt")
-                .field("knot_id", knot_id)
-                .field("audience", audience)
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct XrpcErrorPayload {
     error: Option<String>,
@@ -114,21 +88,17 @@ fn format_http_error(
     message: Option<&str>,
     body: &str,
 ) -> String {
-    match (
-        error.filter(|s| !s.is_empty()),
-        message.filter(|s| !s.is_empty()),
-    ) {
-        (Some(err), Some(msg)) => format!("HTTP {status} {err}: {msg}"),
-        (Some(err), None) => format!("HTTP {status} {err}"),
-        (None, Some(msg)) => format!("HTTP {status}: {msg}"),
-        (None, None) => {
-            let trimmed = body.trim();
-            if trimmed.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                format!("HTTP {status}: {trimmed}")
-            }
-        }
+    let err = error.filter(|s| !s.is_empty());
+    let detail = message.filter(|s| !s.is_empty()).or_else(|| {
+        let trimmed = body.trim();
+        (err.is_none() && !trimmed.is_empty()).then_some(trimmed)
+    });
+
+    match (err, detail) {
+        (Some(e), Some(m)) => format!("HTTP {status} {e}: {m}"),
+        (Some(e), None) => format!("HTTP {status} {e}"),
+        (None, Some(m)) => format!("HTTP {status}: {m}"),
+        (None, None) => format!("HTTP {status}"),
     }
 }
 
@@ -161,6 +131,7 @@ fn decode_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, XrpcError> {
     } else {
         body
     };
+
     serde_json::from_slice(slice).map_err(|err| XrpcError::Decode(err.to_string()))
 }
 
@@ -183,6 +154,7 @@ impl<'a> XrpcClient<'a> {
                 "base URL must use http:// or https:// with a host, got {base_url}"
             )));
         }
+
         if base_url.query().is_some() || base_url.fragment().is_some() {
             return Err(XrpcError::InvalidUrl(format!(
                 "query strings and fragments are not allowed in base URL {base_url:?}"
@@ -215,10 +187,7 @@ impl<'a> XrpcClient<'a> {
         url
     }
 
-    /// Attaches authentication & configured headers, executes `req` over the
-    /// underlying [`HttpClient`], and maps non-2xx responses into
-    /// [`XrpcError::Http`].
-    pub async fn execute_raw<E: XrpcEndpoint>(
+    async fn execute_raw<E: XrpcEndpoint>(
         &self,
         mut req: HttpRequest,
         auth: XrpcAuth<'_>,
@@ -254,6 +223,7 @@ impl<'a> XrpcClient<'a> {
                         }
                         Err(other) => return Err(XrpcError::Serialize(other.to_string())),
                     };
+
                 Some(format!("Bearer {jwt}"))
             }
         };
@@ -278,6 +248,7 @@ impl<'a> XrpcClient<'a> {
             ),
             Err(_) => (None, None),
         };
+
         Err(XrpcError::Http {
             status: resp.status,
             error,
@@ -324,6 +295,7 @@ impl<'a> XrpcClient<'a> {
         const {
             assert!(matches!(E::METHOD, XrpcMethod::Post));
         }
+
         let url = self.endpoint_url::<E>(None);
         let mut req = HttpRequest::post(url, body_json.into());
         req.headers.insert(
@@ -346,6 +318,7 @@ impl<'a> XrpcClient<'a> {
         }
         let body =
             serde_json::to_vec(input).map_err(|err| XrpcError::Serialize(err.to_string()))?;
+
         self.post_json_raw::<P>(Bytes::from(body), auth).await
     }
 

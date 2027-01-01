@@ -26,12 +26,19 @@ use crate::AtprotoError;
 
 /// Encodes an [`Ipld`] value into canonical DAG-CBOR bytes.
 pub fn encode(value: &Ipld) -> Result<Vec<u8>, AtprotoError> {
-    serde_ipld_dagcbor::to_vec(value).map_err(|e| AtprotoError::Encode(e.to_string()))
+    serde_ipld_dagcbor::to_vec(value)
+        .map_err(|e| AtprotoError::Internal(format!("encoding error: {e}")))
 }
 
 /// Decodes a single DAG-CBOR value from `bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Ipld, AtprotoError> {
-    serde_ipld_dagcbor::from_slice(bytes).map_err(|e| AtprotoError::Decode(e.to_string()))
+    serde_ipld_dagcbor::from_slice(bytes)
+        .map_err(|e| AtprotoError::Internal(format!("dag-cbor decode failed: {e}")))
+}
+
+fn encode_cbor<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, AtprotoError> {
+    serde_ipld_dagcbor::to_vec(value)
+        .map_err(|e| AtprotoError::Internal(format!("encoding error: {e}")))
 }
 
 fn fields<const N: usize>(entries: [(&str, Ipld); N]) -> BTreeMap<String, Ipld> {

@@ -38,6 +38,7 @@ fn layer(key: &str) -> u32 {
             break;
         }
     }
+
     zeros / 2
 }
 
@@ -66,10 +67,7 @@ pub fn build(records: &BTreeMap<String, Cid>) -> Result<Tree, AtprotoError> {
 /// For ATProto Sync v1.1 non-inclusion proofs, this includes the lookup path
 /// for `target_key` plus the paths to its immediate sorted predecessor and
 /// successor neighbors, deduplicated by CID.
-pub(super) fn proof(
-    records: &BTreeMap<String, Cid>,
-    target_key: &str,
-) -> Result<Tree, AtprotoError> {
+pub fn proof(records: &BTreeMap<String, Cid>, target_key: &str) -> Result<Tree, AtprotoError> {
     let mut targets = [""; 3];
     targets[0] = target_key;
     let mut len = 1;
@@ -82,6 +80,7 @@ pub(super) fn proof(
             targets[len] = prev_key.as_str();
             len += 1;
         }
+
         if let Some((next_key, _)) = records
             .range::<str, _>((Bound::Excluded(target_key), Bound::Unbounded))
             .next()
@@ -106,6 +105,7 @@ fn build_filtered(records: &BTreeMap<String, Cid>, keep: Keep<'_>) -> Result<Tre
     let height = leaves.iter().map(|leaf| leaf.layer).max().unwrap_or(0);
     let mut nodes = Vec::new();
     let root = build_node(&leaves, height, keep, &mut nodes)?;
+
     Ok(Tree { root, nodes })
 }
 
@@ -129,6 +129,7 @@ fn build_node(
                     len += 1;
                 }
             }
+
             (true, routed, len)
         }
     };
@@ -140,6 +141,7 @@ fn build_node(
             if run.is_empty() {
                 return Ok(None);
             }
+
             match keep {
                 Keep::All => build_node(run, height - 1, Keep::All, nodes).map(Some),
                 Keep::Targets(_) => {
@@ -151,6 +153,7 @@ fn build_node(
                             child_len += 1;
                         }
                     }
+
                     build_node(
                         run,
                         height - 1,
@@ -171,6 +174,7 @@ fn build_node(
             let key = leaf.key.as_bytes();
             let shared = previous.iter().zip(key).take_while(|(a, b)| a == b).count();
             previous = key;
+
             map([
                 ("k", Ipld::Bytes(key[shared..].to_vec())),
                 ("p", Ipld::Integer(shared as i128)),
@@ -185,6 +189,7 @@ fn build_node(
     if keep_this {
         nodes.push((cid, bytes));
     }
+
     Ok(cid)
 }
 
@@ -218,36 +223,39 @@ struct DecodedNode {
 
 fn decode_mst_node(bytes: &[u8]) -> Result<DecodedNode, AtprotoError> {
     let raw: RawMstNode = serde_ipld_dagcbor::from_slice(bytes)
-        .map_err(|e| AtprotoError::Record(format!("invalid MST node: {e}")))?;
+        .map_err(|e| AtprotoError::Internal(format!("invalid MST node: {e}")))?;
 
     let mut entries: Vec<DecodedEntry> = Vec::with_capacity(raw.e.len());
     for entry in raw.e {
         let prev_key = entries.last().map(|e| e.key.as_bytes()).unwrap_or(&[]);
         if entry.p > prev_key.len() {
-            return Err(AtprotoError::Record(
+            return Err(AtprotoError::Internal(
                 "MST prefix length exceeds previous key".into(),
             ));
         }
+
         let full_len = entry
             .p
             .checked_add(entry.k.len())
-            .ok_or_else(|| AtprotoError::Record("MST key length overflow".into()))?;
+            .ok_or_else(|| AtprotoError::Internal("MST key length overflow".into()))?;
         if full_len > DECODE_MST_KEY_MAX_BYTES {
-            return Err(AtprotoError::Record(format!(
+            return Err(AtprotoError::Internal(format!(
                 "MST key length {full_len} exceeds limit of {DECODE_MST_KEY_MAX_BYTES} bytes"
             )));
         }
+
         let mut full_key = Vec::with_capacity(full_len);
         full_key.extend_from_slice(&prev_key[..entry.p]);
         full_key.extend_from_slice(&entry.k);
         let key = String::from_utf8(full_key)
-            .map_err(|_| AtprotoError::Record("MST key is not valid UTF-8".into()))?;
+            .map_err(|_| AtprotoError::Internal("MST key is not valid UTF-8".into()))?;
         entries.push(DecodedEntry {
             key,
             value: entry.v,
             right: entry.t,
         });
     }
+
     Ok(DecodedNode {
         left: raw.l,
         entries,
@@ -263,6 +271,7 @@ pub fn read_tree(
     let mut out = BTreeMap::new();
     let mut visited = HashSet::new();
     read_node(root, blocks, 0, &mut visited, &mut out)?;
+
     Ok(out)
 }
 
@@ -274,29 +283,33 @@ fn read_node(
     out: &mut BTreeMap<String, Cid>,
 ) -> Result<(), AtprotoError> {
     if depth > MAX_MST_DEPTH {
-        return Err(AtprotoError::Record(format!(
+        return Err(AtprotoError::Internal(format!(
             "MST depth exceeds maximum of {MAX_MST_DEPTH}"
         )));
     }
+
     if !visited.insert(cid) {
-        return Err(AtprotoError::Record(format!(
+        return Err(AtprotoError::Internal(format!(
             "cyclic or duplicate MST node {cid}"
         )));
     }
+
     let bytes = blocks
         .get(&cid)
-        .ok_or_else(|| AtprotoError::Record(format!("missing MST node block {cid}")))?;
+        .ok_or_else(|| AtprotoError::Internal(format!("missing MST node block {cid}")))?;
     let node = decode_mst_node(bytes)?;
 
     if let Some(left) = node.left {
         read_node(left, blocks, depth + 1, visited, out)?;
     }
+
     for entry in node.entries {
         out.insert(entry.key, entry.value);
         if let Some(right) = entry.right {
             read_node(right, blocks, depth + 1, visited, out)?;
         }
     }
+
     Ok(())
 }
 
@@ -323,8 +336,10 @@ mod tests {
                     Ordering::Greater => next = entry.right,
                 }
             }
+
             current = next;
         }
+
         Ok(None)
     }
 
@@ -343,6 +358,7 @@ mod tests {
         let empty = BTreeMap::new();
         let empty_tree = build(&empty).unwrap();
         assert_eq!(empty_tree.nodes.len(), 1);
+
         let blocks: BTreeMap<Cid, Vec<u8>> = empty_tree.nodes.into_iter().collect();
         assert_eq!(read_tree(empty_tree.root, &blocks).unwrap(), empty);
 
@@ -358,6 +374,7 @@ mod tests {
             tree.nodes.len() > 1,
             "64 keys should span multiple MST nodes"
         );
+
         let block_map: BTreeMap<Cid, Vec<u8>> = tree.nodes.into_iter().collect();
         let recovered = read_tree(tree.root, &block_map).unwrap();
         assert_eq!(recovered, records);
@@ -369,6 +386,7 @@ mod tests {
         assert_eq!(p.root, tree.root);
         assert!(!p.nodes.is_empty());
         assert!(p.nodes.len() < block_map.len());
+
         let p_map: BTreeMap<Cid, Vec<u8>> = p.nodes.into_iter().collect();
         assert_eq!(
             lookup_in_proof(p.root, present_key, &p_map).unwrap(),
@@ -380,6 +398,7 @@ mod tests {
         let missing_key = "org.tangled.track.ticket/3lubrptx57d10a";
         let missing = proof(&records, missing_key).unwrap();
         assert_eq!(missing.root, tree.root);
+
         let unique_cids: HashSet<Cid> = missing.nodes.iter().map(|(c, _)| *c).collect();
         assert_eq!(unique_cids.len(), missing.nodes.len());
 

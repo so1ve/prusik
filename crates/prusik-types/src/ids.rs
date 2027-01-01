@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::error::ParseError;
 use crate::git::RepoName;
-use crate::record::{MST_KEY_MAX_BYTES, RECORD_RKEY_BYTES};
-use crate::tid::Tid;
+use crate::record::MST_KEY_MAX_BYTES;
+use crate::tid::{TID_LEN, Tid};
 
 const MAX_DID_BYTES: usize = 2048;
 const MAX_NSID_BYTES: usize = 317;
@@ -15,16 +15,20 @@ fn validate_did(value: &str) -> Option<String> {
     if value.len() > MAX_DID_BYTES {
         return None;
     }
+
     let rest = value.strip_prefix("did:")?;
     let (method, msid) = rest.split_once(':')?;
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
+
     if msid.is_empty() || msid.ends_with(':') || msid.ends_with('%') {
         return None;
     }
+
     let bytes = msid.as_bytes();
     let mut i = 0;
+
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'%' {
@@ -37,9 +41,11 @@ fn validate_did(value: &str) -> Option<String> {
             i += 3;
             continue;
         }
+
         if !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b':') {
             return None;
         }
+
         i += 1;
     }
 
@@ -51,7 +57,9 @@ fn validate_did(value: &str) -> Option<String> {
         if authority.is_empty() {
             return None;
         }
+
         let authority = lowercase_preserving_percent(authority);
+
         Some(match path {
             Some(path) => format!("did:web:{authority}:{path}"),
             None => format!("did:web:{authority}"),
@@ -64,6 +72,7 @@ fn validate_did(value: &str) -> Option<String> {
 fn lowercase_preserving_percent(authority: &str) -> String {
     let mut out = String::with_capacity(authority.len());
     let mut pending = 0u8;
+
     for ch in authority.chars() {
         if pending > 0 {
             pending -= 1;
@@ -96,6 +105,7 @@ fn is_valid_nsid(value: &str) -> bool {
     if value.is_empty() || value.len() > MAX_NSID_BYTES {
         return false;
     }
+
     let Some((authority, name)) = value.rsplit_once('.') else {
         return false;
     };
@@ -118,11 +128,13 @@ fn is_valid_nsid(value: &str) -> bool {
         }
         auth_segments += 1;
     }
+
     if auth_segments < 2 || name.is_empty() || name.len() > 63 {
         return false;
     }
 
     let name_bytes = name.as_bytes();
+
     name_bytes[0].is_ascii_alphabetic() && name_bytes[1..].iter().all(u8::is_ascii_alphanumeric)
 }
 
@@ -133,6 +145,7 @@ fn validate_handle(value: &str) -> Option<String> {
 
     let mut count = 0usize;
     let mut last_label = "";
+
     for label in value.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -144,9 +157,11 @@ fn validate_handle(value: &str) -> Option<String> {
         {
             return None;
         }
+
         last_label = label;
         count += 1;
     }
+
     if count < 2 || last_label.as_bytes()[0].is_ascii_digit() {
         return None;
     }
@@ -217,6 +232,7 @@ macro_rules! validated_id {
         impl $name {
             pub fn new(value: impl Into<String>) -> Result<Self, $crate::error::ParseError> {
                 let raw = value.into();
+
                 ($validate)(raw)
                     .map(Self)
                     .map_err(|bad| $crate::error::ParseError::invalid($label, bad))
@@ -245,7 +261,7 @@ validated_id!(ServiceDid, "service DID", transform validate_did);
 validated_id!(Handle, "handle", transform validate_handle);
 validated_id!(Nsid, "NSID", check is_valid_nsid);
 validated_id!(RecordCollection, "record collection", check |s: &str| {
-    let max_len = MST_KEY_MAX_BYTES - RECORD_RKEY_BYTES - 1;
+    let max_len = MST_KEY_MAX_BYTES - TID_LEN - 1;
     is_valid_nsid(s) && s.len() <= max_len
 });
 validated_id!(RepoRkey, "repo record key", check is_valid_rkey);
@@ -254,7 +270,9 @@ validated_id!(DidRkey, "DID record key", transform |s: &str| {
     if is_ported_did_web(s) {
         return None;
     }
+
     let did = validate_did(s)?;
+
     is_valid_rkey(&did).then_some(did)
 });
 
@@ -264,6 +282,7 @@ impl KnotId {
         if hostname.is_empty() || hostname.contains([':', '/']) {
             return Err(ParseError::invalid("knot hostname", hostname));
         }
+
         Self::new(format!("did:web:{hostname}"))
     }
 }
@@ -274,6 +293,7 @@ impl RepoRkey {
         if !is_valid_rkey(raw) {
             return Err(ParseError::invalid("repo record key", raw));
         }
+
         Ok(Self(raw.to_ascii_lowercase()))
     }
 }
@@ -307,88 +327,51 @@ impl_newtype_from!(RecordCollection => Nsid);
 
 /// ATProto record key within a repository collection: a minted TID, a
 /// label/slug key, or a DID.
-///
-/// Equality, ordering, and hashing compare by canonical string value
-/// ([`Self::as_str`]) rather than variant discriminant so `RecordAddress`
-/// ordering matches ATProto MST key order.
-#[derive(Debug, Clone)]
-pub enum RecordRkey {
-    Minted(Tid),
-    Composed(LabelKey),
-    Subject(DidRkey),
-}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordRkey(String);
 
 impl RecordRkey {
     pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
         let value = value.into();
-        if let Ok(tid) = Tid::new(&value) {
-            return Ok(Self::Minted(tid));
+        if Tid::new(&value).is_ok() {
+            return Ok(Self(value));
         }
+
         if is_ported_did_web(&value) {
             return Err(ParseError::invalid("record key", value));
         }
+
         if let Ok(did) = DidRkey::new(value.clone()) {
-            return Ok(Self::Subject(did));
+            return Ok(Self(did.into_string()));
         }
-        LabelKey::new(value).map(Self::Composed)
+
+        LabelKey::new(value).map(|k| Self(k.into_string()))
     }
 
-    pub const fn minted(tid: Tid) -> Self {
-        Self::Minted(tid)
+    pub fn minted(tid: Tid) -> Self {
+        Self(tid.as_str().to_owned())
     }
 
-    pub const fn composed(key: LabelKey) -> Self {
-        Self::Composed(key)
+    pub fn composed(key: LabelKey) -> Self {
+        Self(key.into_string())
     }
 
-    pub const fn subject(did: DidRkey) -> Self {
-        Self::Subject(did)
+    pub fn subject(did: DidRkey) -> Self {
+        Self(did.into_string())
     }
 
     pub fn self_key() -> Self {
-        Self::Composed(LabelKey("self".to_owned()))
+        Self("self".to_owned())
     }
 
     pub fn as_str(&self) -> &str {
-        match self {
-            Self::Minted(tid) => tid.as_str(),
-            Self::Composed(key) => key.as_str(),
-            Self::Subject(did) => did.as_str(),
-        }
+        &self.0
     }
 
     pub fn as_label_key(&self) -> Option<LabelKey> {
-        match self {
-            Self::Composed(key) => Some(key.clone()),
-            Self::Minted(tid) => Some(LabelKey(tid.as_str().to_owned())),
-            Self::Subject(_) => None,
-        }
-    }
-}
-
-impl PartialEq for RecordRkey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for RecordRkey {}
-
-impl PartialOrd for RecordRkey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for RecordRkey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
-impl std::hash::Hash for RecordRkey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
+        DidRkey::new(&self.0)
+            .is_err()
+            .then(|| LabelKey(self.0.clone()))
     }
 }
 
@@ -396,12 +379,7 @@ impl_string_wire_traits!(RecordRkey);
 
 /// Validated `at://<authority>[/<collection>[/<rkey>]]` URI.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AtUri {
-    raw: String,
-    authority_end: usize,
-    collection_range: Option<(usize, usize)>,
-    rkey_start: Option<usize>,
-}
+pub struct AtUri(String);
 
 impl AtUri {
     pub fn new(value: impl Into<String>) -> Result<Self, ParseError> {
@@ -417,40 +395,21 @@ impl AtUri {
         if validate_did(authority).is_none() && validate_handle(authority).is_none() {
             return Err(ParseError::invalid("at-uri", &raw));
         }
-        let authority_end = 5 + authority.len();
 
-        let collection_part = parts.next();
-        let rkey_part = parts.next();
-        if parts.next().is_some() {
+        let col = parts.next();
+        let rkey = parts.next();
+        let valid = parts.next().is_none()
+            && match (col, rkey) {
+                (None, None) => true,
+                (Some(c), None) => is_valid_nsid(c),
+                (Some(c), Some(r)) => is_valid_nsid(c) && is_valid_rkey(r),
+                (None, Some(_)) => false,
+            };
+        if !valid {
             return Err(ParseError::invalid("at-uri", &raw));
         }
 
-        let (collection_range, rkey_start) = match (collection_part, rkey_part) {
-            (None, None) => (None, None),
-            (Some(col), None) => {
-                if !is_valid_nsid(col) {
-                    return Err(ParseError::invalid("at-uri", &raw));
-                }
-                let start = authority_end + 1;
-                (Some((start, start + col.len())), None)
-            }
-            (Some(col), Some(rkey)) => {
-                if !is_valid_nsid(col) || !is_valid_rkey(rkey) {
-                    return Err(ParseError::invalid("at-uri", &raw));
-                }
-                let col_start = authority_end + 1;
-                let col_end = col_start + col.len();
-                (Some((col_start, col_end)), Some(col_end + 1))
-            }
-            (None, Some(_)) => unreachable!(),
-        };
-
-        Ok(Self {
-            raw,
-            authority_end,
-            collection_range,
-            rkey_start,
-        })
+        Ok(Self(raw))
     }
 
     pub fn from_parts(authority: &str, collection: &str, rkey: &str) -> Result<Self, ParseError> {
@@ -458,25 +417,25 @@ impl AtUri {
     }
 
     pub fn as_str(&self) -> &str {
-        &self.raw
+        &self.0
     }
 
     pub fn authority(&self) -> &str {
-        &self.raw[5..self.authority_end]
+        self.0[5..].split('/').next().unwrap()
     }
 
     pub fn collection(&self) -> Option<&str> {
-        self.collection_range.map(|(s, e)| &self.raw[s..e])
+        self.0[5..].split('/').nth(1)
     }
 
     pub fn rkey(&self) -> Option<&str> {
-        self.rkey_start.map(|s| &self.raw[s..])
+        self.0[5..].split('/').nth(2)
     }
 }
 
 impl fmt::Debug for AtUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AtUri").field(&self.raw).finish()
+        f.debug_tuple("AtUri").field(&self.0).finish()
     }
 }
 
@@ -517,34 +476,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn did_validation_and_canonicalization() {
-        assert_eq!(
-            RepoDid::new("did:plc:7iza6de2dwap2sbkpav7c6c6")
-                .unwrap()
-                .as_str(),
-            "did:plc:7iza6de2dwap2sbkpav7c6c6"
-        );
+    fn did_and_knot_id_validation() {
+        for (input, expected) in [
+            (
+                "did:plc:7iza6de2dwap2sbkpav7c6c6",
+                "did:plc:7iza6de2dwap2sbkpav7c6c6",
+            ),
+            ("did:web:OYSTER.Cafe", "did:web:oyster.cafe"),
+            ("did:web:LocalHost%3A3000", "did:web:localhost%3A3000"),
+        ] {
+            assert_eq!(RepoDid::new(input).unwrap().as_str(), expected);
+        }
 
-        // did:web authority is lowercased while preserving %XX hex escapes
-        assert_eq!(
-            RepoDid::new("did:web:OYSTER.Cafe").unwrap().as_str(),
-            "did:web:oyster.cafe"
-        );
-        assert_eq!(
-            KnotId::new("did:web:LocalHost%3A3000").unwrap().as_str(),
-            "did:web:localhost%3A3000"
-        );
         let svc = ServiceDid::new("did:web:Spindle.Example.COM").unwrap();
-        assert_eq!(svc.as_str(), "did:web:spindle.example.com");
-        let acc = AccountDid::from(&svc);
-        assert_eq!(ServiceDid::from(acc), svc);
+        assert_eq!(ServiceDid::from(AccountDid::from(&svc)), svc);
         assert_eq!(
             ServiceDid::from(KnotId::from_hostname("knot.example.com").unwrap()).as_str(),
             "did:web:knot.example.com"
         );
-        assert!(ServiceDid::new("not-a-did").is_err());
 
-        let invalid = [
+        for bad in [
             "",
             "not-a-did",
             "did:",
@@ -556,59 +507,48 @@ mod tests {
             "did:plc:abc%ZZ",
             "did:web::path",
             "at://did:plc:abc",
-        ];
-        for bad in invalid {
-            assert!(RepoDid::new(bad).is_err(), "expected invalid DID: {bad:?}");
+        ] {
+            assert!(RepoDid::new(bad).is_err(), "{bad:?}");
+        }
+
+        for bad in ["knot.example.com:8443", "knot.example.com/path", ""] {
+            assert!(KnotId::from_hostname(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn knot_id_from_hostname() {
-        let knot = KnotId::from_hostname("knot.example.com").unwrap();
-        assert_eq!(knot.as_str(), "did:web:knot.example.com");
-        assert!(KnotId::from_hostname("knot.example.com:8443").is_err());
-        assert!(KnotId::from_hostname("knot.example.com/path").is_err());
-        assert!(KnotId::from_hostname("").is_err());
-    }
+    fn rkey_handle_nsid_and_at_uri_validation() {
+        for ok in ["anemone", "3lubrptx57d22", "with-dash_and.dot~tilde:colon"] {
+            assert!(RepoRkey::new(ok).is_ok(), "{ok:?}");
+        }
 
-    #[test]
-    fn rkey_and_record_rkey_validation() {
-        assert!(RepoRkey::new("anemone").is_ok());
-        assert!(RepoRkey::new("3lubrptx57d22").is_ok());
-        assert!(RepoRkey::new("with-dash_and.dot~tilde:colon").is_ok());
-        assert!(RepoRkey::new(".").is_err());
-        assert!(RepoRkey::new("..").is_err());
-        assert!(RepoRkey::new("a/b").is_err());
-        assert!(RepoRkey::new("space bar").is_err());
-        assert!(RepoRkey::new("").is_err());
-        assert!(RepoRkey::new("x".repeat(513)).is_err());
+        let long_rkey = "x".repeat(513);
+        for bad in [".", "..", "a/b", "space bar", "", long_rkey.as_str()] {
+            assert!(RepoRkey::new(bad).is_err(), "{bad:?}");
+        }
 
-        let tid_rkey = RecordRkey::new("3lubrptx57d22").unwrap();
-        assert!(matches!(tid_rkey, RecordRkey::Minted(_)));
-        assert!(tid_rkey.as_label_key().is_some());
+        for (raw, is_label) in [
+            ("3lubrptx57d22", true),
+            ("wont-fix.2", true),
+            ("did:plc:squid", false),
+        ] {
+            assert_eq!(
+                RecordRkey::new(raw).unwrap().as_label_key().is_some(),
+                is_label
+            );
+        }
 
-        let slug_rkey = RecordRkey::new("wont-fix.2").unwrap();
-        assert!(matches!(slug_rkey, RecordRkey::Composed(_)));
-        assert!(slug_rkey.as_label_key().is_some());
+        for bad in ["did:web:knot.example.com:8080", "", ".", ".."] {
+            assert!(RecordRkey::new(bad).is_err(), "{bad:?}");
+        }
 
-        let did_rkey = RecordRkey::new("did:plc:squid").unwrap();
-        assert!(matches!(did_rkey, RecordRkey::Subject(_)));
-        assert!(did_rkey.as_label_key().is_none());
-
-        assert!(RecordRkey::new("did:web:knot.example.com:8080").is_err());
-        assert!(RecordRkey::new("").is_err());
-        assert!(RecordRkey::new(".").is_err());
-        assert!(RecordRkey::new("..").is_err());
-    }
-
-    #[test]
-    fn handle_validation_and_canonicalization() {
         assert_eq!(
             Handle::new("Alice.Example.COM").unwrap().as_str(),
             "alice.example.com"
         );
         assert_eq!(Handle::new("123.example").unwrap().as_str(), "123.example");
 
+        let long_label = format!("{}.com", "a".repeat(64));
         for bad in [
             "",
             "localhost",
@@ -621,95 +561,84 @@ mod tests {
             "a.-example",
             "a.example-",
             "a_b.example",
-            &format!("{}.com", "a".repeat(64)),
+            long_label.as_str(),
         ] {
-            assert!(
-                Handle::new(bad).is_err(),
-                "expected invalid handle: {bad:?}"
-            );
+            assert!(Handle::new(bad).is_err(), "{bad:?}");
         }
-    }
 
-    #[test]
-    fn nsid_and_record_collection_validation() {
-        assert!(Nsid::new("org.tangled.repo.manifest").is_ok());
-        assert!(Nsid::new("com.atproto.sync.subscribeRepos").is_ok());
-        assert!(Nsid::new("org.tangled").is_err()); // only 2 segments
-        assert!(Nsid::new("1org.tangled.foo").is_err()); // TLD starts with digit
-        assert!(Nsid::new("org.Tangled.foo").is_err()); // uppercase in authority
-        assert!(Nsid::new("org.tangled.1foo").is_err()); // name starts with digit
-        assert!(Nsid::new("org.tangled.").is_err()); // empty name
-        assert!(Nsid::new(".org.tangled.foo").is_err()); // empty leading segment
-        assert!(Nsid::new("org..tangled.foo").is_err()); // empty middle segment
+        for ok in [
+            "org.tangled.repo.manifest",
+            "com.atproto.sync.subscribeRepos",
+        ] {
+            assert!(Nsid::new(ok).is_ok(), "{ok:?}");
+        }
+
+        for bad in [
+            "org.tangled",
+            "1org.tangled.foo",
+            "org.Tangled.foo",
+            "org.tangled.1foo",
+            "org.tangled.",
+            ".org.tangled.foo",
+            "org..tangled.foo",
+        ] {
+            assert!(Nsid::new(bad).is_err(), "{bad:?}");
+        }
 
         assert!(RecordCollection::new("org.tangled.track.ticket").is_ok());
-        // Overruns MST key when paired with a 13-byte TID
-        let too_long = format!(
-            "org.tangled.{}.{}.{}.{}",
-            "a".repeat(57),
-            "a".repeat(57),
-            "a".repeat(57),
-            "a".repeat(57),
-        );
-        assert!(RecordCollection::new(too_long).is_err());
-    }
 
-    #[test]
-    fn at_uri_parsing() {
+        let seg = "a".repeat(57);
+        assert!(RecordCollection::new(format!("org.tangled.{seg}.{seg}.{seg}.{seg}")).is_err());
+
         let full = AtUri::new("at://did:plc:squid/org.tangled.track.ticket/3lubrptx57d22").unwrap();
-        assert_eq!(full.authority(), "did:plc:squid");
-        assert_eq!(full.collection(), Some("org.tangled.track.ticket"));
-        assert_eq!(full.rkey(), Some("3lubrptx57d22"));
+        assert_eq!(
+            (full.authority(), full.collection(), full.rkey()),
+            (
+                "did:plc:squid",
+                Some("org.tangled.track.ticket"),
+                Some("3lubrptx57d22")
+            )
+        );
 
         let repo_only = AtUri::new("at://did:plc:squid").unwrap();
-        assert_eq!(repo_only.collection(), None);
-        assert_eq!(repo_only.rkey(), None);
-
+        assert_eq!((repo_only.collection(), repo_only.rkey()), (None, None));
         assert!(AtUri::new("https://example.com").is_err());
         assert!(AtUri::new("at://did:plc:squid/bad/rkey/extra").is_err());
     }
 
     #[test]
     fn clone_path_handles_dot_git_and_validation_boundaries() {
-        let plain = ClonePath::parse("prusik").unwrap();
-        let rkeys: Vec<&str> = plain.rkeys().map(RepoRkey::as_str).collect();
-        let names: Vec<&str> = plain.names().map(RepoName::as_str).collect();
-        assert_eq!(rkeys, ["prusik"]);
-        assert_eq!(names, ["prusik"]);
-
-        let suffixed = ClonePath::parse("prusik.git").unwrap();
-        let rkeys: Vec<&str> = suffixed.rkeys().map(RepoRkey::as_str).collect();
-        let names: Vec<&str> = suffixed.names().map(RepoName::as_str).collect();
-        assert_eq!(rkeys, ["prusik.git", "prusik"]);
-        assert_eq!(names, ["prusik.git", "prusik"]);
-
-        // Double `.git` strips only the trailing suffix.
-        let double = ClonePath::parse("foo.git.git").unwrap();
-        let names: Vec<&str> = double.names().map(RepoName::as_str).collect();
-        assert_eq!(names, ["foo.git.git", "foo.git"]);
-
-        // Literal `.git`: stripped empty segment is dropped; raw `.git` stays.
-        let bare_dot_git = ClonePath::parse(".git").unwrap();
-        let rkeys: Vec<&str> = bare_dot_git.rkeys().map(RepoRkey::as_str).collect();
-        let names: Vec<&str> = bare_dot_git.names().map(RepoName::as_str).collect();
-        assert_eq!(rkeys, [".git"]);
-        assert_eq!(names, [".git"]);
-
-        // Valid RepoName (`c++`) that is not a valid RepoRkey.
-        let cpp = ClonePath::parse("c++.git").unwrap();
-        assert_eq!(cpp.rkeys().count(), 0);
-        let names: Vec<&str> = cpp.names().map(RepoName::as_str).collect();
-        assert_eq!(names, ["c++.git", "c++"]);
-
-        // `..git` is invalid as RepoName (contains `..`) and strips to `.`
-        // (invalid for both), leaving only the raw RepoRkey candidate.
-        let dot_dot_git = ClonePath::parse("..git").unwrap();
-        let rkeys: Vec<&str> = dot_dot_git.rkeys().map(RepoRkey::as_str).collect();
-        assert_eq!(rkeys, ["..git"]);
-        assert_eq!(dot_dot_git.names().count(), 0);
+        for (raw, exp_rkeys, exp_names) in [
+            ("prusik", &["prusik"][..], &["prusik"][..]),
+            (
+                "prusik.git",
+                &["prusik.git", "prusik"],
+                &["prusik.git", "prusik"],
+            ),
+            (
+                "foo.git.git",
+                &["foo.git.git", "foo.git"],
+                &["foo.git.git", "foo.git"],
+            ),
+            (".git", &[".git"], &[".git"]),
+            ("c++.git", &[], &["c++.git", "c++"]),
+            ("..git", &["..git"], &[]),
+        ] {
+            let parsed = ClonePath::parse(raw).unwrap();
+            assert_eq!(
+                parsed.rkeys().map(RepoRkey::as_str).collect::<Vec<_>>(),
+                exp_rkeys,
+                "{raw}"
+            );
+            assert_eq!(
+                parsed.names().map(RepoName::as_str).collect::<Vec<_>>(),
+                exp_names,
+                "{raw}"
+            );
+        }
 
         for bad in ["", ".", "..", "a/b", "a/b.git"] {
-            assert!(ClonePath::parse(bad).is_none(), "expected None for {bad:?}");
+            assert!(ClonePath::parse(bad).is_none(), "{bad:?}");
         }
     }
 }

@@ -19,7 +19,7 @@ pub fn json_to_ipld(value: &Value) -> Result<Ipld, AtprotoError> {
         Value::Number(num) => match num.as_i64() {
             Some(integer) => Ipld::Integer(integer.into()),
             None => {
-                return Err(AtprotoError::Record(
+                return Err(AtprotoError::Internal(
                     "ATProto records cannot contain floating-point or out-of-range integers".into(),
                 ));
             }
@@ -31,18 +31,19 @@ pub fn json_to_ipld(value: &Value) -> Result<Ipld, AtprotoError> {
         Value::Object(obj) => match (obj.len(), obj.get("$link"), obj.get("$bytes")) {
             (1, Some(Value::String(link)), _) => Ipld::Link(
                 Cid::try_from(link.as_str())
-                    .map_err(|e| AtprotoError::Record(format!("invalid $link CID: {e}")))?,
+                    .map_err(|e| AtprotoError::Internal(format!("invalid $link CID: {e}")))?,
             ),
             (1, _, Some(Value::String(bytes))) => Ipld::Bytes(
                 STANDARD_NO_PAD
                     .decode(bytes.trim_end_matches('='))
-                    .map_err(|e| AtprotoError::Record(format!("invalid $bytes base64: {e}")))?,
+                    .map_err(|e| AtprotoError::Internal(format!("invalid $bytes base64: {e}")))?,
             ),
             _ => {
                 let mut map = BTreeMap::new();
                 for (k, v) in obj {
                     map.insert(k.clone(), json_to_ipld(v)?);
                 }
+
                 Ipld::Map(map)
             }
         },

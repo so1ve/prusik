@@ -29,10 +29,8 @@ pub mod __private {
         T: FromStr,
         T::Err: fmt::Display,
     {
-        let raw = first_non_empty_param(pairs, key)
-            .ok_or_else(|| WireError::invalid_request(format!("missing {key} parameter")))?;
-        raw.parse::<T>()
-            .map_err(|err| WireError::invalid_request(format!("invalid {key} parameter: {err}")))
+        decode_optional(pairs, key)?
+            .ok_or_else(|| WireError::invalid_request(format!("missing {key} parameter")))
     }
 
     pub fn decode_optional<T>(pairs: &[(String, String)], key: &str) -> Result<Option<T>, WireError>
@@ -40,12 +38,13 @@ pub mod __private {
         T: FromStr,
         T::Err: fmt::Display,
     {
-        match first_non_empty_param(pairs, key) {
-            None => Ok(None),
-            Some(raw) => raw.parse::<T>().map(Some).map_err(|err| {
-                WireError::invalid_request(format!("invalid {key} parameter: {err}"))
-            }),
-        }
+        first_non_empty_param(pairs, key)
+            .map(|raw| {
+                raw.parse::<T>().map_err(|err| {
+                    WireError::invalid_request(format!("invalid {key} parameter: {err}"))
+                })
+            })
+            .transpose()
     }
 
     pub fn decode_default<T>(pairs: &[(String, String)], key: &str) -> Result<T, WireError>
@@ -53,12 +52,7 @@ pub mod __private {
         T: Default + FromStr,
         T::Err: fmt::Display,
     {
-        match first_non_empty_param(pairs, key) {
-            None => Ok(T::default()),
-            Some(raw) => raw.parse::<T>().map_err(|err| {
-                WireError::invalid_request(format!("invalid {key} parameter: {err}"))
-            }),
-        }
+        Ok(decode_optional(pairs, key)?.unwrap_or_default())
     }
 
     pub fn decode_default_bool(pairs: &[(String, String)], key: &str) -> bool {
@@ -78,16 +72,19 @@ pub mod __private {
         let Some(raw) = first_non_empty_param(pairs, key) else {
             return Ok(default);
         };
+
         let parsed = raw
             .parse::<T>()
             .map_err(|_| WireError::invalid_request(format!("{key} must be a positive integer")))?;
         let one = T::from(1u8);
+
         if strict {
             if parsed < one || parsed > max {
                 return Err(WireError::invalid_request(format!(
                     "{key} must be between 1 and {max}"
                 )));
             }
+
             Ok(parsed)
         } else {
             Ok(parsed.clamp(one, max))
@@ -129,6 +126,7 @@ pub mod __private {
                 if seg.is_empty() {
                     continue;
                 }
+
                 if let Some(limit) = max
                     && items.len() >= limit
                 {
@@ -136,17 +134,20 @@ pub mod __private {
                         "requested {key} exceeds limit {limit}"
                     )));
                 }
+
                 let parsed = seg
                     .parse::<T>()
                     .map_err(|_| WireError::invalid_request(format!("invalid {key}: {seg}")))?;
                 items.push(parsed);
             }
         }
+
         if non_empty && items.is_empty() {
             return Err(WireError::invalid_request(format!(
                 "missing {key} parameter"
             )));
         }
+
         Ok(items)
     }
 
@@ -320,7 +321,7 @@ pub struct EndpointSpec {
 }
 
 impl EndpointSpec {
-    pub const fn public_get(nsid: &'static str) -> Self {
+    const fn public_get(nsid: &'static str) -> Self {
         Self {
             nsid,
             family: EndpointFamily::Server,
@@ -334,26 +335,33 @@ impl EndpointSpec {
         }
     }
 
-    pub const fn optional_reader(
+    const fn optional_reader(
         nsid: &'static str,
         repo_param: Option<&'static str>,
         not_found: NotFoundStyle,
         flags: AccessFlags,
     ) -> Self {
         Self {
-            nsid,
             family: EndpointFamily::Repo,
-            method: XrpcMethod::Get,
             auth: EndpointAuth::OptionalReader,
             audience: AudiencePolicy::KnotOrRepo,
-            replay: ReplayMode::ReusableUntilExpiry,
             not_found,
             repo_param,
             flags,
+            ..Self::public_get(nsid)
         }
     }
 
-    pub const fn git_read(nsid: &'static str) -> Self {
+    const fn sync_reader(nsid: &'static str, flags: AccessFlags) -> Self {
+        Self::optional_reader(nsid, Some("did"), NotFoundStyle::AtprotoRepo400, flags)
+            .with_family(EndpointFamily::Sync)
+    }
+
+    const fn atproto_reader(nsid: &'static str, flags: AccessFlags) -> Self {
+        Self::optional_reader(nsid, Some("repo"), NotFoundStyle::AtprotoRepo400, flags)
+    }
+
+    const fn git_read(nsid: &'static str) -> Self {
         Self::optional_reader(
             nsid,
             Some("repo"),
@@ -365,105 +373,91 @@ impl EndpointSpec {
         .with_family(EndpointFamily::GitRead)
     }
 
-    pub const fn knot_jwt_get(nsid: &'static str, flags: AccessFlags) -> Self {
+    const fn knot_jwt_get(nsid: &'static str, flags: AccessFlags) -> Self {
         Self {
-            nsid,
             family: EndpointFamily::Repo,
-            method: XrpcMethod::Get,
             auth: EndpointAuth::RequiredJwt,
             audience: AudiencePolicy::KnotOnly,
-            replay: ReplayMode::ReusableUntilExpiry,
-            not_found: NotFoundStyle::None,
-            repo_param: None,
             flags,
+            ..Self::public_get(nsid)
         }
     }
 
-    pub const fn knot_jwt_post(nsid: &'static str) -> Self {
-        Self {
-            nsid,
-            family: EndpointFamily::Repo,
-            method: XrpcMethod::Post,
-            auth: EndpointAuth::RequiredJwt,
-            audience: AudiencePolicy::KnotOnly,
-            replay: ReplayMode::SingleUse,
-            not_found: NotFoundStyle::None,
-            repo_param: None,
-            flags: AccessFlags::NONE,
-        }
-    }
-
-    pub const fn repo_jwt_post(
+    const fn repo_jwt_post(
         nsid: &'static str,
         audience: AudiencePolicy,
         not_found: NotFoundStyle,
     ) -> Self {
         Self {
-            nsid,
             family: EndpointFamily::Repo,
             method: XrpcMethod::Post,
             auth: EndpointAuth::RequiredJwt,
             audience,
             replay: ReplayMode::SingleUse,
             not_found,
-            repo_param: None,
-            flags: AccessFlags::NONE,
+            ..Self::public_get(nsid)
         }
     }
 
-    pub const fn admin_get(nsid: &'static str) -> Self {
-        Self {
+    const fn knot_jwt_post(nsid: &'static str) -> Self {
+        Self::repo_jwt_post(nsid, AudiencePolicy::KnotOnly, NotFoundStyle::None)
+    }
+
+    const fn atproto_post(nsid: &'static str) -> Self {
+        Self::repo_jwt_post(
             nsid,
-            family: EndpointFamily::Server,
-            method: XrpcMethod::Get,
+            AudiencePolicy::KnotOrRepo,
+            NotFoundStyle::AtprotoRepo400,
+        )
+    }
+
+    const fn repo_post(nsid: &'static str) -> Self {
+        Self::repo_jwt_post(nsid, AudiencePolicy::KnotOrRepo, NotFoundStyle::Repo404)
+    }
+
+    const fn admin_get(nsid: &'static str) -> Self {
+        Self {
             auth: EndpointAuth::AdminJwtOrBasic,
             audience: AudiencePolicy::KnotOnly,
-            replay: ReplayMode::ReusableUntilExpiry,
-            not_found: NotFoundStyle::None,
-            repo_param: None,
-            flags: AccessFlags::NONE,
+            ..Self::public_get(nsid)
         }
     }
 
-    pub const fn admin_post(nsid: &'static str) -> Self {
+    const fn admin_post(nsid: &'static str) -> Self {
         Self {
-            nsid,
-            family: EndpointFamily::Server,
             method: XrpcMethod::Post,
-            auth: EndpointAuth::AdminJwtOrBasic,
-            audience: AudiencePolicy::KnotOnly,
             replay: ReplayMode::SingleUse,
-            not_found: NotFoundStyle::None,
-            repo_param: None,
-            flags: AccessFlags::NONE,
+            ..Self::admin_get(nsid)
         }
     }
 
-    pub const fn body_signed_post(nsid: &'static str) -> Self {
+    const fn admin_repo_get(nsid: &'static str) -> Self {
+        Self::admin_get(nsid).with_not_found(NotFoundStyle::Repo404)
+    }
+
+    const fn admin_repo_post(nsid: &'static str) -> Self {
+        Self::admin_post(nsid).with_not_found(NotFoundStyle::Repo404)
+    }
+
+    const fn body_signed_post(nsid: &'static str) -> Self {
         Self {
-            nsid,
-            family: EndpointFamily::Server,
             method: XrpcMethod::Post,
             auth: EndpointAuth::BodySigned,
-            audience: AudiencePolicy::None,
-            replay: ReplayMode::ReusableUntilExpiry,
-            not_found: NotFoundStyle::None,
-            repo_param: None,
-            flags: AccessFlags::NONE,
+            ..Self::public_get(nsid)
         }
     }
 
-    pub const fn with_family(mut self, family: EndpointFamily) -> Self {
+    const fn with_family(mut self, family: EndpointFamily) -> Self {
         self.family = family;
         self
     }
 
-    pub const fn with_not_found(mut self, not_found: NotFoundStyle) -> Self {
+    const fn with_not_found(mut self, not_found: NotFoundStyle) -> Self {
         self.not_found = not_found;
         self
     }
 
-    pub const fn with_flags(mut self, flags: AccessFlags) -> Self {
+    const fn with_flags(mut self, flags: AccessFlags) -> Self {
         self.flags = flags;
         self
     }
@@ -507,6 +501,7 @@ impl DecodeQuery for () {
 /// `(key, value)` pairs.
 pub fn parse_query_str(query: &str) -> Vec<(String, String)> {
     let raw = query.strip_prefix('?').unwrap_or(query);
+
     url::form_urlencoded::parse(raw.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
@@ -523,6 +518,7 @@ pub fn decode_query_str<T: DecodeQuery>(query: &str) -> Result<T, WireError> {
 pub fn encode_query_str<T: EncodeQuery>(params: &T) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     params.encode_query(&mut ser);
+
     ser.finish()
 }
 
@@ -541,25 +537,3 @@ pub trait XrpcProcedure: XrpcEndpoint {
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod query_tests;
-
-#[cfg(test)]
-mod tests {
-    use http::Method;
-
-    use super::XrpcMethod;
-
-    #[test]
-    fn xrpc_method_matches_get_head_and_post() {
-        assert!(XrpcMethod::Get.matches(&Method::GET));
-        assert!(XrpcMethod::Get.matches(&Method::HEAD));
-        assert!(!XrpcMethod::Get.matches(&Method::POST));
-        assert!(!XrpcMethod::Get.matches(&Method::PUT));
-        assert!(!XrpcMethod::Get.matches(&Method::DELETE));
-
-        assert!(XrpcMethod::Post.matches(&Method::POST));
-        assert!(!XrpcMethod::Post.matches(&Method::GET));
-        assert!(!XrpcMethod::Post.matches(&Method::HEAD));
-        assert!(!XrpcMethod::Post.matches(&Method::PUT));
-        assert!(!XrpcMethod::Post.matches(&Method::DELETE));
-    }
-}

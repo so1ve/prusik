@@ -38,12 +38,14 @@ fn unquote_txt_record(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+
     if !trimmed.starts_with('"') {
         return Some(trimmed.to_owned());
     }
 
     let mut out = String::with_capacity(trimmed.len());
     let mut chars = trimmed.chars().peekable();
+
     while let Some(&ch) = chars.peek() {
         if ch.is_ascii_whitespace() {
             chars.next();
@@ -52,6 +54,7 @@ fn unquote_txt_record(raw: &str) -> Option<String> {
         if ch != '"' {
             return None;
         }
+
         chars.next();
         let mut closed = false;
         while let Some(c) = chars.next() {
@@ -67,6 +70,7 @@ fn unquote_txt_record(raw: &str) -> Option<String> {
                 other => out.push(other),
             }
         }
+
         if !closed {
             return None;
         }
@@ -85,8 +89,8 @@ pub async fn resolve_handle_dns_txt(
     http: &dyn HttpClient,
     handle: &Handle,
 ) -> Result<Option<AccountDid>, AtprotoError> {
-    let mut url =
-        Url::parse(DOH_ENDPOINT).map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))?;
+    let mut url = Url::parse(DOH_ENDPOINT)
+        .map_err(|_| AtprotoError::Resolution(format!("handle {handle} could not be resolved")))?;
     url.query_pairs_mut()
         .append_pair("name", &format!("_atproto.{}", handle.as_str()))
         .append_pair("type", "TXT");
@@ -125,6 +129,7 @@ pub async fn resolve_handle_dns_txt(
         if ans.rr_type != DNS_RR_TYPE_TXT {
             continue;
         }
+
         let Some(txt) = unquote_txt_record(&ans.data) else {
             continue;
         };
@@ -134,6 +139,7 @@ pub async fn resolve_handle_dns_txt(
         let Ok(did) = AccountDid::new(value) else {
             return Ok(None);
         };
+
         match &found {
             Some(existing) if existing != &did => return Ok(None),
             Some(_) => {}
@@ -149,28 +155,32 @@ pub async fn resolve_handle_well_known(
     http: &dyn HttpClient,
     handle: &Handle,
 ) -> Result<AccountDid, AtprotoError> {
+    let unresolvable =
+        || AtprotoError::Resolution(format!("handle {handle} could not be resolved"));
     let url = Url::parse(&format!(
         "https://{}/.well-known/atproto-did",
         handle.as_str()
     ))
-    .map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))?;
+    .map_err(|_| unresolvable())?;
     let resp = http.execute(HttpRequest::get(url)).await?;
+
     if !resp.status.is_success() {
         let code = resp.status.as_u16();
         return if code == 429 || (500..600).contains(&code) {
             Err(AtprotoError::HttpStatus { status: code })
         } else {
-            Err(AtprotoError::HandleUnresolvable(handle.clone()))
+            Err(unresolvable())
         };
     }
+
     let text = std::str::from_utf8(&resp.body)
-        .map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))?
+        .map_err(|_| unresolvable())?
         .trim();
 
-    AccountDid::new(text).map_err(|_| AtprotoError::HandleUnresolvable(handle.clone()))
+    AccountDid::new(text).map_err(|_| unresolvable())
 }
 
-pub(super) async fn resolve_handle_did(
+pub async fn resolve_handle_did(
     http: &dyn HttpClient,
     handle: &Handle,
 ) -> Result<AccountDid, AtprotoError> {

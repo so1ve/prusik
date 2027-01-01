@@ -2,6 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use prusik_ports::{HttpClient, Signer};
 use prusik_types::{AccountDid, Nsid, RepoDid};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AtprotoError;
@@ -10,8 +11,10 @@ use crate::resolve::IdentityCache;
 
 /// Allowed clock skew in seconds when validating `iat` and `exp`.
 pub const CLOCK_SKEW_SECS: i64 = 60;
+
 /// Maximum allowed token lifetime (`exp - iat`) in seconds.
 pub const MAX_TOKEN_LIFETIME_SECS: i64 = 300;
+
 /// Maximum byte length of the `jti` replay nonce claim.
 pub const MAX_JTI_BYTES: usize = 256;
 
@@ -31,96 +34,43 @@ impl JwtAlg {
     }
 }
 
-fn split_jwt_parts(token: &str) -> Result<(&str, &str, &str), JwtError> {
-    let mut parts = token.split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(JwtError::NotAJwt);
-    };
-    if header.is_empty() || payload.is_empty() || signature.is_empty() {
-        return Err(JwtError::NotAJwt);
-    }
-    Ok((header, payload, signature))
-}
-
-fn strip_did_fragment(did: &str) -> &str {
-    did.split_once('#').map(|(base, _)| base).unwrap_or(did)
-}
-
-/// Raw three-segment JWT string with redacted `Debug` formatting.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct ServiceJwt(String);
-
-impl ServiceJwt {
-    pub fn new(value: impl Into<String>) -> Result<Self, JwtError> {
-        let value = value.into();
-        split_jwt_parts(&value)?;
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for ServiceJwt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ServiceJwt").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Display for ServiceJwt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JwtError {
-    #[error("token is not three non-empty dot-separated JWT segments")]
-    NotAJwt,
-    #[error("invalid JWT base64url encoding: {0}")]
-    InvalidEncoding(String),
-    #[error("invalid JWT JSON: {0}")]
-    InvalidJson(String),
-    #[error("unexpected JWT typ {0:?} (expected JWT)")]
-    UnexpectedType(String),
-    #[error("unsupported JWT algorithm {0:?} (expected ES256K or ES256)")]
-    UnsupportedAlg(String),
-    #[error("malformed issuer DID {0:?}")]
-    MalformedIssuer(String),
-    #[error("malformed audience DID {0:?}")]
-    MalformedAudience(String),
-    #[error("malformed lxm NSID {0:?}")]
-    MalformedMethod(String),
-    #[error("audience mismatch: got {actual}, expected one of {expected:?}")]
-    AudienceMismatch {
-        expected: Vec<String>,
-        actual: String,
-    },
-    #[error("method mismatch: got {actual:?}, expected one of {expected:?}")]
-    MethodMismatch {
-        expected: Vec<String>,
-        actual: Option<String>,
-    },
-    #[error("token expired at {exp} (now {now})")]
-    Expired { exp: i64, now: i64 },
-    #[error("token issued in the future: iat {iat} (now {now})")]
-    IssuedInFuture { iat: i64, now: i64 },
-    #[error("token expires ({exp}) before it was issued ({iat})")]
-    ExpiresBeforeIssued { exp: i64, iat: i64 },
-    #[error("token lifetime {lifetime}s exceeds {MAX_TOKEN_LIFETIME_SECS}s limit")]
-    LifetimeTooLong { lifetime: i64 },
-    #[error("missing or empty jti claim")]
-    MissingJti,
-    #[error("jti length {0} exceeds {MAX_JTI_BYTES} byte limit")]
-    OversizedJti(usize),
+    #[error("{0}")]
+    Invalid(String),
     #[error("unsupported or mismatched key algorithm for {alg:?}")]
     KeyAlgMismatch { alg: JwtAlg },
     #[error("invalid JWT signature")]
     InvalidSignature,
+}
+
+fn jwt_invalid(msg: impl Into<String>) -> JwtError {
+    JwtError::Invalid(msg.into())
+}
+
+fn split_jwt_parts(token: &str) -> Result<(&str, &str, &str), JwtError> {
+    let mut parts = token.split('.');
+
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
+            Ok((h, p, s))
+        }
+        _ => Err(jwt_invalid(
+            "token is not three non-empty dot-separated JWT segments",
+        )),
+    }
+}
+
+fn decode_b64_json<T: DeserializeOwned>(segment: &str) -> Result<T, JwtError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(segment)
+        .map_err(|e| jwt_invalid(format!("invalid JWT base64url encoding: {e}")))?;
+
+    serde_json::from_slice(&bytes).map_err(|e| jwt_invalid(format!("invalid JWT JSON: {e}")))
+}
+
+fn strip_did_fragment(did: &str) -> &str {
+    did.split_once('#').map(|(base, _)| base).unwrap_or(did)
 }
 
 #[derive(Deserialize)]
@@ -177,46 +127,39 @@ pub struct VerifiedServiceJwt {
 /// Parses and structurally validates an ATProto Service JWT string.
 pub fn parse_service_jwt(token: &str) -> Result<ParsedServiceJwt, JwtError> {
     let (header_b64, payload_b64, signature_b64) = split_jwt_parts(token)?;
-
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
-    let header: RawHeader =
-        serde_json::from_slice(&header_bytes).map_err(|e| JwtError::InvalidJson(e.to_string()))?;
+    let header: RawHeader = decode_b64_json(header_b64)?;
 
     let typ = header.typ.as_deref().unwrap_or("");
     if !typ.eq_ignore_ascii_case("JWT") {
-        return Err(JwtError::UnexpectedType(typ.to_owned()));
+        return Err(jwt_invalid(format!(
+            "unexpected JWT typ {typ:?} (expected JWT)"
+        )));
     }
 
     let alg = match header.alg.as_str() {
         "ES256K" => JwtAlg::Es256k,
         "ES256" => JwtAlg::Es256,
-        other => return Err(JwtError::UnsupportedAlg(other.to_owned())),
+        other => {
+            return Err(jwt_invalid(format!(
+                "unsupported JWT algorithm {other:?} (expected ES256K or ES256)"
+            )));
+        }
     };
 
-    let payload_bytes = URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
-    let raw_claims: RawClaims =
-        serde_json::from_slice(&payload_bytes).map_err(|e| JwtError::InvalidJson(e.to_string()))?;
-
+    let raw_claims: RawClaims = decode_b64_json(payload_b64)?;
     let iss = AccountDid::new(&raw_claims.iss)
-        .map_err(|_| JwtError::MalformedIssuer(raw_claims.iss.clone()))?;
-
-    let aud_did_raw = strip_did_fragment(&raw_claims.aud);
-    let canonical_aud = AccountDid::new(aud_did_raw)
-        .map_err(|_| JwtError::MalformedAudience(raw_claims.aud.clone()))?;
-
+        .map_err(|_| jwt_invalid(format!("malformed issuer DID {:?}", raw_claims.iss)))?;
+    let canonical_aud = AccountDid::new(strip_did_fragment(&raw_claims.aud))
+        .map_err(|_| jwt_invalid(format!("malformed audience DID {:?}", raw_claims.aud)))?;
     let lxm = raw_claims
         .lxm
         .as_deref()
-        .map(|m| Nsid::new(m).map_err(|_| JwtError::MalformedMethod(m.to_owned())))
+        .map(|m| Nsid::new(m).map_err(|_| jwt_invalid(format!("malformed lxm NSID {m:?}"))))
         .transpose()?;
 
     let signature = URL_SAFE_NO_PAD
         .decode(signature_b64)
-        .map_err(|e| JwtError::InvalidEncoding(e.to_string()))?;
+        .map_err(|e| jwt_invalid(format!("invalid JWT base64url encoding: {e}")))?;
     if signature.len() != 64 {
         return Err(JwtError::InvalidSignature);
     }
@@ -242,7 +185,7 @@ impl ParsedServiceJwt {
     /// [`RepoDid`].
     pub fn audience_repo(&self) -> Result<RepoDid, JwtError> {
         RepoDid::new(&self.claims.aud_did)
-            .map_err(|_| JwtError::MalformedAudience(self.claims.aud_raw.clone()))
+            .map_err(|_| jwt_invalid(format!("malformed audience DID {:?}", self.claims.aud_raw)))
     }
 
     /// Validates audience, time bounds (`skew=60s`, `exp-iat <= 300s`), `lxm`,
@@ -257,36 +200,47 @@ impl ParsedServiceJwt {
             AccountDid::new(strip_did_fragment(expected))
                 .is_ok_and(|canon| canon.as_str() == self.claims.aud_did)
         });
+
         if !aud_ok {
-            return Err(JwtError::AudienceMismatch {
-                expected: expected_audiences.iter().map(|s| (*s).to_owned()).collect(),
-                actual: self.claims.aud_raw.clone(),
-            });
+            return Err(jwt_invalid(format!(
+                "audience mismatch: got {}, expected one of {expected_audiences:?}",
+                self.claims.aud_raw
+            )));
         }
 
-        let iat = self.claims.iat;
-        let exp = self.claims.exp;
+        let (iat, exp) = (self.claims.iat, self.claims.exp);
         if exp < iat {
-            return Err(JwtError::ExpiresBeforeIssued { exp, iat });
+            return Err(jwt_invalid(format!(
+                "token expires ({exp}) before it was issued ({iat})"
+            )));
         }
+
         let lifetime = exp.saturating_sub(iat);
         if lifetime > MAX_TOKEN_LIFETIME_SECS {
-            return Err(JwtError::LifetimeTooLong { lifetime });
+            return Err(jwt_invalid(format!(
+                "token lifetime {lifetime}s exceeds {MAX_TOKEN_LIFETIME_SECS}s limit"
+            )));
         }
+
         if exp.saturating_add(CLOCK_SKEW_SECS) <= now_secs {
-            return Err(JwtError::Expired { exp, now: now_secs });
+            return Err(jwt_invalid(format!(
+                "token expired at {exp} (now {now_secs})"
+            )));
         }
+
         if iat.saturating_sub(CLOCK_SKEW_SECS) > now_secs {
-            return Err(JwtError::IssuedInFuture { iat, now: now_secs });
+            return Err(jwt_invalid(format!(
+                "token issued in the future: iat {iat} (now {now_secs})"
+            )));
         }
 
         let lxm = match self.claims.lxm.as_ref() {
             Some(nsid) if allowed_methods.contains(&nsid.as_str()) => nsid.clone(),
             other => {
-                return Err(JwtError::MethodMismatch {
-                    expected: allowed_methods.iter().map(|s| (*s).to_owned()).collect(),
-                    actual: other.map(|m| m.as_str().to_owned()),
-                });
+                return Err(jwt_invalid(format!(
+                    "method mismatch: got {:?}, expected one of {allowed_methods:?}",
+                    other.map(Nsid::as_str)
+                )));
             }
         };
 
@@ -295,9 +249,13 @@ impl ParsedServiceJwt {
             .jti
             .as_deref()
             .filter(|s| !s.is_empty())
-            .ok_or(JwtError::MissingJti)?;
+            .ok_or_else(|| jwt_invalid("missing or empty jti claim"))?;
+
         if jti.len() > MAX_JTI_BYTES {
-            return Err(JwtError::OversizedJti(jti.len()));
+            return Err(jwt_invalid(format!(
+                "jti length {} exceeds {MAX_JTI_BYTES} byte limit",
+                jti.len()
+            )));
         }
 
         Ok((jti.to_owned(), lxm))
@@ -355,15 +313,44 @@ pub fn sign_es256k_jwt<T: Serialize>(
     claims: &T,
 ) -> Result<String, AtprotoError> {
     let header_json = serde_json::json!({ "alg": "ES256K", "typ": typ });
-    let header_b64 = URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(&header_json).map_err(|e| AtprotoError::Encode(e.to_string()))?);
+    let header_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&header_json).map_err(|e| AtprotoError::Internal(e.to_string()))?,
+    );
     let payload_b64 = URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(claims).map_err(|e| AtprotoError::Encode(e.to_string()))?);
+        .encode(serde_json::to_vec(claims).map_err(|e| AtprotoError::Internal(e.to_string()))?);
     let signing_input = format!("{header_b64}.{payload_b64}");
     let sig = signer.sign_secp256k1(signing_input.as_bytes())?;
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
 
-    Ok(format!("{signing_input}.{sig_b64}"))
+    Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
+}
+
+/// Parses, checks `alg == "ES256K"` & `typ == expected_typ` (case-insensitive),
+/// verifies the secp256k1 signature against `public_key_sec1`, and decodes the
+/// JSON claims payload `T`.
+pub fn verify_es256k_jwt<T: DeserializeOwned>(
+    public_key_sec1: &[u8],
+    expected_typ: &str,
+    token: &str,
+) -> Result<T, JwtError> {
+    let (h_b64, p_b64, s_b64) = split_jwt_parts(token)?;
+    let header: RawHeader = decode_b64_json(h_b64)?;
+    let typ = header.typ.as_deref().unwrap_or("");
+    if header.alg != "ES256K" || !typ.eq_ignore_ascii_case(expected_typ) {
+        return Err(jwt_invalid("unexpected JWT alg or typ"));
+    }
+
+    let sig = URL_SAFE_NO_PAD
+        .decode(s_b64)
+        .map_err(|e| jwt_invalid(format!("invalid JWT base64url encoding: {e}")))?;
+    if sig.len() != 64 {
+        return Err(JwtError::InvalidSignature);
+    }
+
+    let signing_input = format!("{h_b64}.{p_b64}");
+    verify_secp256k1(public_key_sec1, signing_input.as_bytes(), &sig)
+        .map_err(|_| JwtError::InvalidSignature)?;
+
+    decode_b64_json(p_b64)
 }
 
 /// Claims payload for minting an outbound ATProto Service JWT via
@@ -382,13 +369,12 @@ pub struct ServiceJwtClaims<'a> {
 pub fn mint_service_jwt(
     signer: &dyn Signer,
     claims: ServiceJwtClaims<'_>,
-) -> Result<ServiceJwt, AtprotoError> {
-    sign_es256k_jwt(signer, "JWT", &claims).map(ServiceJwt)
+) -> Result<String, AtprotoError> {
+    sign_es256k_jwt(signer, "JWT", &claims)
 }
 
 fn decode_basic_credentials(value: &str) -> Option<(String, String)> {
-    let decoded = STANDARD.decode(value).ok()?;
-    let creds = String::from_utf8(decoded).ok()?;
+    let creds = String::from_utf8(STANDARD.decode(value).ok()?).ok()?;
     let (user, password) = creds.split_once(':')?;
 
     Some((user.to_owned(), password.to_owned()))
@@ -417,9 +403,11 @@ pub fn extract_auth_jwt(auth_header: &str, allow_basic: bool) -> Option<String> 
     if value.is_empty() {
         return None;
     }
+
     if scheme.eq_ignore_ascii_case("bearer") {
         return Some(value.to_owned());
     }
+
     if allow_basic
         && scheme.eq_ignore_ascii_case("basic")
         && let Some((_, password)) = decode_basic_credentials(value)
@@ -448,15 +436,16 @@ mod tests {
     const METHOD: &str = "org.tangled.repo.createRepo";
 
     fn mint_p256_jwt(key: &p256::ecdsa::SigningKey, payload: &serde_json::Value) -> String {
-        let header = URL_SAFE_NO_PAD
+        let h = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "jwt" })).unwrap());
-        let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
-        let input = format!("{header}.{claims}");
-        let sig: p256::ecdsa::Signature = key.sign(input.as_bytes());
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+        let inp = format!("{h}.{c}");
+        let sig: p256::ecdsa::Signature = key.sign(inp.as_bytes());
+
+        format!("{inp}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 
-    fn test_claims<'a>(aud: &'a str, jti: &'a str, iat: i64, exp: i64) -> ServiceJwtClaims<'a> {
+    fn claims<'a>(aud: &'a str, jti: &'a str, iat: i64, exp: i64) -> ServiceJwtClaims<'a> {
         ServiceJwtClaims {
             iss: ISS,
             aud,
@@ -468,264 +457,208 @@ mod tests {
     }
 
     #[test]
-    fn es256k_and_es256_tokens_verify_and_reject_ed25519() {
-        let k256_signer = K256Signer::from_slice(&[11u8; 32]).unwrap();
-        let jwt =
-            mint_service_jwt(&k256_signer, test_claims(KNOT, "nonce-1", 1_000, 1_060)).unwrap();
-        let parsed = parse_service_jwt(jwt.as_str()).unwrap();
-        let (jti, lxm) = parsed.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
-        assert_eq!(jti, "nonce-1");
-        assert_eq!(lxm.as_str(), METHOD);
+    fn es256k_es256_claims_and_auth_extraction() {
+        let k256_s = K256Signer::from_slice(&[11u8; 32]).unwrap();
+        let jwt = mint_service_jwt(&k256_s, claims(KNOT, "nonce-1", 1_000, 1_060)).unwrap();
+        let parsed = parse_service_jwt(&jwt).unwrap();
+        assert_eq!(
+            parsed.check_claims(&[KNOT], &[METHOD], 1_030).unwrap().0,
+            "nonce-1"
+        );
 
         let k256_pub = PublicKey {
             codec: KeyCodec::Secp256k1,
-            bytes: k256_signer.public_key_compressed().to_vec(),
+            bytes: k256_s.public_key_compressed().to_vec(),
         };
         parsed.verify_signature(&k256_pub).unwrap();
 
-        // Wrong key rejected
         let stranger = K256Signer::from_slice(&[12u8; 32]).unwrap();
-        let stranger_pub = PublicKey {
+        let str_pub = PublicKey {
             codec: KeyCodec::Secp256k1,
             bytes: stranger.public_key_compressed().to_vec(),
         };
         assert_eq!(
-            parsed.verify_signature(&stranger_pub),
+            parsed.verify_signature(&str_pub),
             Err(JwtError::InvalidSignature)
         );
 
-        // Ed25519 key rejected
         let ed_pub = PublicKey {
             codec: KeyCodec::Ed25519,
-            bytes: vec![0u8; 32],
+            bytes: vec![0; 32],
         };
         assert!(matches!(
             parsed.verify_signature(&ed_pub),
             Err(JwtError::KeyAlgMismatch { .. })
         ));
 
-        // ES256 (P-256) token with lowercase "jwt" typ verifies cleanly
-        let p256_signer = p256::ecdsa::SigningKey::from_slice(&[13u8; 32]).unwrap();
-        let p256_token = mint_p256_jwt(
-            &p256_signer,
-            &json!({
-                "iss": ISS,
-                "aud": format!("{KNOT}#tangled_knot"),
-                "lxm": METHOD,
-                "jti": "p256-nonce",
-                "iat": 1_000,
-                "exp": 1_060,
-            }),
+        let p256_s = p256::ecdsa::SigningKey::from_slice(&[13u8; 32]).unwrap();
+        let p256_pl = json!({ "iss": ISS, "aud": format!("{KNOT}#tangled_knot"), "lxm": METHOD, "jti": "p256", "iat": 1_000, "exp": 1_060 });
+        let parsed_p = parse_service_jwt(&mint_p256_jwt(&p256_s, &p256_pl)).unwrap();
+        assert_eq!(
+            (parsed_p.alg, parsed_p.claims.aud_did.as_str()),
+            (JwtAlg::Es256, KNOT)
         );
-        let parsed_p256 = parse_service_jwt(&p256_token).unwrap();
-        assert_eq!(parsed_p256.alg, JwtAlg::Es256);
-        assert_eq!(parsed_p256.claims.aud_raw, format!("{KNOT}#tangled_knot"));
-        assert_eq!(parsed_p256.claims.aud_did, KNOT);
-        parsed_p256.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
+
+        parsed_p.check_claims(&[KNOT], &[METHOD], 1_030).unwrap();
         let p256_pub = PublicKey {
             codec: KeyCodec::P256,
-            bytes: p256_signer
+            bytes: p256_s
                 .verifying_key()
                 .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         };
-        parsed_p256.verify_signature(&p256_pub).unwrap();
-        // Mismatched algorithm vs key codec rejected
+        parsed_p.verify_signature(&p256_pub).unwrap();
         assert!(matches!(
-            parsed_p256.verify_signature(&k256_pub),
+            parsed_p.verify_signature(&k256_pub),
             Err(JwtError::KeyAlgMismatch { .. })
         ));
-    }
 
-    #[test]
-    fn jwt_rejects_expiry_skew_lifetime_audience_method_jti_and_eddsa() {
-        let signer = K256Signer::from_slice(&[14u8; 32]).unwrap();
+        let bad_alg = format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(b"{}"),
+            URL_SAFE_NO_PAD.encode([0u8; 64])
+        );
+        assert!(
+            parse_service_jwt(&bad_alg)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported JWT algorithm")
+        );
 
-        // EdDSA header rejected at parse
-        let bad_alg_hdr = URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "JWT" })).unwrap());
-        let claims_b64 = URL_SAFE_NO_PAD.encode(b"{}");
-        let sig_b64 = URL_SAFE_NO_PAD.encode([0u8; 64]);
-        assert!(matches!(
-            parse_service_jwt(&format!("{bad_alg_hdr}.{claims_b64}.{sig_b64}")),
-            Err(JwtError::UnsupportedAlg(_))
-        ));
-
-        // Exact skew boundary: exp + 60 <= now -> expired; exp + 59 -> ok
-        let token = mint_service_jwt(&signer, test_claims(KNOT, "j1", 1_000, 1_060)).unwrap();
-        let parsed = parse_service_jwt(token.as_str()).unwrap();
         assert!(parsed.check_claims(&[KNOT], &[METHOD], 1_119).is_ok());
-        assert!(matches!(
-            parsed.check_claims(&[KNOT], &[METHOD], 1_120),
-            Err(JwtError::Expired { .. })
-        ));
-
-        // Future iat: iat - 60 > now -> future; iat - 60 == now -> ok
         assert!(parsed.check_claims(&[KNOT], &[METHOD], 940).is_ok());
-        assert!(matches!(
-            parsed.check_claims(&[KNOT], &[METHOD], 939),
-            Err(JwtError::IssuedInFuture { .. })
-        ));
 
-        // exp < iat rejected
-        let back = mint_service_jwt(&signer, test_claims(KNOT, "j2", 1_050, 1_040)).unwrap();
-        assert!(matches!(
-            parse_service_jwt(back.as_str())
+        let huge = "a".repeat(257);
+        for (jti, iat, exp, now, aud, lxm, needle) in [
+            ("j", 1_000, 1_060, 1_120, KNOT, METHOD, "expired"),
+            ("j", 1_000, 1_060, 939, KNOT, METHOD, "future"),
+            ("j", 1_050, 1_040, 1_045, KNOT, METHOD, "before"),
+            ("j", 1_000, 1_301, 1_050, KNOT, METHOD, "lifetime"),
+            ("", 1_000, 1_060, 1_030, KNOT, METHOD, "jti"),
+            (
+                huge.as_str(),
+                1_000,
+                1_060,
+                1_030,
+                KNOT,
+                METHOD,
+                "jti length",
+            ),
+            (
+                "j",
+                1_000,
+                1_060,
+                1_030,
+                "did:web:other.example",
+                METHOD,
+                "audience",
+            ),
+            (
+                "j",
+                1_000,
+                1_060,
+                1_030,
+                KNOT,
+                "org.tangled.repo.deleteRepo",
+                "method",
+            ),
+        ] {
+            let t = mint_service_jwt(&k256_s, claims(KNOT, jti, iat, exp)).unwrap();
+            let msg = parse_service_jwt(&t)
                 .unwrap()
-                .check_claims(&[KNOT], &[METHOD], 1_045),
-            Err(JwtError::ExpiresBeforeIssued { .. })
-        ));
+                .check_claims(&[aud], &[lxm], now)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
 
-        // exp - iat > 300 rejected
-        let long = mint_service_jwt(&signer, test_claims(KNOT, "j3", 1_000, 1_301)).unwrap();
-        assert!(matches!(
-            parse_service_jwt(long.as_str())
-                .unwrap()
-                .check_claims(&[KNOT], &[METHOD], 1_050),
-            Err(JwtError::LifetimeTooLong { .. })
-        ));
-
-        // Missing or oversized jti rejected
-        let empty_jti = mint_service_jwt(&signer, test_claims(KNOT, "", 1_000, 1_060)).unwrap();
-        assert!(matches!(
-            parse_service_jwt(empty_jti.as_str())
-                .unwrap()
-                .check_claims(&[KNOT], &[METHOD], 1_030),
-            Err(JwtError::MissingJti)
-        ));
-        let oversized_jti = "a".repeat(257);
-        let huge_jti =
-            mint_service_jwt(&signer, test_claims(KNOT, &oversized_jti, 1_000, 1_060)).unwrap();
-        assert!(matches!(
-            parse_service_jwt(huge_jti.as_str())
-                .unwrap()
-                .check_claims(&[KNOT], &[METHOD], 1_030),
-            Err(JwtError::OversizedJti(257))
-        ));
-
-        // Audience mismatch & did:web case normalization + fragment stripping
-        let upper_aud = mint_service_jwt(
-            &signer,
-            test_claims("did:web:KNOT.EXAMPLE.COM#tangled_knot", "j4", 1_000, 1_060),
+        let up_aud = mint_service_jwt(
+            &k256_s,
+            claims("did:web:KNOT.EXAMPLE.COM#tangled_knot", "j4", 1_000, 1_060),
         )
         .unwrap();
         assert!(
-            parse_service_jwt(upper_aud.as_str())
+            parse_service_jwt(&up_aud)
                 .unwrap()
                 .check_claims(&[KNOT], &[METHOD], 1_030)
                 .is_ok()
         );
-        assert!(matches!(
-            parse_service_jwt(token.as_str()).unwrap().check_claims(
-                &["did:web:other.example"],
-                &[METHOD],
-                1_030
+
+        assert_eq!(
+            extract_auth_jwt("Bearer a.b.c", false).as_deref(),
+            Some("a.b.c")
+        );
+
+        let basic = format!("Basic {}", STANDARD.encode("git:a.b.c"));
+        assert_eq!(
+            (
+                extract_auth_jwt(&basic, false),
+                extract_auth_jwt(&basic, true).as_deref()
             ),
-            Err(JwtError::AudienceMismatch { .. })
-        ));
-        assert!(matches!(
-            parse_service_jwt(token.as_str()).unwrap().check_claims(
-                &[KNOT],
-                &["org.tangled.repo.deleteRepo"],
-                1_030
-            ),
-            Err(JwtError::MethodMismatch { .. })
-        ));
+            (None, Some("a.b.c"))
+        );
     }
 
     #[test]
-    fn verify_service_jwt_refreshes_cache_once_on_key_rotation() {
-        let old_key = K256Signer::from_slice(&[20u8; 32]).unwrap();
-        let new_key = K256Signer::from_slice(&[21u8; 32]).unwrap();
+    fn verify_refreshes_on_key_rotation_and_accepts_pdsless_service_dids() {
+        let old_k = K256Signer::from_slice(&[20u8; 32]).unwrap();
+        let new_k = K256Signer::from_slice(&[21u8; 32]).unwrap();
+        let p256_k = p256::ecdsa::SigningKey::from_slice(&[22u8; 32]).unwrap();
+        let p256_mk = encode_multikey(
+            KeyCodec::P256,
+            p256_k.verifying_key().to_sec1_point(true).as_bytes(),
+        );
+        let sp_did = "did:web:spindle.tangled.network";
 
         let http = MockHttpClient::new();
         http.register_did_actor(
             ISS,
             "alice.example.com",
-            &old_key.multikey(),
+            &old_k.multikey(),
             Some("https://pds.example.com"),
             None,
         );
-        let clock = Arc::new(ManualClock::new(1_030_000_000));
-        let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
+        http.register_did_actor(sp_did, "spindle.tangled.network", &p256_mk, None, None);
+
+        let cache = IdentityCache::new(
+            Url::parse("https://plc.directory").unwrap(),
+            Arc::new(ManualClock::new(1_030_000_000)),
+        );
 
         futures::executor::block_on(async {
-            // Prime cache with old key
-            let old_jwt =
-                mint_service_jwt(&old_key, test_claims(KNOT, "old-1", 1_000, 1_060)).unwrap();
-            parse_service_jwt(old_jwt.as_str())
+            let old_jwt = mint_service_jwt(&old_k, claims(KNOT, "old-1", 1_000, 1_060)).unwrap();
+            parse_service_jwt(&old_jwt)
                 .unwrap()
                 .verify(&http, &cache, &[KNOT], &[METHOD])
                 .await
                 .unwrap();
 
-            // Rotate key at PLC directory; verify with new key should trigger
-            // refresh & succeed
             http.register_did_actor(
                 ISS,
                 "alice.example.com",
-                &new_key.multikey(),
+                &new_k.multikey(),
                 Some("https://pds.example.com"),
                 None,
             );
-            let new_jwt =
-                mint_service_jwt(&new_key, test_claims(KNOT, "new-1", 1_000, 1_060)).unwrap();
-            let verified = parse_service_jwt(new_jwt.as_str())
+
+            let new_jwt = mint_service_jwt(&new_k, claims(KNOT, "new-1", 1_000, 1_060)).unwrap();
+            let v = parse_service_jwt(&new_jwt)
                 .unwrap()
                 .verify(&http, &cache, &[KNOT], &[METHOD])
                 .await
                 .unwrap();
-            assert_eq!(verified.issuer.as_str(), ISS);
-            assert_eq!(verified.jti, "new-1");
+            assert_eq!((v.issuer.as_str(), v.jti.as_str()), (ISS, "new-1"));
+
+            let sp_pl = json!({ "iss": sp_did, "aud": KNOT, "lxm": "com.atproto.repo.getRecord", "jti": "sp-1", "iat": 1_000, "exp": 1_060 });
+            let sp = parse_service_jwt(&mint_p256_jwt(&p256_k, &sp_pl))
+                .unwrap()
+                .verify(&http, &cache, &[KNOT], &["com.atproto.repo.getRecord"])
+                .await
+                .unwrap();
+
+            assert_eq!(sp.issuer.as_str(), sp_did);
         });
-    }
-
-    #[test]
-    fn verify_service_jwt_accepts_service_dids_without_atproto_pds() {
-        let p256_key = p256::ecdsa::SigningKey::from_slice(&[22u8; 32]).unwrap();
-        let p256_mk = encode_multikey(
-            KeyCodec::P256,
-            p256_key.verifying_key().to_sec1_point(true).as_bytes(),
-        );
-        let spindle_did = "did:web:spindle.tangled.network";
-
-        let http = MockHttpClient::new();
-        http.register_did_actor(spindle_did, "spindle.tangled.network", &p256_mk, None, None);
-
-        let clock = Arc::new(ManualClock::new(1_030_000_000));
-        let cache = IdentityCache::new(Url::parse("https://plc.directory").unwrap(), clock);
-
-        let spindle_jwt = mint_p256_jwt(
-            &p256_key,
-            &json!({
-                "iss": spindle_did,
-                "aud": KNOT,
-                "lxm": "com.atproto.repo.getRecord",
-                "jti": "spindle-no-pds-1",
-                "iat": 1_000,
-                "exp": 1_060,
-            }),
-        );
-        let verified =
-            futures::executor::block_on(parse_service_jwt(&spindle_jwt).unwrap().verify(
-                &http,
-                &cache,
-                &[KNOT],
-                &["com.atproto.repo.getRecord"],
-            ))
-            .unwrap();
-        assert_eq!(verified.issuer.as_str(), spindle_did);
-    }
-
-    #[test]
-    fn extract_auth_jwt_supports_bearer_and_optional_basic() {
-        assert_eq!(
-            extract_auth_jwt("Bearer a.b.c", false).as_deref(),
-            Some("a.b.c")
-        );
-        let basic = format!("Basic {}", STANDARD.encode("git:a.b.c"));
-        assert_eq!(extract_auth_jwt(&basic, false), None);
-        assert_eq!(extract_auth_jwt(&basic, true).as_deref(), Some("a.b.c"));
     }
 }

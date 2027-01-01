@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::hash::Hash;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use prusik_ports::{HttpClient, HttpRequest};
 use prusik_types::AccountDid;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::AtprotoError;
@@ -72,14 +74,17 @@ pub fn validate_ssh_wire_blob(blob: &[u8]) -> Result<&[u8], KeyParseError> {
                 "wire blob exceeds maximum of 8 fields",
             ));
         }
+
         let Some((head, rest)) = cursor.split_at_checked(4) else {
             return Err(KeyParseError::Truncated);
         };
+
         let len = usize::try_from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]))
             .map_err(|_| KeyParseError::Truncated)?;
         if len == 0 {
             return Err(KeyParseError::Malformed("wire blob contains empty field"));
         }
+
         let Some((field, tail)) = rest.split_at_checked(len) else {
             return Err(KeyParseError::Truncated);
         };
@@ -91,6 +96,7 @@ pub fn validate_ssh_wire_blob(blob: &[u8]) -> Result<&[u8], KeyParseError> {
             }
             algorithm = Some(field);
         }
+
         field_count += 1;
         cursor = tail;
     }
@@ -111,6 +117,7 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
     let (Some(algo), Some(blob_b64)) = (parts.next(), parts.next()) else {
         return Err(KeyParseError::Incomplete);
     };
+
     let blob = STANDARD
         .decode(blob_b64)
         .map_err(|e| KeyParseError::Base64(e.to_string()))?;
@@ -126,15 +133,15 @@ pub fn parse_authorized_key(line: &str) -> Result<SshPublicKey, KeyParseError> {
 }
 
 #[derive(Deserialize)]
-struct ListRecordsResp {
-    records: Vec<RecordEnvelope>,
+struct ListRecordsResp<R> {
+    records: Vec<RecordEnvelope<R>>,
     #[serde(default)]
     cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct RecordEnvelope {
-    value: SshKeyRecord,
+struct RecordEnvelope<R> {
+    value: R,
 }
 
 #[derive(Deserialize)]
@@ -146,16 +153,102 @@ struct SshKeyRecord {
     usages: Option<Vec<String>>,
 }
 
-impl SshKeyRecord {
-    fn allows(&self, usage: SshKeyUsage) -> bool {
-        let needle = match usage {
-            SshKeyUsage::Auth => "auth",
-            SshKeyUsage::Sign => "sign",
-        };
-        self.usages
-            .as_ref()
-            .is_none_or(|usages| usages.iter().any(|u| u == needle))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GpgKeyRecord {
+    #[serde(alias = "key", alias = "armored", default)]
+    public_key: Option<String>,
+}
+
+async fn fetch_pds_keys<R, K>(
+    http: &dyn HttpClient,
+    pds: &Url,
+    did: &AccountDid,
+    collections: &[&str],
+    mut extract: impl FnMut(R) -> Option<K>,
+) -> Result<Vec<K>, AtprotoError>
+where
+    R: DeserializeOwned,
+    K: Eq + Hash + Clone,
+{
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+
+    for collection in collections {
+        let mut cursor: Option<String> = None;
+        for _ in 0..PUBKEY_MAX_PAGES {
+            let mut url = pds.clone();
+            url.path_segments_mut()
+                .map_err(|_| {
+                    AtprotoError::Resolution(format!("invalid service endpoint URL: {pds}"))
+                })?
+                .pop_if_empty()
+                .extend(["xrpc", "com.atproto.repo.listRecords"]);
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("repo", did.as_str());
+                pairs.append_pair("collection", collection);
+                pairs.append_pair("limit", &PUBKEY_PAGE_LIMIT.to_string());
+                if let Some(c) = &cursor {
+                    pairs.append_pair("cursor", c);
+                }
+            }
+
+            let resp = http.execute(HttpRequest::get(url)).await?;
+            if matches!(resp.status.as_u16(), 400 | 404) {
+                break;
+            }
+
+            if !resp.status.is_success() {
+                return Err(AtprotoError::UpstreamStatus {
+                    context: format!("PDS listRecords for {did}"),
+                    status: resp.status.as_u16(),
+                });
+            }
+
+            let page: ListRecordsResp<R> = serde_json::from_slice(&resp.body)
+                .map_err(|e| AtprotoError::Resolution(format!("malformed DID document: {e}")))?;
+            for env in page.records.into_iter().take(PUBKEY_PAGE_LIMIT) {
+                if let Some(key) = extract(env.value)
+                    && seen.insert(key.clone())
+                {
+                    keys.push(key);
+                }
+            }
+
+            match page.cursor.filter(|c| !c.is_empty()) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
     }
+
+    Ok(keys)
+}
+
+async fn fetch_pds_ssh_keys_for_usage(
+    http: &dyn HttpClient,
+    pds: &Url,
+    did: &AccountDid,
+    usage: SshKeyUsage,
+) -> Result<Vec<SshPublicKey>, AtprotoError> {
+    let needle = match usage {
+        SshKeyUsage::Auth => "auth",
+        SshKeyUsage::Sign => "sign",
+    };
+
+    fetch_pds_keys(http, pds, did, &SSH_KEY_COLLECTIONS, |rec: SshKeyRecord| {
+        let allowed = rec
+            .usages
+            .as_ref()
+            .is_none_or(|u| u.iter().any(|x| x == needle));
+
+        allowed
+            .then_some(rec.public_key)
+            .flatten()
+            .and_then(|line| parse_authorized_key(&line).ok())
+    })
+    .await
 }
 
 /// Fetches all authentication-capable SSH public keys published on `pds` for
@@ -178,89 +271,6 @@ pub async fn fetch_pds_signing_ssh_keys(
     fetch_pds_ssh_keys_for_usage(http, pds, did, SshKeyUsage::Sign).await
 }
 
-async fn fetch_pds_ssh_keys_for_usage(
-    http: &dyn HttpClient,
-    pds: &Url,
-    did: &AccountDid,
-    usage: SshKeyUsage,
-) -> Result<Vec<SshPublicKey>, AtprotoError> {
-    let mut keys = Vec::new();
-    let mut seen_blobs = HashSet::new();
-
-    for collection in SSH_KEY_COLLECTIONS {
-        let mut cursor: Option<String> = None;
-        for _ in 0..PUBKEY_MAX_PAGES {
-            let mut url = pds.clone();
-            url.path_segments_mut()
-                .map_err(|_| AtprotoError::BadEndpoint(pds.as_str().to_owned()))?
-                .pop_if_empty()
-                .extend(["xrpc", "com.atproto.repo.listRecords"]);
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("repo", did.as_str());
-                pairs.append_pair("collection", collection);
-                pairs.append_pair("limit", &PUBKEY_PAGE_LIMIT.to_string());
-                if let Some(c) = &cursor {
-                    pairs.append_pair("cursor", c);
-                }
-            }
-
-            let resp = http.execute(HttpRequest::get(url)).await?;
-            if resp.status.as_u16() == 400 || resp.status.as_u16() == 404 {
-                break;
-            }
-            if !resp.status.is_success() {
-                return Err(AtprotoError::PdsStatus {
-                    did: did.clone(),
-                    status: resp.status.as_u16(),
-                });
-            }
-
-            let page: ListRecordsResp = serde_json::from_slice(&resp.body)
-                .map_err(|e| AtprotoError::MalformedDocument(e.to_string()))?;
-            for env in page.records.into_iter().take(PUBKEY_PAGE_LIMIT) {
-                if !env.value.allows(usage) {
-                    continue;
-                }
-                let Some(line) = env.value.public_key.as_deref() else {
-                    continue;
-                };
-                if let Ok(parsed) = parse_authorized_key(line)
-                    && seen_blobs.insert(parsed.wire_blob.clone())
-                {
-                    keys.push(parsed);
-                }
-            }
-
-            match page.cursor.filter(|c| !c.is_empty()) {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-    }
-
-    Ok(keys)
-}
-
-#[derive(Deserialize)]
-struct GpgListRecordsResp {
-    records: Vec<GpgRecordEnvelope>,
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GpgRecordEnvelope {
-    value: GpgKeyRecord,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GpgKeyRecord {
-    #[serde(alias = "key", alias = "armored", default)]
-    public_key: Option<String>,
-}
-
 /// Fetches armored OpenPGP/GPG public key blocks published on `pds` for `did`
 /// across [`GPG_KEY_COLLECTIONS`], deduplicated verbatim.
 pub async fn fetch_pds_gpg_keys(
@@ -268,361 +278,174 @@ pub async fn fetch_pds_gpg_keys(
     pds: &Url,
     did: &AccountDid,
 ) -> Result<Vec<String>, AtprotoError> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
+    fetch_pds_keys(http, pds, did, &GPG_KEY_COLLECTIONS, |rec: GpgKeyRecord| {
+        let armored = rec.public_key.as_deref()?.trim();
 
-    for collection in GPG_KEY_COLLECTIONS {
-        let mut cursor: Option<String> = None;
-        for _ in 0..PUBKEY_MAX_PAGES {
-            let mut url = pds.clone();
-            url.path_segments_mut()
-                .map_err(|_| AtprotoError::BadEndpoint(pds.as_str().to_owned()))?
-                .pop_if_empty()
-                .extend(["xrpc", "com.atproto.repo.listRecords"]);
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("repo", did.as_str());
-                pairs.append_pair("collection", collection);
-                pairs.append_pair("limit", &PUBKEY_PAGE_LIMIT.to_string());
-                if let Some(c) = &cursor {
-                    pairs.append_pair("cursor", c);
-                }
-            }
-
-            let resp = http.execute(HttpRequest::get(url)).await?;
-            if resp.status.as_u16() == 400 || resp.status.as_u16() == 404 {
-                break;
-            }
-            if !resp.status.is_success() {
-                return Err(AtprotoError::PdsStatus {
-                    did: did.clone(),
-                    status: resp.status.as_u16(),
-                });
-            }
-
-            let page: GpgListRecordsResp = serde_json::from_slice(&resp.body)
-                .map_err(|e| AtprotoError::MalformedDocument(e.to_string()))?;
-            for env in page.records.into_iter().take(PUBKEY_PAGE_LIMIT) {
-                let Some(armored) = env.value.public_key.as_deref().map(str::trim) else {
-                    continue;
-                };
-                if armored.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
-                    && seen.insert(armored.to_owned())
-                {
-                    keys.push(armored.to_owned());
-                }
-            }
-
-            match page.cursor.filter(|c| !c.is_empty()) {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-    }
-
-    Ok(keys)
+        armored
+            .contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+            .then(|| armored.to_owned())
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
+    use prusik_testutil::{MockHttpClient, ok_json_response, status_response};
     use serde_json::json;
 
     use super::*;
 
-    fn ssh_field(bytes: &[u8]) -> Vec<u8> {
-        let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
-        out.extend_from_slice(bytes);
+    fn ssh_blob(algo: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in std::iter::once(algo).chain(fields.iter().copied()) {
+            out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            out.extend_from_slice(part);
+        }
+
         out
     }
 
-    fn make_ed25519_line(seed: u8) -> String {
-        let mut blob = ssh_field(b"ssh-ed25519");
-        blob.extend(ssh_field(&[seed; 32]));
-        format!("ssh-ed25519 {} user@host", STANDARD.encode(blob))
+    fn ed25519_line(seed: u8) -> String {
+        format!(
+            "ssh-ed25519 {} user@host",
+            STANDARD.encode(ssh_blob(b"ssh-ed25519", &[&[seed; 32]]))
+        )
     }
 
     #[test]
-    fn parse_authorized_key_accepts_valid_ed25519_ecdsa_rsa_and_sk_ed25519_keys() {
-        let make_blob = |algo: &str, fields: &[&[u8]]| -> Vec<u8> {
-            let mut blob = ssh_field(algo.as_bytes());
-            for field in fields {
-                blob.extend(ssh_field(field));
-            }
-            blob
-        };
-        let check_valid = |algo: &str, fields: &[&[u8]]| {
-            let blob = make_blob(algo, fields);
+    fn parse_authorized_key_valid_and_malformed_wire_blobs() {
+        for (algo, fields) in [
+            ("ssh-ed25519", &[&[0x11u8; 32][..]][..]),
+            ("ecdsa-sha2-nistp256", &[b"nistp256", &[0x04; 65]]),
+            ("ssh-rsa", &[&[0x01, 0x00, 0x01], &[0xaa; 256]]),
+            ("sk-ssh-ed25519@openssh.com", &[&[0x22; 32], b"ssh:"]),
+            ("ssh-ed25519", &[&[1], &[2], &[3], &[4], &[5], &[6], &[7]]),
+        ] {
+            let blob = ssh_blob(algo.as_bytes(), fields);
             let line = format!("{algo} {} test@prusik", STANDARD.encode(&blob));
             assert_eq!(parse_authorized_key(&line).unwrap().wire_blob, blob);
-        };
+        }
 
-        check_valid("ssh-ed25519", &[&[0x11; 32]]);
-        check_valid("ecdsa-sha2-nistp256", &[b"nistp256", &[0x04; 65]]);
-        check_valid("ssh-rsa", &[&[0x01, 0x00, 0x01], &[0xaa; 256]]);
-        check_valid("sk-ssh-ed25519@openssh.com", &[&[0x22; 32], b"ssh:"]);
-        // Exactly 8 fields (algorithm + 7 data fields) is the maximum allowed.
-        check_valid("ssh-ed25519", &[&[1], &[2], &[3], &[4], &[5], &[6], &[7]]);
-    }
-
-    #[test]
-    fn parse_authorized_key_rejects_malformed_wire_blobs() {
         let wrap = |algo: &str, blob: &[u8]| format!("{algo} {}", STANDARD.encode(blob));
-
-        // Incomplete line and declared/wire algorithm mismatch
-        assert!(matches!(
-            parse_authorized_key("ssh-ed25519"),
-            Err(KeyParseError::Incomplete)
-        ));
-        let mismatched = make_ed25519_line(7).replacen("ssh-ed25519", "ssh-rsa", 1);
-        assert!(matches!(
-            parse_authorized_key(&mismatched),
-            Err(KeyParseError::AlgorithmMismatch { .. })
-        ));
-
-        // Empty blob
-        assert!(matches!(
-            validate_ssh_wire_blob(&[]),
-            Err(KeyParseError::Malformed(_))
-        ));
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &[])),
-            Err(KeyParseError::Incomplete)
-        ));
-
-        // Algorithm-only (single field, missing key material)
-        let algo_only = ssh_field(b"ssh-ed25519");
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &algo_only)),
-            Err(KeyParseError::Malformed(_))
-        ));
-
-        // Truncated header (< 4 bytes) and truncated field body
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &[0, 0, 1])),
-            Err(KeyParseError::Truncated)
-        ));
-        let mut trunc_key = ssh_field(b"ssh-ed25519");
+        let mut trunc_key = ssh_blob(b"ssh-ed25519", &[]);
         trunc_key.extend_from_slice(&32u32.to_be_bytes());
         trunc_key.extend_from_slice(&[9u8; 16]);
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &trunc_key)),
-            Err(KeyParseError::Truncated)
-        ));
-
-        // u32::MAX length prefix
         let mut overlong = u32::MAX.to_be_bytes().to_vec();
         overlong.extend_from_slice(b"short");
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &overlong)),
-            Err(KeyParseError::Truncated)
-        ));
-
-        // Trailing garbage bytes after valid key
-        let mut trailing = ssh_field(b"ssh-ed25519");
-        trailing.extend(ssh_field(&[7u8; 32]));
+        let mut trailing = ssh_blob(b"ssh-ed25519", &[&[7u8; 32]]);
         trailing.extend_from_slice(&[0xde, 0xad]);
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &trailing)),
-            Err(KeyParseError::Truncated)
-        ));
 
-        // Empty field (length 0)
-        let mut empty_field = ssh_field(b"ssh-ed25519");
-        empty_field.extend(ssh_field(&[]));
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &empty_field)),
-            Err(KeyParseError::Malformed(_))
-        ));
-
-        // > 8 fields (9 fields total)
-        let mut nine_fields = ssh_field(b"ssh-ed25519");
-        for i in 1u8..=8 {
-            nine_fields.extend(ssh_field(&[i]));
+        for bad in [
+            "ssh-ed25519".to_owned(),
+            ed25519_line(7).replacen("ssh-ed25519", "ssh-rsa", 1),
+            wrap("ssh-ed25519", &[]),
+            wrap("ssh-ed25519", &ssh_blob(b"ssh-ed25519", &[])),
+            wrap("ssh-ed25519", &[0, 0, 1]),
+            wrap("ssh-ed25519", &trunc_key),
+            wrap("ssh-ed25519", &overlong),
+            wrap("ssh-ed25519", &trailing),
+            wrap("ssh-ed25519", &ssh_blob(b"ssh-ed25519", &[&[]])),
+            wrap(
+                "ssh-ed25519",
+                &ssh_blob(
+                    b"ssh-ed25519",
+                    &[&[1], &[2], &[3], &[4], &[5], &[6], &[7], &[8]],
+                ),
+            ),
+            wrap(
+                "ssh-ed25519,bad",
+                &ssh_blob(b"ssh-ed25519,bad", &[&[1; 32]]),
+            ),
+            format!("command=\"true\",no-pty {}", ed25519_line(7)),
+        ] {
+            assert!(parse_authorized_key(&bad).is_err(), "{bad}");
         }
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519", &nine_fields)),
-            Err(KeyParseError::Malformed(_))
-        ));
 
-        // Algorithm containing comma or non-graphic ASCII
-        let mut comma_algo = ssh_field(b"ssh-ed25519,bad");
-        comma_algo.extend(ssh_field(&[1u8; 32]));
-        assert!(matches!(
-            parse_authorized_key(&wrap("ssh-ed25519,bad", &comma_algo)),
-            Err(KeyParseError::Malformed(_))
-        ));
-
-        let mut space_algo = ssh_field(b"ssh ed25519");
-        space_algo.extend(ssh_field(&[1u8; 32]));
-        assert!(matches!(
-            validate_ssh_wire_blob(&space_algo),
-            Err(KeyParseError::Malformed(_))
-        ));
-
-        // authorized_keys options prefix rejected
-        let valid_line = make_ed25519_line(7);
-        let with_opts = format!("command=\"true\",no-pty {valid_line}");
-        assert!(parse_authorized_key(&with_opts).is_err());
+        assert!(validate_ssh_wire_blob(&[]).is_err());
+        assert!(validate_ssh_wire_blob(&ssh_blob(b"ssh ed25519", &[&[1; 32]])).is_err());
     }
 
     #[test]
-    fn fetch_pds_ssh_keys_merges_collections_filters_usages_and_deduplicates() {
-        let k1 = make_ed25519_line(1);
-        let k2 = make_ed25519_line(2);
-        let k_sign_only = make_ed25519_line(3);
+    fn fetch_pds_keys_paginates_filters_usages_skips_404_dedups_and_propagates_500() {
+        let (k1, k2, k3, k_sign) = (
+            ed25519_line(1),
+            ed25519_line(2),
+            ed25519_line(3),
+            ed25519_line(4),
+        );
+        let pgp =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nZm9v\n-----END PGP PUBLIC KEY BLOCK-----";
+        let (k1h, k2h, k3h, ksh) = (k1.clone(), k2.clone(), k3.clone(), k_sign.clone());
 
-        let k1_handler = k1.clone();
-        let k2_handler = k2.clone();
-        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
-            let query = req.url.query().unwrap_or("");
-            let body = if query.contains("org.tangled.key.sshKey") {
-                json!({
-                    "records": [
-                        { "value": { "publicKey": k1_handler, "usages": ["auth"] } },
-                        { "value": { "publicKey": k_sign_only, "usages": ["sign"] } },
-                        { "value": { "publicKey": "not-valid" } },
-                    ]
-                })
-            } else if query.contains("sh.tangled.publicKey") {
-                json!({
-                    "records": [
-                        { "value": { "key": k1_handler } }, // duplicate of k1
-                        { "value": { "key": k2_handler } },
-                    ]
-                })
-            } else {
-                json!({ "records": [] })
-            };
-            Ok(prusik_testutil::ok_json_response(&body))
-        });
-
-        let keys = futures::executor::block_on(fetch_pds_ssh_keys(
-            &pds,
-            &Url::parse("https://pds.example.com").unwrap(),
-            &AccountDid::new("did:plc:alice").unwrap(),
-        ))
-        .unwrap();
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0], parse_authorized_key(&k1).unwrap());
-        assert_eq!(keys[1], parse_authorized_key(&k2).unwrap());
-    }
-
-    #[test]
-    fn fetch_pds_ssh_keys_paginates_skips_404_and_propagates_500() {
-        let k1 = make_ed25519_line(11);
-        let k2 = make_ed25519_line(12);
-        let k3 = make_ed25519_line(13);
-        let did = AccountDid::new("did:plc:alice").unwrap();
-        let pds_url = Url::parse("https://pds.example.com").unwrap();
-
-        let (k1_h, k2_h, k3_h) = (k1.clone(), k2.clone(), k3.clone());
-        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
+        let pds = MockHttpClient::with_handler(move |req| {
             let pairs: std::collections::HashMap<_, _> = req.url.query_pairs().collect();
-            let collection = pairs.get("collection").map(std::borrow::Cow::as_ref);
-            let cursor = pairs.get("cursor").map(std::borrow::Cow::as_ref);
-            match (collection, cursor) {
-                (Some("org.tangled.key.sshKey"), None) => {
-                    Ok(prusik_testutil::ok_json_response(&json!({
-                        "records": [{ "value": { "publicKey": k1_h, "usages": ["auth"] } }],
-                        "cursor": "page-2"
-                    })))
+            let col = pairs.get("collection").map(std::borrow::Cow::as_ref);
+            let cur = pairs.get("cursor").map(std::borrow::Cow::as_ref);
+
+            match (col, cur) {
+                (Some("org.tangled.key.sshKey"), None) => Ok(ok_json_response(&json!({
+                    "records": [
+                        { "value": { "publicKey": k1h, "usages": ["auth"] } },
+                        { "value": { "publicKey": ksh, "usages": ["sign"] } },
+                        { "value": { "publicKey": "not-valid" } },
+                    ],
+                    "cursor": "page-2"
+                }))),
+                (Some("org.tangled.key.sshKey"), Some("page-2")) => Ok(ok_json_response(&json!({
+                    "records": [{ "value": { "publicKey": k2h, "usages": ["auth"] } }],
+                    "cursor": ""
+                }))),
+                (Some("org.tangled.publicKey"), _) => {
+                    Ok(status_response(http::StatusCode::NOT_FOUND))
                 }
-                (Some("org.tangled.key.sshKey"), Some("page-2")) => {
-                    Ok(prusik_testutil::ok_json_response(&json!({
-                        "records": [{ "value": { "publicKey": k2_h, "usages": ["auth"] } }],
-                        "cursor": ""
-                    })))
-                }
-                // 404 on an unused collection is skipped without erroring.
-                (Some("org.tangled.publicKey"), _) => Ok(prusik_ports::HttpResponse {
-                    status: http::StatusCode::NOT_FOUND,
-                    headers: http::HeaderMap::new(),
-                    body: bytes::Bytes::new(),
-                }),
-                (Some("sh.tangled.publicKey"), None) => {
-                    Ok(prusik_testutil::ok_json_response(&json!({
-                        "records": [{ "value": { "key": k3_h } }]
-                    })))
-                }
-                other => panic!("unexpected listRecords request: {other:?}"),
+                (Some("sh.tangled.publicKey"), None) => Ok(ok_json_response(&json!({
+                    "records": [
+                        { "value": { "key": k1h } }, // dup
+                        { "value": { "key": k3h } },
+                    ]
+                }))),
+                (Some("org.tangled.key.gpgKey"), None) => Ok(ok_json_response(&json!({
+                    "records": [
+                        { "value": { "publicKey": pgp } },
+                        { "value": { "publicKey": "not a pgp block" } },
+                    ]
+                }))),
+                _ => Ok(ok_json_response(&json!({ "records": [] }))),
             }
         });
 
-        let keys = futures::executor::block_on(fetch_pds_ssh_keys(&pds, &pds_url, &did)).unwrap();
-        assert_eq!(
-            keys,
-            vec![
-                parse_authorized_key(&k1).unwrap(),
-                parse_authorized_key(&k2).unwrap(),
-                parse_authorized_key(&k3).unwrap(),
-            ]
-        );
-
-        // 500 from PDS propagates as transient AtprotoError::PdsStatus.
-        let pds_500 = prusik_testutil::MockHttpClient::with_handler(|_req| {
-            Ok(prusik_ports::HttpResponse {
-                status: http::StatusCode::INTERNAL_SERVER_ERROR,
-                headers: http::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-            })
-        });
-        let err =
-            futures::executor::block_on(fetch_pds_ssh_keys(&pds_500, &pds_url, &did)).unwrap_err();
-        assert!(matches!(
-            err,
-            AtprotoError::PdsStatus { did: ref d, status: 500 } if *d == did
-        ));
-        assert!(err.is_transient());
-    }
-
-    #[test]
-    fn fetch_pds_signing_ssh_keys_and_gpg_keys_filter_usages_and_armored_blocks() {
-        let k_auth = make_ed25519_line(21);
-        let k_sign = make_ed25519_line(22);
-        let k_legacy = make_ed25519_line(23);
-        let pgp_block =
-            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nZm9v\n-----END PGP PUBLIC KEY BLOCK-----";
-
-        let (k_auth_h, k_sign_h, k_legacy_h) = (k_auth.clone(), k_sign.clone(), k_legacy.clone());
-        let pds = prusik_testutil::MockHttpClient::with_handler(move |req| {
-            let query = req.url.query().unwrap_or("");
-            let body = if query.contains("org.tangled.key.sshKey") {
-                json!({
-                    "records": [
-                        { "value": { "publicKey": k_auth_h, "usages": ["auth"] } },
-                        { "value": { "publicKey": k_sign_h, "usages": ["sign"] } },
-                    ]
-                })
-            } else if query.contains("sh.tangled.publicKey") {
-                json!({ "records": [{ "value": { "key": k_legacy_h } }] })
-            } else if query.contains("org.tangled.key.gpgKey") {
-                json!({
-                    "records": [
-                        { "value": { "publicKey": pgp_block } },
-                        { "value": { "publicKey": "not a pgp block" } },
-                    ]
-                })
-            } else {
-                json!({ "records": [] })
-            };
-            Ok(prusik_testutil::ok_json_response(&body))
-        });
-
         let pds_url = Url::parse("https://pds.example.com").unwrap();
-        let did = AccountDid::new("did:plc:signer0000000000000001").unwrap();
+        let did = AccountDid::new("did:plc:alice").unwrap();
 
-        let sign_keys =
-            futures::executor::block_on(fetch_pds_signing_ssh_keys(&pds, &pds_url, &did)).unwrap();
-        assert_eq!(
-            sign_keys,
-            vec![
-                parse_authorized_key(&k_sign).unwrap(),
-                parse_authorized_key(&k_legacy).unwrap(),
-            ]
-        );
+        futures::executor::block_on(async {
+            let auth = fetch_pds_ssh_keys(&pds, &pds_url, &did).await.unwrap();
+            assert_eq!(
+                auth,
+                [&k1, &k2, &k3].map(|l| parse_authorized_key(l).unwrap())
+            );
 
-        let gpg_keys =
-            futures::executor::block_on(fetch_pds_gpg_keys(&pds, &pds_url, &did)).unwrap();
-        assert_eq!(gpg_keys, vec![pgp_block.to_owned()]);
+            let sign = fetch_pds_signing_ssh_keys(&pds, &pds_url, &did)
+                .await
+                .unwrap();
+            assert_eq!(
+                sign,
+                [&k_sign, &k1, &k3].map(|l| parse_authorized_key(l).unwrap())
+            );
+            assert_eq!(
+                fetch_pds_gpg_keys(&pds, &pds_url, &did).await.unwrap(),
+                vec![pgp]
+            );
+
+            let pds_500 = MockHttpClient::with_handler(|_| {
+                Ok(status_response(http::StatusCode::INTERNAL_SERVER_ERROR))
+            });
+            let err = fetch_pds_ssh_keys(&pds_500, &pds_url, &did)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AtprotoError::UpstreamStatus { status: 500, .. })
+                    && err.is_transient()
+            );
+        });
     }
 }

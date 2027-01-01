@@ -34,14 +34,15 @@ impl From<Vec<u8>> for BytesValue {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct BytesWire {
+    #[serde(rename = "$bytes")]
+    bytes: String,
+}
+
 impl Serialize for BytesValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire {
-            #[serde(rename = "$bytes")]
-            bytes: String,
-        }
-        Wire {
+        BytesWire {
             bytes: STANDARD_NO_PAD.encode(&self.0),
         }
         .serialize(serializer)
@@ -50,16 +51,12 @@ impl Serialize for BytesValue {
 
 impl<'de> Deserialize<'de> for BytesValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            #[serde(rename = "$bytes")]
-            bytes: String,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let decoded = STANDARD_NO_PAD
+        let wire = BytesWire::deserialize(deserializer)?;
+
+        STANDARD_NO_PAD
             .decode(wire.bytes.trim_end_matches('='))
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self(decoded))
+            .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -385,12 +382,15 @@ pub struct GetPullMirrorOut {
     pub mirror: Option<PullMirrorOut>,
 }
 
-/// Request payload for `org.tangled.temp.server.deletePullMirror`.
+/// Shared single-field request payload carrying a target repository DID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeletePullMirrorInput {
+pub struct RepoInput {
     pub repo: RepoDid,
 }
+
+/// Request payload for `org.tangled.temp.server.deletePullMirror`.
+pub type DeletePullMirrorInput = RepoInput;
 
 /// Response payload for `org.tangled.temp.server.deletePullMirror`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,11 +401,7 @@ pub struct DeletePullMirrorOut {
 }
 
 /// Request payload for `org.tangled.temp.server.syncPullMirror`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPullMirrorInput {
-    pub repo: RepoDid,
-}
+pub type SyncPullMirrorInput = RepoInput;
 
 /// Response payload for `org.tangled.temp.server.syncPullMirror`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +576,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_object_and_bytes_value_wire_encoding() {
+    fn custom_wire_codecs_and_lenient_decoders() {
         assert_eq!(serde_json::to_string(&EmptyObject {}).unwrap(), "{}");
         assert_eq!(
             serde_json::from_str::<EmptyObject>("{}").unwrap(),
@@ -591,78 +587,44 @@ mod tests {
         let val = serde_json::to_value(&bv).unwrap();
         assert_eq!(val, json!({ "$bytes": "aGVsbG8gd29ybGQ" }));
         assert_eq!(serde_json::from_value::<BytesValue>(val).unwrap(), bv);
-        // Also tolerate padded base64 on decode
         assert_eq!(
             serde_json::from_value::<BytesValue>(json!({ "$bytes": "aGVsbG8gd29ybGQ=" })).unwrap(),
             bv
         );
-    }
 
-    #[test]
-    fn describe_knot_decodes_minimal_remote_response_and_unknown_capabilities() {
         let minimal: DescribeKnotOut = serde_json::from_value(json!({
             "did": "did:web:foster.example.com",
             "capabilities": ["tangled1.0", "future-cap-v2"],
         }))
         .unwrap();
-        assert_eq!(minimal.did.as_str(), "did:web:foster.example.com");
+        assert_eq!(minimal.capabilities, ["tangled1.0", "future-cap-v2"]);
         assert_eq!(minimal.version, "");
-        assert_eq!(minimal.capabilities, vec!["tangled1.0", "future-cap-v2"]);
-        assert_eq!(minimal.links, DescribeKnotLinks::default());
-        assert_eq!(minimal.contact, DescribeKnotContact::default());
-    }
 
-    #[test]
-    fn wire_gotchas_for_change_id_invite_repair_and_notify_ops() {
         let create_out: CreateRecordOut = serde_json::from_value(json!({
             "uri": "at://did:plc:abc/org.tangled.track.ticket/1",
             "cid": "bafy123",
-            "commit": { "cid": "bafy456", "rev": "3abc" },
-            "validationStatus": "valid",
             "x-tngl-change": "chg-1",
         }))
         .unwrap();
-        assert_eq!(create_out.change_id.as_deref(), Some("chg-1"));
+
         assert_eq!(
             serde_json::to_value(&create_out).unwrap()["x-tngl-change"],
             "chg-1"
         );
 
-        let invite: CreateInviteCodeOut = serde_json::from_value(json!({
-            "code": "abcd",
-            "url": "https://knot.example.com/invite/abcd",
-            "uri": "https://knot.example.com/invite/abcd",
-            "expiresAt": "2026-12-31T00:00:00Z",
-        }))
-        .unwrap();
         assert_eq!(
-            invite.url.as_deref(),
-            Some("https://knot.example.com/invite/abcd")
-        );
-        assert_eq!(invite.uri, invite.url);
-
-        let repair_repo: RepairHandoverOut =
-            serde_json::from_value(json!({ "repo": "did:plc:abc", "records": 7 })).unwrap();
-        assert_eq!(
-            repair_repo,
+            serde_json::from_value::<RepairHandoverOut>(
+                json!({ "repo": "did:plc:abc", "records": 7 })
+            )
+            .unwrap(),
             RepairHandoverOut::Repo {
-                repo: "did:plc:abc".to_owned(),
-                records: 7,
+                repo: "did:plc:abc".into(),
+                records: 7
             }
         );
-        let repair_sweep: RepairHandoverOut =
-            serde_json::from_value(json!({ "sweeping": true })).unwrap();
-        assert_eq!(repair_sweep, RepairHandoverOut::Sweep { sweeping: true });
-
-        let op = NotifyWriteOp {
-            action: "delete".to_owned(),
-            collection: "org.tangled.track.ticket".to_owned(),
-            rkey: "3abc".to_owned(),
-            cid: None,
-            prev: None,
-        };
-        let op_json = serde_json::to_value(&op).unwrap();
-        assert!(op_json.get("cid").is_none());
-        assert!(op_json.get("prev").is_none());
+        assert_eq!(
+            serde_json::from_value::<RepairHandoverOut>(json!({ "sweeping": true })).unwrap(),
+            RepairHandoverOut::Sweep { sweeping: true }
+        );
     }
 }

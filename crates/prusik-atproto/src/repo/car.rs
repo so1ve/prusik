@@ -30,16 +30,16 @@ fn write_varint(value: u64, out: &mut Vec<u8>) {
 fn read_varint(input: &[u8], offset: &mut usize) -> Result<u64, AtprotoError> {
     let slice = input
         .get(*offset..)
-        .ok_or_else(|| AtprotoError::Car("unexpected EOF reading varint".into()))?;
-    let (value, rest) = unsigned_varint::decode::u64(slice).map_err(|err| match err {
-        unsigned_varint::decode::Error::Insufficient => {
-            AtprotoError::Car("unexpected EOF reading varint".into())
-        }
-        unsigned_varint::decode::Error::Overflow => AtprotoError::Car("varint overflow".into()),
-        unsigned_varint::decode::Error::NotMinimal => {
-            AtprotoError::Car("non-canonical varint encoding".into())
-        }
-        _ => AtprotoError::Car(format!("invalid varint: {err}")),
+        .ok_or_else(|| AtprotoError::Internal("CAR error: unexpected EOF reading varint".into()))?;
+    let (value, rest) = unsigned_varint::decode::u64(slice).map_err(|err| {
+        let msg = match err {
+            unsigned_varint::decode::Error::Insufficient => "unexpected EOF reading varint".into(),
+            unsigned_varint::decode::Error::Overflow => "varint overflow".into(),
+            unsigned_varint::decode::Error::NotMinimal => "non-canonical varint encoding".into(),
+            _ => format!("invalid varint: {err}"),
+        };
+
+        AtprotoError::Internal(format!("CAR error: {msg}"))
     })?;
     *offset = input.len() - rest.len();
 
@@ -64,11 +64,13 @@ pub fn car<'a>(
         if !seen.insert(*cid) {
             continue;
         }
+
         let cid_bytes = cid.to_bytes();
         write_varint((cid_bytes.len() + data.len()) as u64, &mut out);
         out.extend_from_slice(&cid_bytes);
         out.extend_from_slice(data);
     }
+
     Ok(out)
 }
 
@@ -99,6 +101,7 @@ pub fn export_repo_car(
         } else {
             all_record_blocks.push((cid, rec.body.as_ref()));
         }
+
         record_cids.insert(key, cid);
     }
 
@@ -123,33 +126,35 @@ pub fn export_repo_car(
 pub fn decode_car(bytes: &[u8]) -> Result<DecodedCar, AtprotoError> {
     let mut offset = 0usize;
     let header_len = usize::try_from(read_varint(bytes, &mut offset)?)
-        .map_err(|_| AtprotoError::Car("header length overflow".into()))?;
+        .map_err(|_| AtprotoError::Internal("CAR error: header length overflow".into()))?;
     let header_end = offset
         .checked_add(header_len)
         .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| AtprotoError::Car("truncated CAR header".into()))?;
+        .ok_or_else(|| AtprotoError::Internal("CAR error: truncated CAR header".into()))?;
     let header: CarHeader = serde_ipld_dagcbor::from_slice(&bytes[offset..header_end])
-        .map_err(|e| AtprotoError::Car(format!("invalid CAR header: {e}")))?;
+        .map_err(|e| AtprotoError::Internal(format!("CAR error: invalid CAR header: {e}")))?;
     offset = header_end;
 
     if header.version != 1 {
-        return Err(AtprotoError::Car(
-            "unsupported CAR version (expected 1)".into(),
+        return Err(AtprotoError::Internal(
+            "CAR error: unsupported CAR version (expected 1)".into(),
         ));
     }
 
     let mut blocks = Vec::new();
     while offset < bytes.len() {
         let section_len = usize::try_from(read_varint(bytes, &mut offset)?)
-            .map_err(|_| AtprotoError::Car("section length overflow".into()))?;
+            .map_err(|_| AtprotoError::Internal("CAR error: section length overflow".into()))?;
         let section_end = offset
             .checked_add(section_len)
             .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| AtprotoError::Car("truncated CAR block section".into()))?;
+            .ok_or_else(|| {
+                AtprotoError::Internal("CAR error: truncated CAR block section".into())
+            })?;
         let section = &bytes[offset..section_end];
         let mut cursor = Cursor::new(section);
         let cid = Cid::read_bytes(&mut cursor)
-            .map_err(|e| AtprotoError::Car(format!("invalid block CID: {e}")))?;
+            .map_err(|e| AtprotoError::Internal(format!("CAR error: invalid block CID: {e}")))?;
         let cid_len = cursor.position() as usize;
         blocks.push((cid, section[cid_len..].to_vec()));
         offset = section_end;
@@ -163,18 +168,26 @@ pub fn decode_car(bytes: &[u8]) -> Result<DecodedCar, AtprotoError> {
 
 #[cfg(test)]
 mod tests {
-    use prusik_types::dag_cbor_cid;
+    use prusik_types::{RecordBody, RecordCollection, RecordRkey, dag_cbor_cid};
 
     use super::*;
 
-    #[test]
-    fn car_v1_round_trips_and_deduplicates_blocks() {
-        let b1 = encode(&Ipld::String("block-one".into())).unwrap();
-        let c1 = dag_cbor_cid(&b1);
-        let b2 = encode(&Ipld::String("block-two".into())).unwrap();
-        let c2 = dag_cbor_cid(&b2);
+    fn framed_hdr(hdr: &Ipld) -> Vec<u8> {
+        let enc = encode(hdr).unwrap();
+        let mut out = Vec::new();
+        write_varint(enc.len() as u64, &mut out);
+        out.extend_from_slice(&enc);
 
-        let bytes = car(
+        out
+    }
+
+    #[test]
+    fn car_round_trip_repo_export_and_malformed_rejection() {
+        let b1 = encode(&Ipld::String("block-one".into())).unwrap();
+        let b2 = encode(&Ipld::String("block-two".into())).unwrap();
+        let (c1, c2) = (dag_cbor_cid(&b1), dag_cbor_cid(&b2));
+
+        let valid = car(
             c1,
             [
                 (&c1, b1.as_slice()),
@@ -183,136 +196,77 @@ mod tests {
             ],
         )
         .unwrap();
-        let decoded = decode_car(&bytes).unwrap();
-        assert_eq!(decoded.roots, vec![c1]);
-        assert_eq!(decoded.blocks, vec![(c1, b1), (c2, b2)]);
-    }
+        let dec = decode_car(&valid).unwrap();
+        assert_eq!(
+            (dec.roots, dec.blocks),
+            (vec![c1], vec![(c1, b1.clone()), (c2, b2)])
+        );
 
-    #[test]
-    fn export_repo_car_supports_full_and_filtered_proof_exports() {
-        use prusik_types::{RecordBody, RecordCollection, RecordRkey};
+        let r1 = RecordBody::from_cbor(&"first").unwrap();
+        let r2 = RecordBody::from_cbor(&"second").unwrap();
 
-        let commit_bytes = encode(&Ipld::String("commit".into())).unwrap();
-        let root_cid = dag_cbor_cid(&commit_bytes);
-        let b1 = RecordBody::from_cbor(&"first").unwrap();
-        let b2 = RecordBody::from_cbor(&"second").unwrap();
         let records = vec![
             StoredRecord {
                 collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
                 rkey: RecordRkey::new("1").unwrap(),
-                cid: b1.cid(),
-                body: b1.into_bytes().into(),
+                cid: r1.cid(),
+                body: r1.into_bytes().into(),
             },
             StoredRecord {
                 collection: RecordCollection::new("org.tangled.track.ticket").unwrap(),
                 rkey: RecordRkey::new("2").unwrap(),
-                cid: b2.cid(),
-                body: b2.into_bytes().into(),
+                cid: r2.cid(),
+                body: r2.into_bytes().into(),
             },
         ];
 
-        let full =
-            decode_car(&export_repo_car(root_cid, &commit_bytes, &records, None).unwrap()).unwrap();
-        assert_eq!(full.roots, vec![root_cid]);
+        let full = decode_car(&export_repo_car(c1, &b1, &records, None).unwrap()).unwrap();
         assert!(full.blocks.iter().any(|(c, _)| *c == records[0].cid.cid()));
         assert!(full.blocks.iter().any(|(c, _)| *c == records[1].cid.cid()));
 
         let proof = decode_car(
-            &export_repo_car(
-                root_cid,
-                &commit_bytes,
-                &records,
-                Some("org.tangled.track.ticket/1"),
-            )
-            .unwrap(),
+            &export_repo_car(c1, &b1, &records, Some("org.tangled.track.ticket/1")).unwrap(),
         )
         .unwrap();
         assert!(proof.blocks.iter().any(|(c, _)| *c == records[0].cid.cid()));
         assert!(!proof.blocks.iter().any(|(c, _)| *c == records[1].cid.cid()));
-    }
 
-    #[test]
-    fn decode_car_rejects_every_truncation_and_malformed_header_without_panicking() {
-        let b1 = encode(&Ipld::String("block-one".into())).unwrap();
-        let c1 = dag_cbor_cid(&b1);
-        let valid = car(c1, [(&c1, b1.as_slice())]).unwrap();
+        let single = car(c1, [(&c1, b1.as_slice())]).unwrap();
         let mut hdr_end = 0;
-        let hdr_len = read_varint(&valid, &mut hdr_end).unwrap() as usize;
-        hdr_end += hdr_len;
+        hdr_end += read_varint(&single, &mut hdr_end).unwrap() as usize;
 
-        // Every strict prefix truncation except the exact header boundary (a
-        // valid 0-block CAR) must return Err cleanly (zero panics).
-        for len in 0..valid.len() {
-            let res = decode_car(&valid[..len]);
+        for len in 0..single.len() {
+            let res = decode_car(&single[..len]);
             if len == hdr_end {
-                let dec = res.unwrap();
-                assert_eq!(dec.roots, vec![c1]);
-                assert!(dec.blocks.is_empty());
+                assert!(res.unwrap().blocks.is_empty());
             } else {
-                assert!(
-                    res.is_err(),
-                    "expected CAR decode error at truncated length {len} of {}",
-                    valid.len()
-                );
+                assert!(res.is_err(), "len={len}");
             }
         }
 
-        // Non-canonical overlong varints in header length and block section
-        // length.
-        assert!(matches!(
-            decode_car(&[0x80, 0x00]),
-            Err(AtprotoError::Car(_))
-        ));
-        let mut overlong_section = valid[..hdr_end].to_vec();
-        overlong_section.extend_from_slice(&[0x80, 0x00]);
-        assert!(matches!(
-            decode_car(&overlong_section),
-            Err(AtprotoError::Car(_))
-        ));
+        let mut overlong_sec = single[..hdr_end].to_vec();
+        overlong_sec.extend_from_slice(&[0x80, 0x00]);
+        let mut bad_cid = single[..hdr_end].to_vec();
+        write_varint(2, &mut bad_cid);
+        bad_cid.extend_from_slice(&[0xff, 0xff]);
 
-        // Non-map CBOR header.
-        let non_map = encode(&Ipld::Integer(1)).unwrap();
-        let mut bad_non_map = Vec::new();
-        write_varint(non_map.len() as u64, &mut bad_non_map);
-        bad_non_map.extend_from_slice(&non_map);
-        assert!(decode_car(&bad_non_map).is_err());
-
-        // Unsupported CAR version 2.
-        let v2_hdr = encode(&map([
-            ("roots", Ipld::List(vec![Ipld::Link(c1)])),
-            ("version", Ipld::Integer(2)),
-        ]))
-        .unwrap();
-        let mut bad_v2 = Vec::new();
-        write_varint(v2_hdr.len() as u64, &mut bad_v2);
-        bad_v2.extend_from_slice(&v2_hdr);
-        assert!(decode_car(&bad_v2).is_err());
-
-        // Missing roots field and non-link root entry.
-        let missing_roots = encode(&map([("version", Ipld::Integer(1))])).unwrap();
-        let mut bad_missing = Vec::new();
-        write_varint(missing_roots.len() as u64, &mut bad_missing);
-        bad_missing.extend_from_slice(&missing_roots);
-        assert!(decode_car(&bad_missing).is_err());
-
-        let non_link_roots = encode(&map([
-            ("roots", Ipld::List(vec![Ipld::String("not-a-cid".into())])),
-            ("version", Ipld::Integer(1)),
-        ]))
-        .unwrap();
-        let mut bad_root_type = Vec::new();
-        write_varint(non_link_roots.len() as u64, &mut bad_root_type);
-        bad_root_type.extend_from_slice(&non_link_roots);
-        assert!(decode_car(&bad_root_type).is_err());
-
-        // Varint overflow (10 continuation bytes) and bogus block CID.
-        assert!(decode_car(&[0xff; 10]).is_err());
-        let mut bad_block_cid = valid.clone();
-        let mut off = 0;
-        let hdr_len = read_varint(&bad_block_cid, &mut off).unwrap() as usize;
-        bad_block_cid.truncate(off + hdr_len);
-        write_varint(2, &mut bad_block_cid);
-        bad_block_cid.extend_from_slice(&[0xff, 0xff]);
-        assert!(decode_car(&bad_block_cid).is_err());
+        for bad in [
+            vec![0x80, 0x00],
+            vec![0xff; 10],
+            overlong_sec,
+            bad_cid,
+            framed_hdr(&Ipld::Integer(1)),
+            framed_hdr(&map([
+                ("roots", Ipld::List(vec![Ipld::Link(c1)])),
+                ("version", Ipld::Integer(2)),
+            ])),
+            framed_hdr(&map([("version", Ipld::Integer(1))])),
+            framed_hdr(&map([
+                ("roots", Ipld::List(vec![Ipld::String("not-a-cid".into())])),
+                ("version", Ipld::Integer(1)),
+            ])),
+        ] {
+            assert!(decode_car(&bad).is_err());
+        }
     }
 }

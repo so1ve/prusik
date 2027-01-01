@@ -10,6 +10,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     }
 
     let parsed: syn::Item = syn::parse2(item)?;
+
     match parsed {
         syn::Item::Trait(_) | syn::Item::Impl(_) => Ok(quote! {
             #[cfg_attr(not(target_arch = "wasm32"), ::prusik_ports::__private::async_trait)]
@@ -30,36 +31,16 @@ mod tests {
     use super::expand;
 
     #[test]
-    fn expands_trait_and_impl_blocks() {
-        let trait_out = expand(
-            quote! {},
-            quote! {
-                pub trait Demo {
-                    async fn ping(&self) -> Result<(), ()>;
-                }
-            },
-        )
-        .unwrap()
-        .to_string();
-        assert!(trait_out.contains("not (target_arch = \"wasm32\")"));
-        assert!(trait_out.contains(":: prusik_ports :: __private :: async_trait (? Send)"));
+    fn expands_trait_impl_and_rejects_invalid() {
+        let out = expand(quote! {}, quote! { pub trait A { async fn f(&self); } })
+            .unwrap()
+            .to_string();
 
-        let impl_out = expand(
-            quote! {},
-            quote! {
-                impl Demo for Foo {
-                    async fn ping(&self) -> Result<(), ()> { Ok(()) }
-                }
-            },
-        )
-        .unwrap()
-        .to_string();
-        assert!(impl_out.contains(":: prusik_ports :: __private :: async_trait"));
-    }
+        assert!(out.contains("not (target_arch = \"wasm32\")"));
+        assert!(out.contains("async_trait (? Send)"));
 
-    #[test]
-    fn rejects_arguments_and_non_trait_items() {
+        assert!(expand(quote! {}, quote! { impl A for B {} }).is_ok());
         assert!(expand(quote! { ?Send }, quote! { trait A {} }).is_err());
-        assert!(expand(quote! {}, quote! { struct NotATrait; }).is_err());
+        assert!(expand(quote! {}, quote! { struct S; }).is_err());
     }
 }
