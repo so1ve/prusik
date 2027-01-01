@@ -9,8 +9,8 @@
 	let { languages, variant }: Props = $props();
 </script>
 
-{#if variant === 'rail'}
-	<div class="lang-bar is-rail" aria-hidden="true">
+{#snippet bar(cls: string)}
+	<div class="lang-bar {cls}" aria-hidden="true">
 		{#each languages as lang (lang.name)}
 			<div
 				class="lang-seg"
@@ -19,6 +19,10 @@
 			></div>
 		{/each}
 	</div>
+{/snippet}
+
+{#if variant === 'rail'}
+	{@render bar('is-rail')}
 	<ul class="rail-list">
 		{#each languages as lang (lang.name)}
 			<li class="rail-item">
@@ -41,15 +45,7 @@
 				</span>
 			{/each}
 		</div>
-		<div class="lang-bar is-strip" aria-hidden="true">
-			{#each languages as lang (lang.name)}
-				<div
-					class="lang-seg"
-					style="flex:{lang.pct} 1 0%;background:{lang.color};"
-					title="{lang.name} {lang.pct}%"
-				></div>
-			{/each}
-		</div>
+		{@render bar('is-strip')}
 	</div>
 {/if}
 
@@ -61,28 +57,34 @@
 		gap: 1.5px;
 		background: var(--bg-inset);
 	}
+
 	.lang-bar.is-rail {
 		height: 7px;
 		width: 100%;
 		margin-bottom: 12px;
 	}
+
 	.lang-bar.is-strip {
 		display: none;
 		height: 6px;
 		width: 112px;
 		flex-shrink: 0;
 	}
+
 	.lang-seg {
 		min-width: 3px;
 	}
+
 	.lang-name {
 		color: var(--fg-muted);
 	}
+
 	.rail-list {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 7px 14px;
 	}
+
 	.rail-item {
 		display: flex;
 		align-items: center;
@@ -91,17 +93,20 @@
 		font-size: 12px;
 		min-width: 0;
 	}
+
 	.rail-left {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 		min-width: 0;
 	}
+
 	.rail-pct {
 		font-size: 11.5px;
 		color: var(--fg-subtle);
 		flex-shrink: 0;
 	}
+
 	.lang-strip {
 		flex-shrink: 0;
 		padding: 10px 16px;
@@ -114,17 +119,20 @@
 		border-top: 1px solid var(--border-soft);
 		color: var(--fg-subtle);
 	}
+
 	.strip-list {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 6px 12px;
 	}
+
 	.strip-item {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 	}
+
 	@media (min-width: 640px) {
 		.lang-bar.is-strip {
 			display: flex;

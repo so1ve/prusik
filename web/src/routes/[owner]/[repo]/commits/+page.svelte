@@ -4,74 +4,55 @@
 	import RefSwitcher from '#lib/components/RefSwitcher.svelte';
 	import StateBox from '#lib/components/StateBox.svelte';
 	import { listCommits } from '#lib/knot/git.ts';
-	import { getAuthorProfile } from '#lib/knot/identity.svelte.ts';
 	import type { CommitSummary } from '#lib/knot/types.ts';
+	import { AsyncResource } from '#lib/state/async.svelte.ts';
+	import { getProfileByDid } from '#lib/state/profiles.svelte.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
-	import { uiState } from '#lib/state/ui.svelte.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
-	let gitRef = $derived(repoCtx.gitRef);
-	let branches = $derived(repoCtx.branches);
-	let tags = $derived(repoCtx.tags);
+	const ctx = useRepoContext();
 
-	let commits = $state<CommitSummary[]>([]);
-	let nextCursor = $state<string | undefined>(undefined);
-	let loading = $state(true);
+	const pageReq = new AsyncResource(
+		() => (ctx.repo.isEmpty ? null : listCommits(ctx.repo.id, ctx.gitRef)),
+		'Failed to load commits.'
+	);
+
+	let extraCommits = $state<CommitSummary[]>([]);
+	let extraCursor = $state<string | undefined>(undefined);
+	let hasLoadedMore = $state(false);
 	let loadingMore = $state(false);
-	let error = $state<string | null>(null);
 	let loadMoreError = $state<string | null>(null);
 	let filter = $state('');
-	let retryTick = $state(0);
 	let loadGen = 0;
 
 	$effect(() => {
-		void retryTick;
-		const repoId = repo.id;
-		const ref = gitRef;
-		const gen = ++loadGen;
-		commits = [];
-		nextCursor = undefined;
+		void ctx.repo.id;
+		void ctx.gitRef;
+		loadGen++;
+		extraCommits = [];
+		extraCursor = undefined;
+		hasLoadedMore = false;
 		loadingMore = false;
 		loadMoreError = null;
-
-		if (repo.isEmpty) {
-			loading = false;
-			error = null;
-			return;
-		}
-
-		loading = true;
-		error = null;
-		listCommits(repoId, ref)
-			.then((page) => {
-				if (gen !== loadGen) return;
-				commits = page.commits;
-				nextCursor = page.cursor;
-			})
-			.catch((err) => {
-				if (gen !== loadGen) return;
-				error = err instanceof Error ? err.message : 'Failed to load commits.';
-			})
-			.finally(() => {
-				if (gen === loadGen) loading = false;
-			});
 	});
+
+	let commits = $derived([...(pageReq.data?.commits ?? []), ...extraCommits]);
+	let nextCursor = $derived(hasLoadedMore ? extraCursor : pageReq.data?.cursor);
 
 	async function loadMore() {
 		if (!nextCursor || loadingMore) return;
+
 		const gen = loadGen;
-		const repoId = repo.id;
-		const ref = gitRef;
 		loadingMore = true;
 		loadMoreError = null;
+
 		try {
-			const page = await listCommits(repoId, ref, nextCursor);
+			const page = await listCommits(ctx.repo.id, ctx.gitRef, nextCursor);
 			if (gen !== loadGen) return;
+
 			const seen = new Set(commits.map((c) => c.fullSha));
-			commits = [...commits, ...page.commits.filter((c) => !seen.has(c.fullSha))];
-			nextCursor = page.cursor;
+			extraCommits = [...extraCommits, ...page.commits.filter((c) => !seen.has(c.fullSha))];
+			extraCursor = page.cursor;
+			hasLoadedMore = true;
 		} catch (err) {
 			if (gen === loadGen) {
 				loadMoreError = err instanceof Error ? err.message : 'Failed to load more commits.';
@@ -84,8 +65,10 @@
 	let filtered = $derived.by(() => {
 		const q = filter.trim().toLowerCase();
 		if (!q) return commits;
+
 		return commits.filter((c) => {
-			const handle = c.authorHandle ?? getAuthorProfile(c.authorKey)?.handle;
+			const handle = getProfileByDid(c.authorDid)?.handle;
+
 			return (
 				c.message.toLowerCase().includes(q) ||
 				c.author.toLowerCase().includes(q) ||
@@ -97,14 +80,9 @@
 </script>
 
 <div class="sheet clip">
-	{#if !repo.isEmpty}
-		<div class="commits-toolbar">
-			<RefSwitcher
-				{branches}
-				{tags}
-				value={gitRef}
-				onchange={(nextRef) => uiState.setRef(repo.id, nextRef)}
-			/>
+	{#if !ctx.repo.isEmpty}
+		<div class="pane-toolbar">
+			<RefSwitcher />
 
 			<div class="filter-wrap">
 				<span class="filter-icon">
@@ -121,16 +99,16 @@
 		</div>
 	{/if}
 
-	{#if loading && commits.length === 0}
+	{#if pageReq.loading && commits.length === 0}
 		<div class="skel-timeline">
 			<div class="skel-group-head">
 				<GitCommitHorizontal size={14} strokeWidth={1.75} />
 				<div class="skel" style="height:12px;width:72px;"></div>
 			</div>
-			<div class="skel-card list-divided">
+			<div class="well-card skel-card list-divided">
 				{#each [0, 1, 2, 3, 4] as i (i)}
-					<div class="skel-row">
-						<div class="skel-left">
+					<div class="skel-row commit-skel-row">
+						<div class="skel-stack">
 							<div
 								class="skel"
 								style="height:14px;width:{210 + ((i * 47) % 140)}px;max-width:100%;"
@@ -142,8 +120,8 @@
 				{/each}
 			</div>
 		</div>
-	{:else if error && commits.length === 0}
-		<StateBox message={error} actionLabel="Retry" onaction={() => retryTick++} />
+	{:else if pageReq.error && commits.length === 0}
+		<StateBox message={pageReq.error} actionLabel="Retry" onaction={() => pageReq.retry()} />
 	{:else if commits.length === 0}
 		<StateBox message="No commits yet." />
 	{:else if filtered.length === 0}
@@ -153,7 +131,11 @@
 			onaction={() => (filter = '')}
 		/>
 	{:else}
-		<CommitList commits={filtered} {repoBase} onbrowse={(sha) => repoCtx.browseAt(sha)} />
+		<CommitList
+			commits={filtered}
+			repoBase={ctx.base}
+			onbrowse={(sha) => ctx.browseAt(sha)}
+		/>
 
 		{#if loadMoreError}
 			<div class="load-more">
@@ -173,60 +155,44 @@
 </div>
 
 <style>
-	.commits-toolbar {
-		padding: 8px 14px;
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		border-bottom: 1px solid var(--border);
-	}
 	.skel-timeline {
 		padding: 18px 14px 20px;
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
 	}
+
 	.skel-group-head {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		color: var(--fg-subtle);
 	}
+
 	.skel-card {
 		margin-left: 26px;
-		border-radius: 8px;
-		border: 1px solid var(--border);
-		background: var(--bg-well);
-		overflow: hidden;
 	}
-	.skel-row {
+
+	.commit-skel-row {
 		padding: 11px 14px;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
 	}
-	.skel-left {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-	}
+
 	.load-more {
 		padding: 0 16px 20px;
 		text-align: center;
 	}
+
 	.load-more-error {
 		margin-bottom: 8px;
 		font-size: 12px;
 		color: var(--danger);
 	}
+
 	@media (min-width: 640px) {
 		.filter-wrap {
 			width: 240px;
 		}
+
 		.skel-timeline {
 			padding: 18px 20px 22px;
 		}

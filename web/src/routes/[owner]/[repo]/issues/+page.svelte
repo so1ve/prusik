@@ -6,28 +6,20 @@
 	import { listIssues } from '#lib/knot/social.ts';
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
+	import { TabState } from '#lib/state/ui.svelte.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
+	const ctx = useRepoContext();
 
 	const issuesReq = new AsyncResource(
-		() => listIssues(repo.id, repo.defaultBranch),
+		() => listIssues(ctx.repo.id, ctx.repo.defaultBranch),
 		'Failed to load issues.'
 	);
 	let allIssues = $derived(issuesReq.data ?? []);
-	let status = $state<'open' | 'closed'>('open');
-	let switched = $state(false);
+	const status = new TabState<'open' | 'closed'>('open');
 
 	let openCount = $derived(allIssues.filter((i) => i.state === 'open').length);
 	let closedCount = $derived(allIssues.filter((i) => i.state === 'closed').length);
-	let visible = $derived(allIssues.filter((i) => i.state === status));
-
-	function setStatus(next: 'open' | 'closed') {
-		if (next === status) return;
-		switched = true;
-		status = next;
-	}
+	let visible = $derived(allIssues.filter((i) => i.state === status.current));
 </script>
 
 <div class="sheet clip">
@@ -37,8 +29,8 @@
 				{ value: 'open', label: 'Open', count: openCount },
 				{ value: 'closed', label: 'Closed', count: closedCount }
 			]}
-			value={status}
-			onchange={setStatus}
+			value={status.current}
+			onchange={status.select}
 		>
 			{#snippet leading(opt)}
 				<TicketStatus kind="issue" state={opt.value} size={12} />
@@ -46,8 +38,8 @@
 		</Segmented>
 	</div>
 
-	{#key status}
-		<div class={switched ? 'view-fade' : ''}>
+	{#key status.current}
+		<div class={status.switched ? 'view-fade' : ''}>
 			{#if issuesReq.loading && allIssues.length === 0}
 				<div class="skel-col">
 					<div class="skel" style="height:16px;width:256px;max-width:100%;"></div>
@@ -56,12 +48,12 @@
 			{:else if issuesReq.error}
 				<StateBox message={issuesReq.error} actionLabel="Retry" onaction={() => issuesReq.retry()} />
 			{:else if visible.length === 0}
-				<StateBox message="No {status} issues." />
+				<StateBox message="No {status.current} issues." />
 			{:else}
 				<div class="list-divided">
 					{#each visible as issue (issue.id)}
 						<TicketRow
-							href="{repoBase}/issues/{encodeURIComponent(issue.id)}"
+							href="{ctx.base}/issues/{encodeURIComponent(issue.id)}"
 							kind="issue"
 							state={issue.state}
 							title={issue.title}

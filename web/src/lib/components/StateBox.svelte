@@ -6,21 +6,13 @@
 		actionLabel?: string;
 		actionHref?: string;
 		onaction?: () => void;
-		compact?: boolean;
 		children?: Snippet;
 	}
 
-	let {
-		message,
-		actionLabel,
-		actionHref,
-		onaction,
-		compact = false,
-		children
-	}: Props = $props();
+	let { message, actionLabel, actionHref, onaction, children }: Props = $props();
 </script>
 
-<div class="empty-state {compact ? 'compact' : ''}">
+<div class="empty-state">
 	{#if actionLabel || children}
 		<p>{message}</p>
 		{#if actionHref && actionLabel}

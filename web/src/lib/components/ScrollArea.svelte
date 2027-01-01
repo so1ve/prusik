@@ -18,7 +18,6 @@
 		x?: OverflowBehavior;
 		y?: OverflowBehavior;
 		contain?: boolean;
-		defer?: boolean;
 		class?: string;
 		children: Snippet;
 	}
@@ -27,7 +26,6 @@
 		x = 'hidden',
 		y = 'scroll',
 		contain = false,
-		defer = false,
 		class: className = '',
 		children
 	}: Props = $props();
@@ -44,6 +42,6 @@
 	);
 </script>
 
-<OverlayScrollbarsComponent {options} {defer} class={classes}>
+<OverlayScrollbarsComponent {options} class={classes}>
 	{@render children()}
 </OverlayScrollbarsComponent>

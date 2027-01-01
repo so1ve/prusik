@@ -1,7 +1,7 @@
 import { formatRelativeTime, parseTimestampMs } from '#lib/utils/time.ts';
-import { resolveOwnerByDid } from './identity.svelte.ts';
+import { resolveOwnerByDid } from './identity.ts';
 import type { Comment, Issue, OwnerProfile, PullRequest } from './types.ts';
-import { CONCURRENCY, HttpError, cached, mapConcurrent, paginateXrpc } from './xrpc.ts';
+import { CONCURRENCY, cached, isMissingHttpError, mapConcurrent, paginateXrpc } from './xrpc.ts';
 
 type TextField = string | { text?: string };
 type OidField = string | { sha1?: string; sha256?: string };
@@ -78,7 +78,7 @@ async function listAllRecords<V>(repoId: string, collection: string): Promise<Wi
 			3
 		);
 	} catch (err) {
-		if (err instanceof HttpError && (err.status === 400 || err.status === 404)) return [];
+		if (isMissingHttpError(err)) return [];
 		throw err;
 	}
 }
@@ -101,6 +101,7 @@ function loadSocial(repoId: string, defaultBranch = 'main'): Promise<RepoSocialB
 		await mapConcurrent([...dids], CONCURRENCY, async (did) => {
 			profiles.set(did, await resolveOwnerByDid(did));
 		});
+
 		const resolveAuthor = (editor?: string): string =>
 			editor ? (profiles.get(editor)?.handle ?? editor) : 'unknown';
 
@@ -145,6 +146,7 @@ function loadSocial(repoId: string, defaultBranch = 'main'): Promise<RepoSocialB
 				for (const p of attachedPatches) {
 					ticketComments.push(...(commentsBySubject.get(p.uri) ?? []));
 				}
+
 				const latest = attachedPatches[attachedPatches.length - 1];
 				const baseOid = extractOid(latest.value.base);
 				const headOid = extractOid(latest.value.head);
@@ -170,26 +172,22 @@ function loadSocial(repoId: string, defaultBranch = 'main'): Promise<RepoSocialB
 	});
 }
 
-export async function listIssues(repoId: string, defaultBranch?: string): Promise<Issue[]> {
-	return (await loadSocial(repoId, defaultBranch)).issues;
-}
+export const listIssues = async (repoId: string, defaultBranch?: string): Promise<Issue[]> =>
+	(await loadSocial(repoId, defaultBranch)).issues;
 
-export async function getIssue(
+export const getIssue = async (
 	repoId: string,
 	id: string,
 	defaultBranch?: string
-): Promise<Issue | undefined> {
-	return (await loadSocial(repoId, defaultBranch)).issues.find((item) => item.id === id);
-}
+): Promise<Issue | undefined> =>
+	(await loadSocial(repoId, defaultBranch)).issues.find((item) => item.id === id);
 
-export async function listPulls(repoId: string, defaultBranch?: string): Promise<PullRequest[]> {
-	return (await loadSocial(repoId, defaultBranch)).pulls;
-}
+export const listPulls = async (repoId: string, defaultBranch?: string): Promise<PullRequest[]> =>
+	(await loadSocial(repoId, defaultBranch)).pulls;
 
-export async function getPull(
+export const getPull = async (
 	repoId: string,
 	id: string,
 	defaultBranch?: string
-): Promise<PullRequest | undefined> {
-	return (await loadSocial(repoId, defaultBranch)).pulls.find((item) => item.id === id);
-}
+): Promise<PullRequest | undefined> =>
+	(await loadSocial(repoId, defaultBranch)).pulls.find((item) => item.id === id);

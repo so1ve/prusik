@@ -5,12 +5,10 @@
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
+	const ctx = useRepoContext();
 
 	const pullsReq = new AsyncResource(
-		() => listPulls(repo.id, repo.defaultBranch),
+		() => listPulls(ctx.repo.id, ctx.repo.defaultBranch),
 		'Failed to load pull requests.'
 	);
 	let pulls = $derived(pullsReq.data ?? []);
@@ -30,7 +28,7 @@
 		<div class="list-divided">
 			{#each pulls as pr (pr.id)}
 				<TicketRow
-					href="{repoBase}/pulls/{encodeURIComponent(pr.id)}"
+					href="{ctx.base}/pulls/{encodeURIComponent(pr.id)}"
 					kind="pull"
 					state={pr.state}
 					title={pr.title}

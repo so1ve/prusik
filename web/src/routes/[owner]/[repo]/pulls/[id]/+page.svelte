@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ArrowLeft, FileDiff, MessageSquare } from '@lucide/svelte';
 	import DiffView from '#lib/components/DiffView.svelte';
@@ -11,59 +10,40 @@
 	import { getPull } from '#lib/knot/social.ts';
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
-	import { uiState } from '#lib/state/ui.svelte.ts';
-	import { encodePathSegments, ownerHref } from '#lib/utils/format.ts';
+	import { TabState } from '#lib/state/ui.svelte.ts';
+	import { ownerHref } from '#lib/utils/format.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
+	const ctx = useRepoContext();
 	let prId = $derived(page.params.id ?? '');
 
 	const prReq = new AsyncResource(
-		() => (prId ? getPull(repo.id, prId, repo.defaultBranch) : null),
+		() => (prId ? getPull(ctx.repo.id, prId, ctx.repo.defaultBranch) : null),
 		'Failed to load pull request.'
 	);
 	let pr = $derived(prReq.data);
 
-	let tab = $state<'conversation' | 'files'>('conversation');
-	let switched = $state(false);
-	let filesRequested = $state(false);
+	const tab = new TabState<'conversation' | 'files'>('conversation');
 
 	$effect(() => {
-		void repo.id;
+		void ctx.repo.id;
 		void prId;
-		tab = 'conversation';
-		switched = false;
-		filesRequested = false;
+		tab.reset();
 	});
 
 	const diffReq = new AsyncResource(() => {
-		if (!filesRequested || !pr) return null;
+		if (!tab.hasVisited('files') || !pr) return null;
 		if (!pr.baseOid || !pr.headOid) return Promise.resolve({ files: [], added: 0, removed: 0 });
-		return getDiff(repo.id, pr.baseOid, pr.headOid);
+
+		return getDiff(ctx.repo.id, pr.baseOid, pr.headOid);
 	}, 'Failed to load diff.');
 
 	let files = $derived(diffReq.data?.files);
-
-	function setTab(next: 'conversation' | 'files') {
-		if (next === tab) return;
-		switched = true;
-		tab = next;
-		if (next === 'files') filesRequested = true;
-	}
-
-	function viewFileAtHead(path: string) {
-		if (!pr?.headOid) return;
-		uiState.setRef(repo.id, pr.headOid);
-		uiState.expandParents(repo.id, path);
-		goto(`${repoBase}/blob/${encodePathSegments(path)}`);
-	}
 </script>
 
 <div class="sheet">
 	{#if prReq.loading && !pr}
 		<div class="detail-sheet">
-			<a href="{repoBase}/pulls" class="ctrl-ghost back-link">
+			<a href="{ctx.base}/pulls" class="ctrl-ghost back-link">
 				<ArrowLeft size={13} strokeWidth={1.8} />
 				<span>Pulls</span>
 			</a>
@@ -77,8 +57,8 @@
 	{:else if !pr}
 		<StateBox message="Pull request not found." />
 	{:else}
-		<div class="pr-header">
-			<a href="{repoBase}/pulls" class="ctrl-ghost back-link">
+		<div class="detail-head">
+			<a href="{ctx.base}/pulls" class="ctrl-ghost back-link">
 				<ArrowLeft size={13} strokeWidth={1.8} />
 				<span>Pulls</span>
 			</a>
@@ -87,7 +67,7 @@
 				<TicketStatus kind="pull" state={pr.state} pill />
 				<div class="meta-row mono">
 					<span>#{pr.id}</span>
-					<a href={ownerHref(pr.author)} class="author-link hover-underline">{pr.author}</a>
+					<a href={ownerHref(pr.author)} class="ctrl-muted hover-underline">{pr.author}</a>
 					{#if pr.date}
 						<span>{pr.date}</span>
 					{/if}
@@ -99,15 +79,15 @@
 				</div>
 			</div>
 
-			<h2 class="pr-title">{pr.title}</h2>
+			<h2 class="detail-title pr-title">{pr.title}</h2>
 
 			<Segmented
 				options={[
 					{ value: 'conversation', label: 'Conversation' },
 					{ value: 'files', label: 'Files changed', count: files?.length }
 				]}
-				value={tab}
-				onchange={setTab}
+				value={tab.current}
+				onchange={tab.select}
 			>
 				{#snippet leading(opt)}
 					{#if opt.value === 'conversation'}
@@ -119,9 +99,9 @@
 			</Segmented>
 		</div>
 
-		{#key tab}
-			<div class={switched ? 'view-fade' : ''}>
-				{#if tab === 'conversation'}
+		{#key tab.current}
+			<div class={tab.switched ? 'view-fade' : ''}>
+				{#if tab.current === 'conversation'}
 					<div class="pr-body">
 						<DiscussionThread body={pr.body} comments={pr.comments} class="pr-thread" />
 					</div>
@@ -137,7 +117,7 @@
 				{:else}
 					<DiffView
 						files={files ?? []}
-						onviewfile={pr.headOid ? viewFileAtHead : undefined}
+						onviewfile={pr.headOid ? (path) => ctx.openFileAt(pr.headOid, path) : undefined}
 					/>
 				{/if}
 			</div>
@@ -146,34 +126,22 @@
 </div>
 
 <style>
-	.pr-header {
-		padding: 16px;
-		border-bottom: 1px solid var(--border);
-	}
 	.pr-body {
 		padding: 16px;
 	}
+
 	@media (min-width: 640px) {
-		.pr-header,
 		.pr-body {
 			padding: 18px 20px;
 		}
 	}
-	.status-row {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 10px;
-		margin-bottom: 6px;
-	}
-	.author-link {
-		color: var(--fg-muted);
-	}
+
 	.branch-flow {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 	}
+
 	.ref-badge {
 		padding: 1px 6px;
 		border-radius: 4px;
@@ -181,12 +149,11 @@
 		border: 1px solid var(--border);
 		color: var(--fg-muted);
 	}
+
 	.pr-title {
-		font-size: 16.5px;
-		font-weight: 500;
-		letter-spacing: -0.015em;
 		margin-bottom: 14px;
 	}
+
 	:global(.pr-thread) {
 		max-width: 820px;
 	}

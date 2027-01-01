@@ -5,26 +5,21 @@
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
 	import { uiState } from '#lib/state/ui.svelte.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let gitRef = $derived(repoCtx.gitRef);
-	let branches = $derived(repoCtx.branches);
-	let tags = $derived(repoCtx.tags);
-	let languages = $derived(repoCtx.languages);
-	let updatedAt = $derived(repoCtx.headCommit?.date || repo.updatedAt);
-	let visibleTags = $derived(tags.slice(0, 4));
+	const ctx = useRepoContext();
+	let updatedAt = $derived(ctx.headCommit?.date || ctx.repo.updatedAt);
+	let visibleTags = $derived(ctx.tags.slice(0, 4));
 </script>
 
 <div class="meta-rail">
 	<section class="meta-section">
 		<h2 class="meta-heading">Details</h2>
 		<ul class="detail-list">
-			{#if !repo.isEmpty}
+			{#if !ctx.repo.isEmpty}
 				<li class="detail-row">
 					<GitBranch size={13.5} strokeWidth={1.75} />
-					<span class="mono detail-val truncate">{repo.defaultBranch}</span>
-					{#if branches.length > 1}
-						<span class="detail-sub mono tabular">{branches.length} branches</span>
+					<span class="mono detail-val truncate">{ctx.repo.defaultBranch}</span>
+					{#if ctx.branches.length > 1}
+						<span class="detail-sub mono tabular">{ctx.branches.length} branches</span>
 					{/if}
 				</li>
 			{/if}
@@ -36,8 +31,8 @@
 			{/if}
 		</ul>
 		<div class="did-row">
-			<span class="mono did-text truncate" title={repo.id}>{repo.id}</span>
-			<CopyButton text={repo.id} label="Copy repository DID" size="xs" iconOnly />
+			<span class="mono did-text truncate" title={ctx.repo.id}>{ctx.repo.id}</span>
+			<CopyButton text={ctx.repo.id} label="Copy repository DID" iconOnly />
 		</div>
 	</section>
 
@@ -45,15 +40,15 @@
 		<section class="meta-section">
 			<div class="meta-head-row">
 				<h2 class="meta-heading">Tags</h2>
-				<span class="meta-count mono tabular">{tags.length}</span>
+				<span class="meta-count mono tabular">{ctx.tags.length}</span>
 			</div>
 			<ul class="tag-list">
 				{#each visibleTags as tag, idx (tag.name)}
 					<li>
 						<button
 							type="button"
-							onclick={() => uiState.setRef(repo.id, tag.name)}
-							class="inset-row tag-btn {gitRef === tag.name ? 'active' : ''}"
+							onclick={() => uiState.setRef(ctx.repo.id, tag.name)}
+							class="inset-row tag-btn {ctx.gitRef === tag.name ? 'active' : ''}"
 						>
 							<span class="tag-left">
 								<Tag size={12.5} strokeWidth={1.75} />
@@ -62,9 +57,6 @@
 									<span class="latest-pill">latest</span>
 								{/if}
 							</span>
-							{#if tag.updatedAt}
-								<span class="tag-date mono tabular">{tag.updatedAt}</span>
-							{/if}
 						</button>
 					</li>
 				{/each}
@@ -72,10 +64,10 @@
 		</section>
 	{/if}
 
-	{#if languages.length > 0}
+	{#if ctx.languages.length > 0}
 		<section class="meta-section">
 			<h2 class="meta-heading">Languages</h2>
-			<LanguageBar {languages} variant="rail" />
+			<LanguageBar languages={ctx.languages} variant="rail" />
 		</section>
 	{/if}
 </div>
@@ -85,14 +77,17 @@
 		display: flex;
 		flex-direction: column;
 	}
+
 	.meta-section {
 		padding-block: 16px;
 		border-top: 1px solid var(--border-soft);
 	}
+
 	.meta-section:first-child {
 		padding-top: 4px;
 		border-top: 0;
 	}
+
 	.meta-head-row {
 		display: flex;
 		align-items: baseline;
@@ -100,24 +95,29 @@
 		gap: 8px;
 		margin-bottom: 10px;
 	}
+
 	.meta-head-row .meta-heading {
 		margin-bottom: 0;
 	}
+
 	.meta-heading {
 		font-size: 13px;
 		font-weight: 500;
 		color: var(--fg);
 		margin-bottom: 10px;
 	}
+
 	.meta-count {
 		font-size: 11.5px;
 		color: var(--fg-subtle);
 	}
+
 	.detail-list {
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
 	}
+
 	.detail-row {
 		display: flex;
 		align-items: center;
@@ -125,22 +125,26 @@
 		font-size: 12.5px;
 		color: var(--fg-subtle);
 	}
+
 	.detail-val {
 		color: var(--fg-muted);
 		min-width: 0;
 	}
+
 	.detail-sub {
 		margin-left: auto;
 		font-size: 11.5px;
 		color: var(--fg-subtle);
 		flex-shrink: 0;
 	}
+
 	.did-row {
 		margin-top: 10px;
 		display: flex;
 		align-items: center;
 		gap: 6px;
 	}
+
 	.did-text {
 		flex: 1;
 		min-width: 0;
@@ -151,12 +155,14 @@
 		border: 1px solid var(--border);
 		color: var(--fg-subtle);
 	}
+
 	.tag-list {
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
 		margin-inline: -6px;
 	}
+
 	.tag-btn {
 		width: 100%;
 		padding: 6px;
@@ -169,20 +175,24 @@
 		cursor: pointer;
 		text-align: left;
 	}
+
 	.tag-btn.active {
 		background: var(--bg-active);
 		color: var(--fg);
 	}
+
 	.tag-left {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 		min-width: 0;
 	}
+
 	.tag-name {
 		color: var(--fg);
 		font-weight: 500;
 	}
+
 	.latest-pill {
 		font-size: 10.5px;
 		padding: 0 6px;
@@ -190,11 +200,6 @@
 		border-radius: 999px;
 		background: var(--ok-bg);
 		color: var(--ok);
-		flex-shrink: 0;
-	}
-	.tag-date {
-		font-size: 11.5px;
-		color: var(--fg-subtle);
 		flex-shrink: 0;
 	}
 </style>

@@ -11,6 +11,10 @@ export class HttpError extends Error {
 	}
 }
 
+export function isMissingHttpError(err: unknown): boolean {
+	return err instanceof HttpError && (err.status === 400 || err.status === 404);
+}
+
 export function getFallbackHost(): string {
 	if (KNOT_BASE_URL) {
 		try {
@@ -19,9 +23,11 @@ export function getFallbackHost(): string {
 			// fall through
 		}
 	}
+
 	if (typeof window !== 'undefined' && window.location.host) {
 		return window.location.host;
 	}
+
 	return 'prusik';
 }
 
@@ -30,11 +36,13 @@ export function originForLinks(): string {
 	if (typeof window !== 'undefined' && window.location.origin) {
 		return window.location.origin;
 	}
+
 	return '';
 }
 
 export function decodeDidWeb(did: string): string | null {
 	if (!did.startsWith('did:web:')) return null;
+
 	const raw = did.slice('did:web:'.length);
 	try {
 		return decodeURIComponent(raw);
@@ -50,13 +58,16 @@ export function xrpcUrl(
 ): string {
 	const url = `${baseUrl}/xrpc/${nsid}`;
 	if (!params) return url;
+
 	const qs = new URLSearchParams();
 	for (const [k, v] of Object.entries(params)) {
 		if (v !== undefined && v !== '') {
 			qs.set(k, String(v));
 		}
 	}
+
 	const str = qs.toString();
+
 	return str ? `${url}?${str}` : url;
 }
 
@@ -75,8 +86,10 @@ export async function fetchJson<T>(
 		} catch {
 			// ignore non-JSON error body
 		}
+
 		throw new HttpError(res.status, detail);
 	}
+
 	return (await res.json()) as T;
 }
 
@@ -93,17 +106,21 @@ export async function paginateXrpc<T, R extends { cursor?: string }>(
 	nsid: string,
 	params: Record<string, string | number | undefined>,
 	extract: (page: R) => readonly T[],
-	maxPages: number
+	maxPages: number,
+	onPage?: (page: R, index: number) => void
 ): Promise<T[]> {
 	const out: T[] = [];
 	let cursor: string | undefined;
+
 	for (let page = 0; page < maxPages; page++) {
 		const res = await fetchJson<R>(nsid, { ...params, cursor });
+		onPage?.(res, page);
 		const items = extract(res);
 		out.push(...items);
 		if (!res.cursor || items.length === 0) break;
 		cursor = res.cursor;
 	}
+
 	return out;
 }
 
@@ -114,23 +131,14 @@ export function cached<V>(
 ): Promise<V> {
 	const hit = map.get(key);
 	if (hit) return hit;
+
 	const pending = loader().catch((err) => {
 		map.delete(key);
 		throw err;
 	});
 	map.set(key, pending);
-	return pending;
-}
 
-export function cachedOnce<V>(loader: () => Promise<V>): () => Promise<V> {
-	let pending: Promise<V> | undefined;
-	return () => {
-		pending ??= loader().catch((err) => {
-			pending = undefined;
-			throw err;
-		});
-		return pending;
-	};
+	return pending;
 }
 
 export async function mapConcurrent<T, R>(
@@ -148,16 +156,19 @@ export async function mapConcurrent<T, R>(
 		}
 	});
 	await Promise.all(workers);
+
 	return results;
 }
 
 export function safeHttpUrl(raw?: string): string | undefined {
 	if (!raw) return undefined;
+
 	try {
 		const url = new URL(raw);
 		if (url.protocol === 'https:' || url.protocol === 'http:') return url.toString();
 	} catch {
 		// ignore malformed URLs
 	}
+
 	return undefined;
 }

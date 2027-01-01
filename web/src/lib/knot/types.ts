@@ -22,7 +22,6 @@ export interface LanguageStat {
 export interface GitRef {
 	name: string;
 	sha: string;
-	updatedAt?: string;
 	isDefault?: boolean;
 }
 
@@ -44,9 +43,7 @@ export interface CommitMeta {
 	fullSha: string;
 	message: string;
 	author: string;
-	authorKey?: string;
-	authorHandle?: string;
-	authorAvatar?: string;
+	authorDid?: string;
 	date: string;
 	signature?: CommitSignature;
 }

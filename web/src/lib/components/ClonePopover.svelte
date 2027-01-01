@@ -14,7 +14,7 @@
 
 	interface Props {
 		cloneUrl: string;
-		didCloneUrl?: string;
+		didCloneUrl: string;
 		archiveLinks?: ArchiveLink[];
 	}
 
@@ -25,7 +25,7 @@
 	let contentEl = $state<HTMLElement | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
-	let activeUrl = $derived(mode === 'did' && didCloneUrl ? didCloneUrl : cloneUrl);
+	let activeUrl = $derived(mode === 'did' ? didCloneUrl : cloneUrl);
 
 	$effect(() => () => clearTimeout(timer));
 
@@ -40,6 +40,7 @@
 
 	function switchMode(next: CloneMode) {
 		if (next === mode) return;
+
 		mode = next;
 		clearCopied();
 	}
@@ -77,11 +78,7 @@
 		>
 			<div class="clone-head">
 				<div class="clone-meta">
-					{#if didCloneUrl}
-						<Segmented options={CLONE_MODES} value={mode} onchange={switchMode} compact equal />
-					{:else}
-						<span class="clone-label">HTTPS</span>
-					{/if}
+					<Segmented options={CLONE_MODES} value={mode} onchange={switchMode} compact equal />
 					<span class="clone-copied {copied ? 'is-visible' : ''}" aria-hidden={!copied}>
 						Copied
 					</span>
@@ -99,7 +96,6 @@
 						label="Copy clone URL"
 						copiedLabel="Copied clone URL"
 						variant="ghost"
-						size="xs"
 						iconOnly
 						oncopy={handleCopied}
 						class="inline-copy"
@@ -116,7 +112,7 @@
 							onclick={() => (open = false)}
 							class="inset-row archive-row"
 						>
-							<span class="archive-icon">
+							<span class="tree-icon archive-icon">
 								<Download size={13.5} strokeWidth={1.75} />
 							</span>
 							<span>
@@ -136,17 +132,21 @@
 		font-weight: 550;
 		letter-spacing: -0.01em;
 	}
+
 	:global(.clone-trigger .chev) {
 		color: inherit;
 	}
+
 	:global(.clone-pop) {
 		width: 440px;
 		max-width: calc(100vw - 32px);
 		overflow: hidden;
 	}
+
 	.clone-head {
 		padding: 10px 10px 11px;
 	}
+
 	.clone-meta {
 		display: flex;
 		align-items: center;
@@ -154,13 +154,7 @@
 		gap: 8px;
 		margin-bottom: 8px;
 	}
-	.clone-label {
-		padding-inline: 2px;
-		font-size: 11.5px;
-		font-weight: 500;
-		line-height: 1.2;
-		color: var(--fg-muted);
-	}
+
 	.clone-copied {
 		padding-right: 2px;
 		font-size: 11px;
@@ -170,9 +164,11 @@
 		opacity: 0;
 		transition: opacity 120ms ease;
 	}
+
 	.clone-copied.is-visible {
 		opacity: 1;
 	}
+
 	.url-well {
 		display: flex;
 		align-items: center;
@@ -187,13 +183,16 @@
 			border-color 120ms ease,
 			background-color 120ms ease;
 	}
+
 	.url-well:hover {
 		border-color: var(--border-ctrl-hover);
 	}
+
 	.url-well:focus-within {
 		border-color: var(--border-strong);
 		background: var(--bg-sheet);
 	}
+
 	.url-input {
 		flex: 1;
 		min-width: 0;
@@ -204,18 +203,22 @@
 		border: 0;
 		outline: none;
 	}
+
 	.url-input:focus-visible {
 		outline: none;
 	}
+
 	.url-well :global(.inline-copy) {
 		width: 26px;
 		height: 26px;
 		border-radius: 5px;
 	}
+
 	.archive-list {
 		padding: 4px;
 		border-top: 1px solid var(--border);
 	}
+
 	.archive-row {
 		width: 100%;
 		height: 32px;
@@ -229,20 +232,21 @@
 			background-color 110ms ease,
 			color 110ms ease;
 	}
+
 	.archive-icon {
-		display: inline-flex;
-		flex-shrink: 0;
-		color: var(--fg-subtle);
 		transition: color 110ms ease;
 	}
+
 	.archive-row:hover .archive-icon {
 		color: var(--fg);
 	}
+
 	.archive-ext {
 		font-size: 12px;
 		color: var(--fg-muted);
 		transition: color 110ms ease;
 	}
+
 	.archive-row:hover .archive-ext {
 		color: var(--fg);
 	}

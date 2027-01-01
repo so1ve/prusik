@@ -2,10 +2,9 @@
 	interface Props {
 		size?: number;
 		mono?: boolean;
-		class?: string;
 	}
 
-	let { size = 18, mono = false, class: className = '' }: Props = $props();
+	let { size = 18, mono = false }: Props = $props();
 </script>
 
 <svg
@@ -13,7 +12,7 @@
 	height={size}
 	viewBox="0 0 64 64"
 	fill="none"
-	class="prusik-mark {mono ? 'is-mono' : ''} {className}"
+	class="prusik-mark {mono ? 'is-mono' : ''}"
 	aria-hidden="true"
 >
 	<path
@@ -32,12 +31,15 @@
 	.prusik-mark {
 		flex-shrink: 0;
 	}
+
 	.jaw {
 		fill: var(--brand-jaw);
 	}
+
 	.coil {
 		fill: var(--brand-coil);
 	}
+
 	.is-mono .jaw,
 	.is-mono .coil {
 		fill: currentColor;

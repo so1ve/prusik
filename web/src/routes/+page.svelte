@@ -15,6 +15,7 @@
 	let filtered = $derived.by(() => {
 		const q = filter.trim().toLowerCase();
 		if (!q) return allRepos;
+
 		return allRepos.filter(
 			(r) =>
 				r.name.toLowerCase().includes(q) ||
@@ -54,7 +55,7 @@
 	{#if reposReq.loading && allRepos.length === 0}
 		<div class="repo-cards">
 			{#each [0, 1, 2] as i (i)}
-				<div class="skel-card">
+				<div class="well-card skel-card">
 					<div class="skel" style="height:16px;width:192px;"></div>
 					<div class="skel" style="height:14px;width:320px;max-width:100%;"></div>
 					<div class="skel" style="height:12px;width:144px;"></div>
@@ -90,6 +91,7 @@
 	.home-main {
 		padding-top: 28px;
 	}
+
 	.home-head {
 		display: flex;
 		flex-direction: column;
@@ -97,42 +99,47 @@
 		gap: 12px;
 		margin-bottom: 16px;
 	}
+
 	.home-title {
 		display: flex;
 		align-items: baseline;
 		gap: 10px;
 	}
+
 	.home-title h1 {
 		font-size: 18px;
 		font-weight: 500;
 		letter-spacing: -0.02em;
 	}
+
 	.count {
 		font-size: 12px;
 		color: var(--fg-subtle);
 	}
+
 	.repo-cards {
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
 	}
+
 	.skel-card {
 		padding: 16px;
-		border-radius: 8px;
-		background: var(--bg-well);
-		border: 1px solid var(--border);
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
 	}
+
 	@media (min-width: 640px) {
 		.home-head {
 			flex-direction: row;
 			align-items: center;
 		}
+
 		.filter-wrap {
 			width: 256px;
 		}
+
 		.skel-card {
 			padding-inline: 20px;
 		}

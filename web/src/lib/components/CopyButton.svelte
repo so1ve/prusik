@@ -6,7 +6,6 @@
 		text: string;
 		label?: string;
 		copiedLabel?: string;
-		size?: 'xs' | 'sm';
 		variant?: 'default' | 'ghost';
 		iconOnly?: boolean;
 		oncopy?: () => void;
@@ -17,7 +16,6 @@
 		text,
 		label = 'Copy',
 		copiedLabel = 'Copied',
-		size = 'xs',
 		variant = 'default',
 		iconOnly = false,
 		oncopy,
@@ -31,6 +29,7 @@
 
 	async function handleCopy() {
 		if (!(await copyText(text))) return;
+
 		copied = true;
 		oncopy?.();
 		clearTimeout(timer);
@@ -38,16 +37,6 @@
 			copied = false;
 		}, 1400);
 	}
-
-	let sizeClass = $derived(
-		iconOnly
-			? size === 'sm'
-				? 'ctrl-icon-md'
-				: 'ctrl-icon-sm'
-			: size === 'sm'
-				? 'ctrl-md copy-wide-sm'
-				: 'ctrl-sm copy-wide-xs'
-	);
 </script>
 
 <button
@@ -55,7 +44,9 @@
 	onclick={handleCopy}
 	aria-label={iconOnly ? (copied ? copiedLabel : label) : undefined}
 	title={iconOnly ? (copied ? copiedLabel : label) : undefined}
-	class="{variant === 'ghost' ? 'ctrl-ghost' : 'ctrl'} copy-btn {sizeClass} {className}"
+	class="{variant === 'ghost' ? 'ctrl-ghost' : 'ctrl'} copy-btn {iconOnly
+		? 'ctrl-icon-sm'
+		: 'ctrl-sm copy-wide'} {className}"
 >
 	{#if copied}
 		<span class="anim-check check-icon">
@@ -76,14 +67,12 @@
 	.copy-btn {
 		flex-shrink: 0;
 	}
-	.copy-wide-xs {
+
+	.copy-wide {
 		width: 72px;
 		padding-inline: 0;
 	}
-	.copy-wide-sm {
-		width: 76px;
-		padding-inline: 0;
-	}
+
 	.check-icon {
 		display: inline-flex;
 		color: var(--ok);

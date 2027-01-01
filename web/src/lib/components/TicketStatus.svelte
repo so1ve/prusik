@@ -18,41 +18,30 @@
 
 	let iconSize = $derived(size ?? (pill ? 12 : 14));
 	let tone = $derived(
-		state === 'open'
-			? 'open'
-			: state === 'merged' || kind === 'issue'
-				? 'merged'
-				: 'closed'
+		state === 'open' ? 'open' : state === 'merged' || kind === 'issue' ? 'merged' : 'closed'
 	);
-	let label = $derived(
-		state === 'open' ? 'Open' : state === 'merged' ? 'Merged' : 'Closed'
+	let label = $derived(state === 'open' ? 'Open' : state === 'merged' ? 'Merged' : 'Closed');
+	let Icon = $derived(
+		kind === 'issue'
+			? state === 'open'
+				? CircleDot
+				: CircleCheck
+			: state === 'merged'
+				? GitMerge
+				: state === 'closed'
+					? GitPullRequestClosed
+					: GitPullRequest
 	);
 </script>
 
-{#snippet statusIcon()}
-	{#if kind === 'issue'}
-		{#if state === 'open'}
-			<CircleDot size={iconSize} strokeWidth={1.75} />
-		{:else}
-			<CircleCheck size={iconSize} strokeWidth={1.75} />
-		{/if}
-	{:else if state === 'merged'}
-		<GitMerge size={iconSize} strokeWidth={1.75} />
-	{:else if state === 'closed'}
-		<GitPullRequestClosed size={iconSize} strokeWidth={1.75} />
-	{:else}
-		<GitPullRequest size={iconSize} strokeWidth={1.75} />
-	{/if}
-{/snippet}
-
 {#if pill}
 	<span class="state-pill is-{tone}">
-		{@render statusIcon()}
+		<Icon size={iconSize} strokeWidth={1.75} />
 		<span>{label}</span>
 	</span>
 {:else}
 	<span class="state-icon is-{tone}">
-		{@render statusIcon()}
+		<Icon size={iconSize} strokeWidth={1.75} />
 	</span>
 {/if}
 
@@ -60,7 +49,9 @@
 	.state-icon {
 		display: inline-flex;
 		flex-shrink: 0;
+		color: var(--tone);
 	}
+
 	.state-pill {
 		display: inline-flex;
 		align-items: center;
@@ -69,23 +60,22 @@
 		border-radius: 999px;
 		font-size: 12px;
 		font-weight: 500;
+		color: var(--tone);
+		background: var(--tone-bg);
 	}
+
 	.is-open {
-		color: var(--ok);
+		--tone: var(--ok);
+		--tone-bg: var(--ok-bg);
 	}
-	.state-pill.is-open {
-		background: var(--ok-bg);
-	}
+
 	.is-merged {
-		color: var(--merged);
+		--tone: var(--merged);
+		--tone-bg: var(--merged-bg);
 	}
-	.state-pill.is-merged {
-		background: var(--merged-bg);
-	}
+
 	.is-closed {
-		color: var(--danger);
-	}
-	.state-pill.is-closed {
-		background: var(--danger-bg);
+		--tone: var(--danger);
+		--tone-bg: var(--danger-bg);
 	}
 </style>

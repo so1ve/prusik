@@ -33,22 +33,24 @@
 {/if}
 
 <style>
-	.author-avatar {
-		border-radius: 50%;
-		object-fit: cover;
-		flex-shrink: 0;
-		display: block;
-		border: 1px solid var(--border);
-		background: var(--bg-sheet);
-	}
+	.author-avatar,
 	.author-fallback {
 		border-radius: 50%;
 		flex-shrink: 0;
+		border: 1px solid var(--border);
+	}
+
+	.author-avatar {
+		object-fit: cover;
+		display: block;
+		background: var(--bg-sheet);
+	}
+
+	.author-fallback {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		font-weight: 500;
-		border: 1px solid var(--border);
 		background: var(--bg-subtle);
 		color: var(--fg-muted);
 		user-select: none;

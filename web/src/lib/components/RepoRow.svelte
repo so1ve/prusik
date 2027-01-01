@@ -17,13 +17,11 @@
 	let repoUrl = $derived(repoHref(repo.owner, repo.name));
 	let headRef = $derived(repo.headOid ?? repo.defaultBranch);
 
-	const headCommitReq = new AsyncResource(
-		() => (repo.isEmpty ? null : getRepoHeadCommit(repo.id, headRef).catch(() => undefined)),
-		''
+	const headCommitReq = new AsyncResource(() =>
+		repo.isEmpty ? null : getRepoHeadCommit(repo.id, headRef).catch(() => undefined)
 	);
-	const langsReq = new AsyncResource(
-		() => (repo.isEmpty ? null : getRepoLanguages(repo.id, headRef).catch(() => [])),
-		''
+	const langsReq = new AsyncResource(() =>
+		repo.isEmpty ? null : getRepoLanguages(repo.id, headRef).catch(() => [])
 	);
 
 	let headCommit = $derived(headCommitReq.data);
@@ -95,6 +93,7 @@
 		gap: 16px;
 		cursor: pointer;
 	}
+
 	.repo-row.is-card {
 		border-radius: 8px;
 		background: var(--bg-well);
@@ -103,25 +102,31 @@
 			background-color 140ms ease,
 			border-color 140ms ease;
 	}
+
 	.repo-row.is-card:hover {
 		background: var(--bg-sheet);
 		border-color: var(--border-strong);
 	}
+
 	.repo-row.is-card:active {
 		background: var(--bg-subtle);
 	}
+
 	.repo-row.is-card:has(:focus-visible) {
 		border-color: var(--border-strong);
 	}
+
 	@media (min-width: 640px) {
 		.repo-row {
 			padding-inline: 20px;
 		}
 	}
+
 	.repo-main {
 		min-width: 0;
 		flex: 1;
 	}
+
 	.repo-heading {
 		display: inline-flex;
 		align-items: baseline;
@@ -129,15 +134,19 @@
 		max-width: 100%;
 		font-size: 14.5px;
 	}
+
 	.owner-link {
 		color: var(--fg-muted);
 	}
+
 	.slash {
 		color: var(--fg-faint);
 	}
+
 	.repo-name {
 		font-weight: 500;
 	}
+
 	.repo-desc {
 		font-size: 13px;
 		margin-top: 4px;
@@ -145,35 +154,43 @@
 		max-width: 672px;
 		color: var(--fg-muted);
 	}
+
 	.repo-meta {
 		gap: 4px 16px;
 		margin-top: 10px;
 	}
+
 	.lang-item {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 	}
+
 	.sha-link {
 		color: var(--fg-subtle);
 	}
+
 	.commit-msg {
 		display: none;
 		max-width: 448px;
 	}
+
 	.commit-skel {
 		display: none;
 		height: 11px;
 		width: 180px;
 	}
+
 	@media (min-width: 640px) {
 		.commit-msg {
 			display: inline;
 		}
+
 		.commit-skel {
 			display: inline-block;
 		}
 	}
+
 	.repo-right {
 		display: inline-flex;
 		align-items: center;
@@ -181,11 +198,13 @@
 		flex-shrink: 0;
 		padding-top: 2px;
 	}
+
 	.updated {
 		font-size: 12px;
 		color: var(--fg-subtle);
 		transition: color 130ms ease;
 	}
+
 	.open-cue {
 		display: inline-flex;
 		color: var(--fg-subtle);
@@ -196,9 +215,11 @@
 			transform 140ms var(--ease-out),
 			color 140ms ease;
 	}
+
 	.repo-row:hover .updated {
 		color: var(--fg-muted);
 	}
+
 	.repo-row:hover .open-cue {
 		opacity: 1;
 		transform: translate(0, 0);

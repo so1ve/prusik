@@ -16,13 +16,10 @@
 
 	let { children }: Props = $props();
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBaseHref = $derived(repoCtx.base);
-	let gitRef = $derived(repoCtx.gitRef);
+	const ctx = useRepoContext();
 	let currentPath = $derived(page.params.path ?? '');
 	let isFile = $derived(page.route.id === '/[owner]/[repo]/(code)/blob/[...path]');
-	let sidebarOpen = $derived(!repo.isEmpty && uiState.isSidebarOpen(isFile));
+	let sidebarOpen = $derived(!ctx.repo.isEmpty && uiState.isSidebarOpen(isFile));
 	let showMetaRail = $derived(!isFile && !currentPath && !sidebarOpen);
 
 	async function loadReadme(repoId: string, ref: string) {
@@ -32,12 +29,12 @@
 		);
 		if (!match) return undefined;
 		const blob = await getBlob(repoId, ref, match.path).catch(() => undefined);
+
 		return blob?.kind === 'text' ? blob : undefined;
 	}
 
-	const readmeReq = new AsyncResource(
-		() => (repo.isEmpty || isFile || currentPath ? null : loadReadme(repo.id, gitRef)),
-		''
+	const readmeReq = new AsyncResource(() =>
+		ctx.repo.isEmpty || isFile || currentPath ? null : loadReadme(ctx.repo.id, ctx.gitRef)
 	);
 
 	let readme = $derived(readmeReq.data);
@@ -56,7 +53,7 @@
 				<div class="readme-head">
 					<span class="mono readme-name">{readme.path}</span>
 					<a
-						href="{repoBaseHref}/blob/{encodePathSegments(readme.path)}"
+						href="{ctx.base}/blob/{encodePathSegments(readme.path)}"
 						class="subtle-link source-link"
 					>
 						Source
@@ -65,7 +62,7 @@
 				<div class="readme-body {showMetaRail ? 'in-column' : ''}">
 					<MarkdownView
 						source={readme.content}
-						context={{ repoId: repo.id, gitRef, repoBaseHref, currentDir: '' }}
+						context={{ repoId: ctx.repo.id, gitRef: ctx.gitRef, repoBaseHref: ctx.base, currentDir: '' }}
 					/>
 				</div>
 			</div>
@@ -86,13 +83,16 @@
 		gap: 20px;
 		align-items: start;
 	}
+
 	.overview-main,
 	.overview-meta {
 		min-width: 0;
 	}
+
 	.readme-card {
 		margin-top: 12px;
 	}
+
 	.readme-head {
 		padding: 8px 16px;
 		display: flex;
@@ -103,26 +103,32 @@
 		border-bottom: 1px solid var(--border-soft);
 		color: var(--fg-muted);
 	}
+
 	.readme-name {
 		font-weight: 500;
 	}
+
 	.source-link {
 		font-size: 11.5px;
 	}
+
 	.readme-body {
 		padding: 20px;
 		max-width: 820px;
 		margin: 0 auto;
 	}
+
 	.readme-body.in-column {
 		max-width: none;
 		margin: 0;
 	}
+
 	@media (min-width: 640px) {
 		.readme-body {
 			padding: 24px 28px;
 		}
 	}
+
 	@media (min-width: 1024px) {
 		.overview-grid.has-meta {
 			grid-template-columns: minmax(0, 1fr) 280px;

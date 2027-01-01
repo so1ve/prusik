@@ -35,6 +35,16 @@
 	} from '#lib/utils/format.ts';
 	import type { TextSpan } from '#lib/utils/fuzzy.ts';
 
+	const ITEM_ICONS = {
+		repo: BookMarked,
+		branch: GitBranch,
+		tag: Tag,
+		overview: FolderCode,
+		commits: GitCommitHorizontal,
+		issues: CircleDot,
+		pulls: GitPullRequest
+	} as const;
+
 	let query = $state('');
 	let activeIdx = $state(0);
 	let owners = $state<OwnerProfile[]>([]);
@@ -52,6 +62,7 @@
 		const ownerParam = page.params.owner?.toLowerCase();
 		const repoParam = page.params.repo;
 		if (!ownerParam || !repoParam) return undefined;
+
 		return repos.find(
 			(r) =>
 				r.name === repoParam &&
@@ -66,10 +77,12 @@
 
 	$effect(() => {
 		if (!uiState.cmdOpen) return;
+
 		query = '';
 		activeIdx = 0;
 		let cancelled = false;
 		loading = true;
+
 		Promise.all([listOwners(), listRepos()])
 			.then(([o, r]) => {
 				if (!cancelled) {
@@ -81,6 +94,7 @@
 			.finally(() => {
 				if (!cancelled) loading = false;
 			});
+
 		return () => {
 			cancelled = true;
 		};
@@ -92,8 +106,10 @@
 			tags = [];
 			indexing = false;
 			indexCapped = false;
+
 			return;
 		}
+
 		const repoId = activeRepo.id;
 		const ref = activeRef;
 		const ac = new AbortController();
@@ -184,6 +200,7 @@
 
 	function selectItem(item: PaletteItem | undefined) {
 		if (!item) return;
+
 		uiState.cmdOpen = false;
 		item.run();
 	}
@@ -206,6 +223,10 @@
 	{#each spans as span, i (i)}
 		{#if span.hit}<mark class="cmd-hit">{span.text}</mark>{:else}{span.text}{/if}
 	{/each}
+{/snippet}
+
+{#snippet lucideIcon(Icon: typeof BookMarked)}
+	<Icon size={14} strokeWidth={1.75} />
 {/snippet}
 
 <svelte:window
@@ -274,28 +295,12 @@
 											<span class="cmd-row-icon">
 												{#if item.kind === 'file'}
 													<MaterialIcon kind="file" name={item.title} size={16} />
-												{:else if item.kind === 'repo'}
-													<BookMarked size={14} strokeWidth={1.75} />
-												{:else if item.kind === 'branch'}
-													<GitBranch size={14} strokeWidth={1.75} />
-												{:else if item.kind === 'tag'}
-													<Tag size={14} strokeWidth={1.75} />
 												{:else if item.kind === 'user'}
 													<AuthorAvatar name={item.title} avatar={item.avatar} size={18} />
 												{:else if item.kind === 'theme'}
-													{#if themeState.current === 'dark'}
-														<Sun size={14} strokeWidth={1.75} />
-													{:else}
-														<Moon size={14} strokeWidth={1.75} />
-													{/if}
-												{:else if item.navIcon === 'commits'}
-													<GitCommitHorizontal size={14} strokeWidth={1.75} />
-												{:else if item.navIcon === 'issues'}
-													<CircleDot size={14} strokeWidth={1.75} />
-												{:else if item.navIcon === 'pulls'}
-													<GitPullRequest size={14} strokeWidth={1.75} />
+													{@render lucideIcon(themeState.current === 'dark' ? Sun : Moon)}
 												{:else}
-													<FolderCode size={14} strokeWidth={1.75} />
+													{@render lucideIcon(ITEM_ICONS[item.kind])}
 												{/if}
 											</span>
 
@@ -350,16 +355,12 @@
 					<span><kbd class="kbd mono">Esc</kbd> Close</span>
 				</div>
 				<div class="cmd-status mono tabular">
-					{#if activeRepo && !activeRepo.isEmpty}
-						{#if indexing}
-							Indexing {repoFiles.length} files…
-						{:else if query.trim()}
-							{flatItems.length} {flatItems.length === 1 ? 'result' : 'results'}
-						{:else}
-							{repoFiles.length}{indexCapped ? '+' : ''} files in {activeRepo.name}
-						{/if}
+					{#if activeRepo && !activeRepo.isEmpty && indexing}
+						Indexing {repoFiles.length} files…
 					{:else if query.trim()}
 						{flatItems.length} {flatItems.length === 1 ? 'result' : 'results'}
+					{:else if activeRepo && !activeRepo.isEmpty}
+						{repoFiles.length}{indexCapped ? '+' : ''} files in {activeRepo.name}
 					{/if}
 				</div>
 			</div>
@@ -376,53 +377,64 @@
 		gap: 10px;
 		border-bottom: 1px solid var(--border);
 	}
+
 	.cmd-search-icon {
 		color: var(--fg-subtle);
 		flex-shrink: 0;
 	}
+
 	.cmd-input {
 		flex: 1;
 		min-width: 0;
 		font-size: 14px;
 		color: var(--fg);
 	}
+
 	.cmd-input::placeholder {
 		color: var(--fg-subtle);
 	}
+
 	.cmd-input:focus {
 		outline: none;
 	}
+
 	.cmd-clear {
 		width: 24px;
 		height: 24px;
 		flex-shrink: 0;
 	}
+
 	:global(.cmd-scroll) {
 		max-height: 368px;
 	}
+
 	.cmd-list {
 		padding: 6px;
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
 	}
+
 	.cmd-empty {
 		padding: 36px 12px;
 		text-align: center;
 		font-size: 12.5px;
 		color: var(--fg-subtle);
 	}
+
 	.cmd-group {
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
 	}
+
 	.cmd-group-label {
 		padding: 5px 10px 4px;
 		font-size: 11px;
 		font-weight: 500;
 		color: var(--fg-subtle);
 	}
+
 	.cmd-row {
 		width: 100%;
 		padding: 7px 10px;
@@ -435,9 +447,11 @@
 		cursor: pointer;
 		transition: background-color 100ms ease;
 	}
+
 	.cmd-row.active {
 		background: var(--bg-active);
 	}
+
 	.cmd-row-main {
 		display: flex;
 		align-items: center;
@@ -445,6 +459,7 @@
 		min-width: 0;
 		flex: 1;
 	}
+
 	.cmd-row-icon {
 		width: 18px;
 		display: inline-flex;
@@ -453,9 +468,11 @@
 		flex-shrink: 0;
 		color: var(--fg-subtle);
 	}
+
 	.cmd-row.active .cmd-row-icon {
 		color: var(--fg-muted);
 	}
+
 	.cmd-row-text {
 		display: flex;
 		align-items: baseline;
@@ -463,6 +480,7 @@
 		min-width: 0;
 		flex: 1;
 	}
+
 	.cmd-row-title {
 		font-size: 13px;
 		font-weight: 500;
@@ -470,14 +488,17 @@
 		flex-shrink: 0;
 		max-width: 65%;
 	}
+
 	.cmd-row.active .cmd-row-title {
 		color: var(--fg-strong);
 	}
+
 	.cmd-row-detail {
 		font-size: 12px;
 		color: var(--fg-subtle);
 		min-width: 0;
 	}
+
 	.cmd-hit {
 		background: var(--bg-hover-pill);
 		color: var(--fg-strong);
@@ -485,12 +506,14 @@
 		padding-inline: 1px;
 		font-weight: 600;
 	}
+
 	.cmd-row-right {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
 		flex-shrink: 0;
 	}
+
 	.cmd-badge {
 		font-size: 11px;
 		padding: 1px 6px;
@@ -498,10 +521,12 @@
 		background: var(--bg-subtle);
 		color: var(--fg-muted);
 	}
+
 	.cmd-enter {
 		display: inline-flex;
 		color: var(--fg-subtle);
 	}
+
 	.cmd-foot {
 		padding: 8px 14px;
 		display: flex;
@@ -513,20 +538,24 @@
 		background: var(--bg-well);
 		border-top: 1px solid var(--border-soft);
 	}
+
 	.cmd-hints {
 		display: flex;
 		align-items: center;
 		gap: 12px;
 	}
+
 	.cmd-hints span {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
 	}
+
 	.cmd-status {
 		font-size: 11px;
 		color: var(--fg-subtle);
 	}
+
 	@media (max-width: 520px) {
 		.cmd-hints {
 			display: none;

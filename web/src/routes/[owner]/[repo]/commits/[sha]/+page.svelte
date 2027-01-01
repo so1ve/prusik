@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ArrowLeft, Folder } from '@lucide/svelte';
 	import AuthorChip from '#lib/components/AuthorChip.svelte';
@@ -10,26 +9,15 @@
 	import { getCommit } from '#lib/knot/git.ts';
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
-	import { uiState } from '#lib/state/ui.svelte.ts';
-	import { encodePathSegments } from '#lib/utils/format.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
+	const ctx = useRepoContext();
 	let sha = $derived(page.params.sha ?? '');
 
 	const commitReq = new AsyncResource(
-		() => (sha ? getCommit(repo.id, sha) : null),
+		() => (sha ? getCommit(ctx.repo.id, sha) : null),
 		'Failed to load commit.'
 	);
 	let commit = $derived(commitReq.data);
-
-	function viewFileAtCommit(path: string) {
-		if (!commit) return;
-		uiState.setRef(repo.id, commit.fullSha);
-		uiState.expandParents(repo.id, path);
-		goto(`${repoBase}/blob/${encodePathSegments(path)}`);
-	}
 </script>
 
 <div class="sheet">
@@ -46,9 +34,9 @@
 	{:else if !commit}
 		<StateBox message="Commit not found." />
 	{:else}
-		<div class="commit-header">
+		<div class="detail-head">
 			<div class="detail-top">
-				<a href="{repoBase}/commits" class="ctrl-ghost back-link detail-back">
+				<a href="{ctx.base}/commits" class="ctrl-ghost back-link detail-back">
 					<ArrowLeft size={13} strokeWidth={1.8} />
 					<span>Commits</span>
 				</a>
@@ -61,12 +49,8 @@
 					{/if}
 					<SignatureBadge signature={commit.signature} />
 					<span class="sha-pill mono">{commit.fullSha.slice(0, 12)}</span>
-					<CopyButton text={commit.fullSha} label="Copy full SHA" size="xs" iconOnly />
-					<button
-						type="button"
-						onclick={() => repoCtx.browseAt(commit.fullSha)}
-						class="ctrl ctrl-sm"
-					>
+					<CopyButton text={commit.fullSha} label="Copy full SHA" iconOnly />
+					<button type="button" onclick={() => ctx.browseAt(commit.fullSha)} class="ctrl ctrl-sm">
 						<Folder size={12.5} strokeWidth={1.75} />
 						<span>Browse files</span>
 					</button>
@@ -80,9 +64,7 @@
 			<div class="meta-row commit-author-row">
 				<AuthorChip
 					author={commit.author}
-					authorKey={commit.authorKey}
-					handle={commit.authorHandle}
-					avatar={commit.authorAvatar}
+					did={commit.authorDid}
 					size={20}
 					class="author-name"
 				/>
@@ -96,31 +78,18 @@
 			<div class="root-wrap">
 				<div class="root-note">
 					<p>Initial commit — diff against a parent is not available.</p>
-					<button
-						type="button"
-						onclick={() => repoCtx.browseAt(commit.fullSha)}
-						class="ctrl ctrl-md"
-					>
+					<button type="button" onclick={() => ctx.browseAt(commit.fullSha)} class="ctrl ctrl-md">
 						Browse files at {commit.sha}
 					</button>
 				</div>
 			</div>
 		{:else}
-			<DiffView files={commit.files} onviewfile={viewFileAtCommit} />
+			<DiffView files={commit.files} onviewfile={(path) => ctx.openFileAt(commit.fullSha, path)} />
 		{/if}
 	{/if}
 </div>
 
 <style>
-	.commit-header {
-		padding: 16px;
-		border-bottom: 1px solid var(--border);
-	}
-	@media (min-width: 640px) {
-		.commit-header {
-			padding: 18px 20px;
-		}
-	}
 	.detail-top {
 		display: flex;
 		flex-wrap: wrap;
@@ -131,9 +100,11 @@
 		margin-bottom: 14px;
 		border-bottom: 1px solid var(--border-soft);
 	}
+
 	.detail-back {
 		margin-bottom: 0;
 	}
+
 	.detail-actions {
 		display: flex;
 		align-items: center;
@@ -141,11 +112,13 @@
 		gap: 8px;
 		font-size: 12px;
 	}
+
 	.commit-title {
 		font-size: 17px;
 		font-weight: 500;
 		letter-spacing: -0.015em;
 	}
+
 	.commit-body {
 		font-size: 13px;
 		margin-top: 8px;
@@ -155,16 +128,20 @@
 		line-height: 1.6;
 		color: var(--fg-muted);
 	}
+
 	.commit-author-row {
 		margin-top: 10px;
 	}
+
 	.commit-author-row :global(.author-name) {
 		font-weight: 500;
 		color: var(--fg);
 	}
+
 	.root-wrap {
 		padding: 16px;
 	}
+
 	.root-note {
 		padding: 40px 16px;
 		text-align: center;
@@ -172,6 +149,7 @@
 		background: var(--bg-well);
 		border: 1px solid var(--border);
 	}
+
 	.root-note p {
 		font-size: 12px;
 		margin-bottom: 12px;

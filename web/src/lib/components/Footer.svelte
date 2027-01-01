@@ -26,13 +26,14 @@
 			{#if instance.footerLinks.length > 0}
 				<nav class="footer-links" aria-label="Footer">
 					{#each instance.footerLinks as link (link.label)}
-						{#if link.external}
-							<a href={link.href} target="_blank" rel="noopener noreferrer" class="subtle-link">
-								{link.label}
-							</a>
-						{:else}
-							<a href={link.href} class="subtle-link">{link.label}</a>
-						{/if}
+						<a
+							href={link.href}
+							target={link.external ? '_blank' : undefined}
+							rel={link.external ? 'noopener noreferrer' : undefined}
+							class="subtle-link"
+						>
+							{link.label}
+						</a>
 					{/each}
 				</nav>
 			{/if}
@@ -44,6 +45,7 @@
 	.site-footer {
 		margin-top: auto;
 	}
+
 	.footer-inner {
 		padding: 20px 0;
 		display: flex;
@@ -54,12 +56,14 @@
 		border-top: 1px solid var(--border-soft);
 		color: var(--fg-subtle);
 	}
+
 	.footer-brand {
 		display: flex;
 		align-items: center;
 		gap: 14px;
 		min-width: 0;
 	}
+
 	.host-link {
 		display: inline-flex;
 		align-items: center;
@@ -67,12 +71,14 @@
 		font-weight: 500;
 		color: var(--fg-muted);
 	}
+
 	.footer-links {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 4px 16px;
 	}
+
 	@media (min-width: 640px) {
 		.footer-inner {
 			flex-direction: row;

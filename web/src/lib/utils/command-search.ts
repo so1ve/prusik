@@ -1,9 +1,21 @@
 import { peekRepoLanguages } from '#lib/knot/git.ts';
 import type { GitRef, OwnerProfile, Repo } from '#lib/knot/types.ts';
 import type { Theme } from '#lib/state/theme.svelte.ts';
+import { ownerHref, repoHref } from './format.ts';
 import { fuzzyMatch, splitHighlights, type TextSpan } from './fuzzy.ts';
 
 export type PaletteGroup = 'files' | 'repos' | 'refs' | 'users' | 'actions';
+export type PaletteKind =
+	| 'file'
+	| 'repo'
+	| 'branch'
+	| 'tag'
+	| 'user'
+	| 'theme'
+	| 'overview'
+	| 'commits'
+	| 'issues'
+	| 'pulls';
 
 export interface PaletteItem {
 	id: string;
@@ -14,10 +26,9 @@ export interface PaletteItem {
 	titleStart: number;
 	indices: number[];
 	score: number;
-	kind: 'file' | 'repo' | 'branch' | 'tag' | 'user' | 'nav' | 'theme';
+	kind: PaletteKind;
 	badge?: string;
 	avatar?: string;
-	navIcon?: 'overview' | 'commits' | 'issues' | 'pulls';
 	run: () => void;
 }
 
@@ -132,7 +143,7 @@ export function buildCommandPalette(input: CommandSearchInput): {
 			badge: peekRepoLanguages(r.id, r.headOid ?? r.defaultBranch)?.[0]?.name,
 			fullText: `${r.owner}/${r.name}`,
 			titleStart: r.owner.length + 1,
-			run: () => actions.go(`/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}`)
+			run: () => actions.go(repoHref(r.owner, r.name))
 		});
 	}
 
@@ -146,33 +157,27 @@ export function buildCommandPalette(input: CommandSearchInput): {
 			avatar: o.avatar,
 			fullText: o.handle,
 			titleStart: 0,
-			run: () => actions.go(`/${encodeURIComponent(o.handle)}`)
+			run: () => actions.go(ownerHref(o.handle))
 		});
 	}
 
 	if (repo) {
-		const navTargets: {
-			id: string;
-			title: string;
-			href: string;
-			navIcon: 'overview' | 'commits' | 'issues' | 'pulls';
-		}[] = [
-			{ id: 'overview', title: 'Overview', href: repoBase, navIcon: 'overview' },
-			{ id: 'commits', title: 'Commits', href: `${repoBase}/commits`, navIcon: 'commits' },
-			{ id: 'issues', title: 'Issues', href: `${repoBase}/issues`, navIcon: 'issues' },
-			{ id: 'pulls', title: 'Pulls', href: `${repoBase}/pulls`, navIcon: 'pulls' }
+		const navTargets: [kind: 'overview' | 'commits' | 'issues' | 'pulls', title: string, suffix: string][] = [
+			['overview', 'Overview', ''],
+			['commits', 'Commits', '/commits'],
+			['issues', 'Issues', '/issues'],
+			['pulls', 'Pulls', '/pulls']
 		];
-		for (const nav of navTargets) {
+		for (const [kind, title, suffix] of navTargets) {
 			candidates.push({
-				id: `nav:${nav.id}`,
+				id: `nav:${kind}`,
 				group: 'actions',
-				kind: 'nav',
-				title: nav.title,
+				kind,
+				title,
 				detail: `${repo.owner}/${repo.name}`,
-				navIcon: nav.navIcon,
-				fullText: nav.title,
+				fullText: title,
 				titleStart: 0,
-				run: () => actions.go(nav.href)
+				run: () => actions.go(`${repoBase}${suffix}`)
 			});
 		}
 	}
@@ -209,38 +214,35 @@ export function buildCommandPalette(input: CommandSearchInput): {
 				byGroup.set(item.group, list);
 			}
 		}
+
 		const order: PaletteGroup[] = repo
 			? ['files', 'actions', 'repos', 'users']
 			: ['repos', 'users', 'actions'];
 		flatItems = order.flatMap((g) => byGroup.get(g) ?? []);
 	} else {
+		const boosts: Record<PaletteGroup, number> = {
+			files: 10,
+			repos: repo ? 6 : 16,
+			refs: 2,
+			users: 0,
+			actions: 0
+		};
 		const scored: PaletteItem[] = [];
 		for (const item of candidates) {
 			const m = fuzzyMatch(q, item.fullText, item.titleStart);
-			if (!m) continue;
-			const boost =
-				item.group === 'files'
-					? 10
-					: item.group === 'repos'
-						? repo
-							? 6
-							: 16
-						: item.group === 'refs'
-							? 2
-							: 0;
-			scored.push({ ...item, indices: m.indices, score: m.score + boost });
+			if (m) scored.push({ ...item, indices: m.indices, score: m.score + boosts[item.group] });
 		}
 
 		scored.sort((a, b) => b.score - a.score || a.fullText.length - b.fullText.length);
-		const top = scored.slice(0, 40);
 		const bestByGroup = new Map<PaletteGroup, number>();
 		const grouped = new Map<PaletteGroup, PaletteItem[]>();
-		for (const item of top) {
+		for (const item of scored.slice(0, 40)) {
 			if (!bestByGroup.has(item.group)) bestByGroup.set(item.group, item.score);
 			const list = grouped.get(item.group) ?? [];
 			list.push(item);
 			grouped.set(item.group, list);
 		}
+
 		const orderedGroups = GROUP_ORDER.filter((g) => grouped.has(g)).sort(
 			(a, b) => (bestByGroup.get(b) ?? 0) - (bestByGroup.get(a) ?? 0)
 		);
@@ -249,11 +251,13 @@ export function buildCommandPalette(input: CommandSearchInput): {
 
 	const sections: PaletteSection[] = [];
 	let idx = 0;
+
 	for (const item of flatItems) {
 		const last = sections[sections.length - 1];
 		if (!last || last.group !== item.group) {
 			sections.push({ group: item.group, label: GROUP_LABELS[item.group], items: [] });
 		}
+
 		sections[sections.length - 1].items.push({
 			item,
 			flatIdx: idx++,

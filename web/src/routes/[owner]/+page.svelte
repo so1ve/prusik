@@ -8,25 +8,19 @@
 	import { getOwner, listOwnerCommits, listRepos } from '#lib/knot/git.ts';
 	import { AsyncResource } from '#lib/state/async.svelte.ts';
 	import { instanceState } from '#lib/state/instance.svelte.ts';
+	import { TabState } from '#lib/state/ui.svelte.ts';
 	import { repoHref } from '#lib/utils/format.ts';
 
 	let host = $derived(instanceState.info.host);
 	let handle = $derived(page.params.owner ?? '');
-	let tab = $state<'repos' | 'activity'>('repos');
-	let switched = $state(false);
-	let activityRequested = $state(false);
+	const tab = new TabState<'repos' | 'activity'>('repos');
 
 	$effect(() => {
 		void handle;
-		tab = 'repos';
-		switched = false;
-		activityRequested = false;
+		tab.reset();
 	});
 
-	const profileReq = new AsyncResource(
-		() => (handle ? getOwner(handle).catch(() => null) : null),
-		''
-	);
+	const profileReq = new AsyncResource(() => (handle ? getOwner(handle).catch(() => null) : null));
 	const reposReq = new AsyncResource(
 		() => (handle ? listRepos(handle) : null),
 		'Failed to load repositories.'
@@ -35,17 +29,10 @@
 	let repos = $derived(reposReq.data ?? []);
 
 	const activityReq = new AsyncResource(
-		() => (activityRequested && handle ? listOwnerCommits(handle) : null),
+		() => (tab.hasVisited('activity') && handle ? listOwnerCommits(handle) : null),
 		'Failed to load activity.'
 	);
 	let activity = $derived(activityReq.data ?? []);
-
-	function selectTab(next: 'repos' | 'activity') {
-		if (next === tab) return;
-		switched = true;
-		tab = next;
-		if (next === 'activity') activityRequested = true;
-	}
 
 	let displayHandle = $derived(profile?.handle ?? handle);
 	let displayName = $derived(profile?.displayName ?? handle);
@@ -96,15 +83,15 @@
 			{ id: 'repos', label: 'Repositories', count: reposReq.loading ? undefined : repos.length },
 			{ id: 'activity', label: 'Activity' }
 		]}
-		activeId={tab}
-		onselect={(id) => selectTab(id as 'repos' | 'activity')}
+		activeId={tab.current}
+		onselect={(id) => tab.select(id as 'repos' | 'activity')}
 		ariaLabel="Profile sections"
 	/>
 
-	<div class="sheet clip {tab === 'repos' ? 'flush-tl' : ''}">
-		{#key tab}
-			<div class={switched ? 'view-fade' : ''}>
-				{#if tab === 'repos'}
+	<div class="sheet clip {tab.current === 'repos' ? 'flush-tl' : ''}">
+		{#key tab.current}
+			<div class={tab.switched ? 'view-fade' : ''}>
+				{#if tab.current === 'repos'}
 					{#if reposReq.loading && repos.length === 0}
 						<div class="list-divided">
 							{#each [0, 1] as i (i)}
@@ -132,8 +119,8 @@
 				{:else if activityReq.loading && activity.length === 0}
 					<div class="list-divided">
 						{#each [0, 1, 2, 3] as i (i)}
-							<div class="skel-act">
-								<div class="skel-act-left">
+							<div class="skel-row act-row">
+								<div class="skel-stack">
 									<div class="skel" style="height:14px;width:256px;max-width:100%;"></div>
 									<div class="skel" style="height:12px;width:160px;"></div>
 								</div>
@@ -182,30 +169,36 @@
 		gap: 14px;
 		margin-bottom: 16px;
 	}
+
 	.profile-info {
 		min-width: 0;
 		flex: 1;
 	}
+
 	.profile-names {
 		display: flex;
 		align-items: baseline;
 		flex-wrap: wrap;
 		gap: 8px;
 	}
+
 	.profile-names h1 {
 		font-size: 18px;
 		font-weight: 500;
 		letter-spacing: -0.02em;
 	}
+
 	.handle {
 		font-size: 12px;
 		color: var(--fg-subtle);
 	}
+
 	.profile-meta {
 		margin-top: 4px;
 		font-size: 13px;
 		color: var(--fg-muted);
 	}
+
 	.bio {
 		display: -webkit-box;
 		-webkit-line-clamp: 2;
@@ -213,30 +206,20 @@
 		-webkit-box-orient: vertical;
 		overflow: hidden;
 	}
+
 	.ext-link {
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
 	}
+
 	.skel-repo {
 		padding: 16px;
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
 	}
-	.skel-act {
-		padding: 12px 16px;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-	}
-	.skel-act-left {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-	}
+
 	.act-row {
 		padding: 12px 16px;
 		display: flex;
@@ -245,28 +228,34 @@
 		gap: 12px;
 		text-align: left;
 	}
+
 	.act-row .row-sha {
 		transition:
 			border-color 130ms ease,
 			color 130ms ease,
 			background-color 130ms ease;
 	}
+
 	.act-row:hover .row-sha {
 		color: var(--fg);
 		border-color: var(--border-strong);
 		background: var(--bg-subtle);
 	}
+
 	.act-main {
 		min-width: 0;
 	}
+
 	.act-msg {
 		font-size: 13px;
 		font-weight: 500;
 	}
+
 	.act-meta {
 		font-size: 11.5px;
 		margin-top: 2px;
 	}
+
 	@media (min-width: 640px) {
 		.skel-repo {
 			padding-inline: 20px;

@@ -53,7 +53,7 @@
 			<button
 				type="button"
 				onclick={handleToggleTheme}
-				class="ctrl ctrl-icon-md theme-btn"
+				class="ctrl ctrl-icon-md ctrl-muted"
 				aria-label="Toggle theme"
 				title="Toggle theme"
 			>
@@ -80,6 +80,7 @@
 		backdrop-filter: blur(10px);
 		border-bottom: 1px solid var(--border);
 	}
+
 	.header-inner {
 		height: 48px;
 		display: flex;
@@ -87,6 +88,7 @@
 		justify-content: space-between;
 		gap: 12px;
 	}
+
 	.crumbs {
 		display: flex;
 		align-items: center;
@@ -94,6 +96,7 @@
 		min-width: 0;
 		font-size: 13.5px;
 	}
+
 	.brand {
 		display: inline-flex;
 		align-items: center;
@@ -103,34 +106,43 @@
 		color: var(--fg);
 		transition: opacity 140ms ease;
 	}
+
 	.brand:hover {
 		opacity: 0.75;
 	}
+
 	.brand-host {
 		letter-spacing: -0.01em;
 	}
+
 	.sep {
 		color: var(--fg-faint);
 	}
+
 	.sep-desktop {
 		display: none;
 	}
+
 	.crumb {
 		color: var(--fg-muted);
 	}
+
 	.crumb-owner-with-repo {
 		display: none;
 	}
+
 	.crumb-current {
 		color: var(--fg);
 		font-weight: 500;
 	}
+
 	.actions {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		flex-shrink: 0;
 	}
+
 	.search-btn {
 		display: inline-flex;
 		align-items: center;
@@ -150,44 +162,47 @@
 			color 130ms ease,
 			box-shadow 130ms ease;
 	}
+
 	.search-btn:hover {
 		background: var(--bg-sheet);
 		border-color: var(--border-ctrl-hover);
 		color: var(--fg);
 	}
+
 	.search-btn:active {
 		transform: translateY(0.5px);
 	}
+
 	.search-label {
 		display: none;
 		padding-right: 10px;
 	}
+
 	.header-kbd {
 		height: 20px;
 		font-size: 10.5px;
 	}
-	.theme-btn {
-		color: var(--fg-muted);
-	}
-	.theme-btn:hover {
-		color: var(--fg);
-	}
+
 	.theme-icon {
 		display: inline-flex;
 	}
+
 	.theme-icon.spin-in {
 		animation: themeSpinIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
 	}
+
 	@keyframes themeSpinIn {
 		from {
 			opacity: 0.25;
 			transform: rotate(-28deg) scale(0.85);
 		}
+
 		to {
 			opacity: 1;
 			transform: rotate(0deg) scale(1);
 		}
 	}
+
 	@media (min-width: 640px) {
 		.sep-desktop,
 		.crumb-owner-with-repo,

@@ -18,9 +18,7 @@
 		<div class="commit-left">
 			<AuthorChip
 				author={commit.author}
-				authorKey={commit.authorKey}
-				handle={commit.authorHandle}
-				avatar={commit.authorAvatar}
+				did={commit.authorDid}
 				size={18}
 				class="commit-author"
 			/>
@@ -41,7 +39,7 @@
 {:else if loading}
 	<div class="commit-strip is-{surface}" aria-hidden="true">
 		<div class="commit-left">
-			<div class="skel skel-avatar"></div>
+			<div class="skel skel-round" style="width:18px;height:18px;"></div>
 			<div class="skel" style="height:12px;width:72px;"></div>
 			<div class="skel" style="height:12px;width:210px;max-width:45%;"></div>
 		</div>
@@ -63,12 +61,15 @@
 		font-size: 12px;
 		border-bottom: 1px solid var(--border-soft);
 	}
+
 	.commit-strip.is-well {
 		background: var(--bg-well);
 	}
+
 	.commit-strip.is-sheet {
 		background: var(--bg-sheet);
 	}
+
 	.commit-left {
 		display: flex;
 		align-items: center;
@@ -76,14 +77,17 @@
 		min-width: 0;
 		flex: 1;
 	}
+
 	.commit-left :global(.commit-author) {
 		font-weight: 500;
 		flex-shrink: 0;
 		color: var(--fg);
 	}
+
 	.commit-subject {
 		color: var(--fg-muted);
 	}
+
 	.commit-right {
 		display: flex;
 		align-items: center;
@@ -91,15 +95,11 @@
 		flex-shrink: 0;
 		color: var(--fg-subtle);
 	}
+
 	.commit-date {
 		display: none;
 	}
-	.skel-avatar {
-		width: 18px;
-		height: 18px;
-		border-radius: 50%;
-		flex-shrink: 0;
-	}
+
 	@media (min-width: 640px) {
 		.commit-date {
 			display: inline;

@@ -9,13 +9,11 @@
 	import { useRepoContext } from '#lib/state/repo-context.svelte.ts';
 	import { ownerHref } from '#lib/utils/format.ts';
 
-	const repoCtx = useRepoContext();
-	let repo = $derived(repoCtx.repo);
-	let repoBase = $derived(repoCtx.base);
+	const ctx = useRepoContext();
 	let issueId = $derived(page.params.id ?? '');
 
 	const issueReq = new AsyncResource(
-		() => (issueId ? getIssue(repo.id, issueId, repo.defaultBranch) : null),
+		() => (issueId ? getIssue(ctx.repo.id, issueId, ctx.repo.defaultBranch) : null),
 		'Failed to load issue.'
 	);
 	let issue = $derived(issueReq.data);
@@ -23,7 +21,7 @@
 
 <div class="sheet detail-sheet">
 	<div class="issue-measure">
-		<a href="{repoBase}/issues" class="ctrl-ghost back-link">
+		<a href="{ctx.base}/issues" class="ctrl-ghost back-link">
 			<ArrowLeft size={13} strokeWidth={1.8} />
 			<span>Issues</span>
 		</a>
@@ -43,16 +41,14 @@
 				<TicketStatus kind="issue" state={issue.state} pill />
 				<div class="meta-row mono">
 					<span>#{issue.id}</span>
-					<a href={ownerHref(issue.author)} class="author-link hover-underline">
-						{issue.author}
-					</a>
+					<a href={ownerHref(issue.author)} class="ctrl-muted hover-underline">{issue.author}</a>
 					{#if issue.date}
 						<span>{issue.date}</span>
 					{/if}
 				</div>
 			</div>
 
-			<h2 class="issue-title">{issue.title}</h2>
+			<h2 class="detail-title issue-title">{issue.title}</h2>
 			<DiscussionThread body={issue.body} comments={issue.comments} />
 		{/if}
 	</div>
@@ -63,20 +59,8 @@
 		max-width: 820px;
 		margin: 0 auto;
 	}
-	.status-row {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 10px;
-		margin-bottom: 6px;
-	}
-	.author-link {
-		color: var(--fg-muted);
-	}
+
 	.issue-title {
-		font-size: 16.5px;
-		font-weight: 500;
-		letter-spacing: -0.015em;
 		padding-bottom: 16px;
 		margin-bottom: 16px;
 		border-bottom: 1px solid var(--border-soft);

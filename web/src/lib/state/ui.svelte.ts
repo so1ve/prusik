@@ -47,3 +47,34 @@ class UiState {
 }
 
 export const uiState = new UiState();
+
+export class TabState<T extends string> {
+	current: T;
+	switched = $state(false);
+	private visited = $state<Record<string, boolean>>({});
+	private readonly initial: T;
+
+	constructor(initial: T) {
+		this.initial = initial;
+		this.current = $state(initial);
+		this.visited = { [initial]: true };
+	}
+
+	select = (next: T) => {
+		if (next === this.current) return;
+
+		this.switched = true;
+		this.current = next;
+		this.visited[next] = true;
+	};
+
+	hasVisited(tab: T): boolean {
+		return !!this.visited[tab];
+	}
+
+	reset() {
+		this.current = this.initial;
+		this.switched = false;
+		this.visited = { [this.initial]: true };
+	}
+}

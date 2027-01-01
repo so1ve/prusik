@@ -20,7 +20,13 @@
 				? 'Invalid'
 				: 'Unverified'
 	);
-
+	let StatusIcon = $derived(
+		signature?.status === 'verified'
+			? ShieldCheck
+			: signature?.status === 'invalid'
+				? ShieldX
+				: ShieldAlert
+	);
 	let formatLabel = $derived(signature?.format === 'gpg' ? 'GPG' : 'SSH');
 
 	function handleOpenAutoFocus(e: Event) {
@@ -38,13 +44,7 @@
 			title="{statusLabel} {formatLabel} signature"
 			class="sig-badge is-{signature.status} {compact ? 'is-compact' : ''}"
 		>
-			{#if signature.status === 'verified'}
-				<ShieldCheck size={compact ? 12 : 12.5} strokeWidth={2} />
-			{:else if signature.status === 'invalid'}
-				<ShieldX size={compact ? 12 : 12.5} strokeWidth={2} />
-			{:else}
-				<ShieldAlert size={compact ? 12 : 12.5} strokeWidth={2} />
-			{/if}
+			<StatusIcon size={compact ? 12 : 12.5} strokeWidth={2} />
 			{#if !compact}
 				<span>{statusLabel}</span>
 			{/if}
@@ -62,13 +62,7 @@
 			>
 				<div class="sig-head">
 					<span class="sig-status is-{signature.status}">
-						{#if signature.status === 'verified'}
-							<ShieldCheck size={14} strokeWidth={2} />
-						{:else if signature.status === 'invalid'}
-							<ShieldX size={14} strokeWidth={2} />
-						{:else}
-							<ShieldAlert size={14} strokeWidth={2} />
-						{/if}
+						<StatusIcon size={14} strokeWidth={2} />
 						<span>{statusLabel}</span>
 					</span>
 					<span class="sig-format mono">{formatLabel}</span>
@@ -98,7 +92,6 @@
 										text={signature.keyFingerprint}
 										label="Copy key fingerprint"
 										variant="ghost"
-										size="xs"
 										iconOnly
 									/>
 								</div>
@@ -135,42 +128,51 @@
 			border-color 120ms ease,
 			color 120ms ease;
 	}
+
 	:global(.sig-badge.is-compact) {
 		width: 22px;
 		height: 22px;
 		padding: 0;
 		justify-content: center;
 	}
+
 	:global(.sig-badge.is-verified) {
 		color: var(--ok);
 		background: var(--ok-bg);
 		border-color: color-mix(in srgb, var(--ok) 28%, transparent);
 	}
+
 	:global(.sig-badge.is-verified:hover) {
 		border-color: color-mix(in srgb, var(--ok) 52%, transparent);
 	}
+
 	:global(.sig-badge.is-unverified) {
 		color: var(--fg-muted);
 		background: var(--bg-well);
 		border-color: var(--border);
 	}
+
 	:global(.sig-badge.is-unverified:hover) {
 		color: var(--fg);
 		border-color: var(--border-strong);
 	}
+
 	:global(.sig-badge.is-invalid) {
 		color: var(--danger);
 		background: var(--danger-bg);
 		border-color: color-mix(in srgb, var(--danger) 30%, transparent);
 	}
+
 	:global(.sig-badge.is-invalid:hover) {
 		border-color: color-mix(in srgb, var(--danger) 55%, transparent);
 	}
+
 	:global(.sig-pop) {
 		width: 300px;
 		max-width: calc(100vw - 32px);
 		overflow: hidden;
 	}
+
 	.sig-head {
 		display: flex;
 		align-items: center;
@@ -179,6 +181,7 @@
 		padding: 10px 12px;
 		border-bottom: 1px solid var(--border-soft);
 	}
+
 	.sig-status {
 		display: inline-flex;
 		align-items: center;
@@ -186,15 +189,19 @@
 		font-size: 12.5px;
 		font-weight: 550;
 	}
+
 	.sig-status.is-verified {
 		color: var(--ok);
 	}
+
 	.sig-status.is-unverified {
 		color: var(--fg);
 	}
+
 	.sig-status.is-invalid {
 		color: var(--danger);
 	}
+
 	.sig-format {
 		font-size: 10.5px;
 		padding: 2px 6px;
@@ -203,36 +210,43 @@
 		border: 1px solid var(--border);
 		color: var(--fg-muted);
 	}
+
 	.sig-body {
 		padding: 10px 12px;
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
 	}
+
 	.sig-field {
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
 		min-width: 0;
 	}
+
 	.sig-label {
 		font-size: 11px;
 		color: var(--fg-subtle);
 	}
+
 	.sig-key-row {
 		display: flex;
 		align-items: center;
 		gap: 4px;
 		min-width: 0;
 	}
+
 	.sig-val {
 		font-size: 11.5px;
 		color: var(--fg);
 		min-width: 0;
 	}
+
 	.sig-fp {
 		flex: 1;
 	}
+
 	.sig-reason {
 		font-size: 11.5px;
 		line-height: 1.45;

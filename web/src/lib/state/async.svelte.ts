@@ -4,11 +4,7 @@ export class AsyncResource<T> {
 	error = $state<string | null>(null);
 	private tick = $state(0);
 
-	constructor(
-		load: () => Promise<T | undefined> | null,
-		fallbackError = 'Failed to load.',
-		options?: { keepPrevious?: boolean }
-	) {
+	constructor(load: () => Promise<T | undefined> | null, fallbackError = 'Failed to load.') {
 		$effect(() => {
 			void this.tick;
 			const pending = load();
@@ -16,12 +12,15 @@ export class AsyncResource<T> {
 				this.data = undefined;
 				this.loading = false;
 				this.error = null;
+
 				return;
 			}
+
 			let cancelled = false;
-			if (!options?.keepPrevious) this.data = undefined;
+			this.data = undefined;
 			this.loading = true;
 			this.error = null;
+
 			pending
 				.then((value) => {
 					if (!cancelled) this.data = value;
@@ -35,6 +34,7 @@ export class AsyncResource<T> {
 				.finally(() => {
 					if (!cancelled) this.loading = false;
 				});
+
 			return () => {
 				cancelled = true;
 			};
@@ -57,6 +57,7 @@ export class ReactiveLazy<T> {
 
 	load(): Promise<T> {
 		if (this.current) return Promise.resolve(this.current);
+
 		this.pending ??= this.loader()
 			.then((value) => {
 				this.current = value;
@@ -66,6 +67,7 @@ export class ReactiveLazy<T> {
 				this.pending = undefined;
 				throw err;
 			});
+
 		return this.pending;
 	}
 }

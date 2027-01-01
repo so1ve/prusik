@@ -22,6 +22,7 @@
 			if (list) list.push(commit);
 			else byLabel.set(commit.group, [commit]);
 		}
+
 		return [...byLabel.entries()].map(([label, items]) => ({ label, items }));
 	});
 
@@ -41,7 +42,7 @@
 				<span class="day-count mono tabular">{group.items.length}</span>
 			</header>
 
-			<div class="day-card list-divided">
+			<div class="well-card list-divided">
 				{#each group.items as commit (commit.fullSha)}
 					<div class="typo-row commit-row">
 						<div class="commit-main">
@@ -73,9 +74,7 @@
 							<div class="meta-row commit-meta">
 								<AuthorChip
 									author={commit.author}
-									authorKey={commit.authorKey}
-									handle={commit.authorHandle}
-									avatar={commit.authorAvatar}
+									did={commit.authorDid}
 									size={18}
 									class="commit-author row-above"
 								/>
@@ -90,7 +89,7 @@
 							<div class="sha-group">
 								<a
 									href="{repoBase}/commits/{commit.fullSha}"
-									class="ctrl ctrl-sm mono sha-btn"
+									class="ctrl ctrl-sm ctrl-muted mono sha-btn"
 									title="View commit {commit.fullSha}"
 								>
 									{commit.sha}
@@ -98,7 +97,6 @@
 								<CopyButton
 									text={commit.fullSha}
 									label="Copy full SHA"
-									size="xs"
 									iconOnly
 									class="sha-copy"
 								/>
@@ -108,7 +106,7 @@
 								onclick={() => onbrowse(commit.fullSha)}
 								title="Browse files at {commit.sha}"
 								aria-label="Browse files at {commit.sha}"
-								class="ctrl ctrl-icon-sm tree-btn"
+								class="ctrl ctrl-icon-sm ctrl-muted"
 							>
 								<Folder size={13.5} strokeWidth={1.75} />
 							</button>
@@ -127,15 +125,18 @@
 		flex-direction: column;
 		gap: 18px;
 	}
+
 	@media (min-width: 640px) {
 		.timeline {
 			padding: 18px 20px 22px;
 		}
 	}
+
 	.day-group {
 		position: relative;
 		padding-left: 26px;
 	}
+
 	.day-group::before {
 		content: '';
 		position: absolute;
@@ -145,9 +146,11 @@
 		width: 1px;
 		background: var(--border-soft);
 	}
+
 	.day-group:last-child::before {
 		bottom: 12px;
 	}
+
 	.day-head {
 		display: flex;
 		align-items: center;
@@ -156,6 +159,7 @@
 		font-size: 12.5px;
 		color: var(--fg-muted);
 	}
+
 	.day-marker {
 		position: absolute;
 		left: 0;
@@ -167,10 +171,12 @@
 		background: var(--bg-sheet);
 		color: var(--fg-subtle);
 	}
+
 	.day-label {
 		font-weight: 500;
 		color: var(--fg);
 	}
+
 	.day-count {
 		font-size: 11px;
 		padding: 1px 6px;
@@ -178,12 +184,7 @@
 		background: var(--bg-subtle);
 		color: var(--fg-subtle);
 	}
-	.day-card {
-		border-radius: 8px;
-		border: 1px solid var(--border);
-		background: var(--bg-well);
-		overflow: hidden;
-	}
+
 	.commit-row {
 		padding: 11px 14px;
 		display: flex;
@@ -191,6 +192,7 @@
 		gap: 10px;
 		cursor: pointer;
 	}
+
 	@media (min-width: 640px) {
 		.commit-row {
 			flex-direction: row;
@@ -200,16 +202,19 @@
 			padding: 11px 16px;
 		}
 	}
+
 	.commit-main {
 		min-width: 0;
 		flex: 1;
 	}
+
 	.commit-subject-row {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		min-width: 0;
 	}
+
 	.commit-subject {
 		font-size: 13.5px;
 		font-weight: 500;
@@ -219,6 +224,7 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
+
 	.body-toggle {
 		flex-shrink: 0;
 		height: 18px;
@@ -234,11 +240,13 @@
 			background-color 110ms ease,
 			color 110ms ease;
 	}
+
 	.body-toggle:hover,
 	.body-toggle.is-open {
 		background: var(--bg-active);
 		color: var(--fg);
 	}
+
 	.commit-body {
 		margin-top: 8px;
 		padding: 8px 10px;
@@ -251,16 +259,20 @@
 		background: var(--bg-sheet);
 		border: 1px solid var(--border-soft);
 	}
+
 	.commit-meta {
 		margin-top: 6px;
 	}
+
 	.commit-meta :global(.commit-author) {
 		color: var(--fg-muted);
 		font-weight: 500;
 	}
+
 	.commit-time {
 		color: var(--fg-subtle);
 	}
+
 	.commit-actions {
 		display: inline-flex;
 		align-items: center;
@@ -268,34 +280,28 @@
 		flex-shrink: 0;
 		align-self: flex-start;
 	}
+
 	@media (min-width: 640px) {
 		.commit-actions {
 			align-self: center;
 		}
 	}
+
 	.sha-group {
 		display: inline-flex;
 		align-items: center;
 	}
+
 	.sha-btn {
 		padding-inline: 9px;
 		font-size: 11.5px;
-		color: var(--fg-muted);
 		border-top-right-radius: 0;
 		border-bottom-right-radius: 0;
 		border-right-width: 0;
 	}
-	.sha-btn:hover {
-		color: var(--fg);
-	}
+
 	.sha-group :global(.sha-copy) {
 		border-top-left-radius: 0;
 		border-bottom-left-radius: 0;
-	}
-	.tree-btn {
-		color: var(--fg-muted);
-	}
-	.tree-btn:hover {
-		color: var(--fg);
 	}
 </style>

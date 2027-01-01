@@ -49,6 +49,7 @@
 	let filteredFiles = $derived.by(() => {
 		const q = treeFilter.trim().toLowerCase();
 		if (!q) return files;
+
 		return files.filter(
 			(f) =>
 				f.path.toLowerCase().includes(q) ||
@@ -60,6 +61,7 @@
 
 	let highlightedFiles = $derived.by(() => {
 		const hl = highlighterState.current;
+
 		return files.map((file) => {
 			const effectiveLines = hydratedLines[file.path] ?? file.lines;
 			const isHydrated = Boolean(hydratedLines[file.path]);
@@ -68,12 +70,14 @@
 			if (effectiveLines.length === 0) {
 				return { ...file, effectiveStatus, renderedLines: [] };
 			}
+
 			const codeText = effectiveLines
 				.filter((l) => l.kind !== 'hunk')
 				.map((l) => l.text)
 				.join('\n');
 			const tokens = hl ? hl.highlightLinesForPath(codeText, file.path) : plainLines(codeText);
 			let ci = 0;
+
 			return {
 				...file,
 				effectiveStatus,
@@ -85,17 +89,18 @@
 		});
 	});
 
-	function statusNote(status: DiffFile['status']): string {
-		if (status === 'binary') return 'Binary file changed.';
-		if (status === 'submodule') return 'Submodule updated.';
-		if (status === 'truncated') return 'Diff omitted for large file.';
-		return 'File changed without line diff.';
-	}
+	const STATUS_NOTES = {
+		binary: 'Binary file changed.',
+		submodule: 'Submodule updated.',
+		truncated: 'Diff omitted for large file.'
+	} as const;
 
 	async function hydrateFile(file: DiffFile) {
 		if (!file.loadDiff || loadingPaths[file.path] || hydratedLines[file.path]) return;
+
 		loadingPaths[file.path] = true;
 		delete loadErrors[file.path];
+
 		try {
 			const loaded = await file.loadDiff();
 			hydratedLines[file.path] = loaded;
@@ -111,10 +116,12 @@
 		if (collapsedFiles[path]) {
 			collapsedFiles[path] = false;
 		}
+
 		const target = files.find((f) => f.path === path);
 		if (target?.loadDiff && !hydratedLines[path]) {
 			void hydrateFile(target);
 		}
+
 		cardEls[path]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 	}
 
@@ -130,7 +137,7 @@
 {#if highlightedFiles.length === 0}
 	<StateBox message="No file changes to display." />
 {:else}
-	<div class="diff-toolbar">
+	<div class="pane-toolbar">
 		<div class="toolbar-left">
 			<button
 				type="button"
@@ -163,8 +170,8 @@
 		{/if}
 	</div>
 
-	<div class="diff-split {sidebarOpen ? 'sidebar-open' : ''}">
-		<aside class="diff-rail" aria-label="Changed files">
+	<div class="split-layout {sidebarOpen ? 'sidebar-open' : ''}">
+		<aside class="split-rail" aria-label="Changed files">
 			{#if sidebarOpen}
 				<div class="diff-rail-sticky">
 					<ScrollArea class="rail-scroll" x="hidden" y="scroll">
@@ -203,7 +210,7 @@
 							aria-expanded={!collapsedFiles[file.path]}
 							class="diff-title"
 						>
-							<span class="card-chev {!collapsedFiles[file.path] ? 'is-open' : ''}">
+							<span class="tree-chev {!collapsedFiles[file.path] ? 'is-open' : ''}">
 								<ChevronRight size={13} strokeWidth={1.9} />
 							</span>
 							<MaterialIcon kind="file" name={file.path.split('/').pop() ?? file.path} size={15} />
@@ -256,7 +263,10 @@
 								</button>
 							</div>
 						{:else if file.effectiveStatus || file.renderedLines.length === 0}
-							<div class="diff-note">{statusNote(file.effectiveStatus)}</div>
+							<div class="diff-note">
+								{(file.effectiveStatus && STATUS_NOTES[file.effectiveStatus]) ||
+									'File changed without line diff.'}
+							</div>
 						{:else}
 							<ScrollArea class="diff-scroll mono" x="scroll" y="hidden">
 								<table class="diff-table">
@@ -291,66 +301,30 @@
 {/if}
 
 <style>
-	.diff-toolbar {
-		padding: 8px 14px;
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		border-bottom: 1px solid var(--border);
-	}
 	.toolbar-left {
 		display: flex;
 		align-items: center;
 		gap: 10px;
 		min-width: 0;
 	}
-	.rail-toggle {
-		color: var(--fg-muted);
-	}
-	.rail-toggle.is-open {
-		color: var(--fg);
-	}
+
 	.diff-summary {
 		font-size: 12px;
 		color: var(--fg-subtle);
 	}
-	.diff-split {
-		--rail-w: 244px;
-		display: grid;
-		grid-template-columns: minmax(0, 1fr);
-	}
-	.diff-rail {
-		min-height: 0;
-		background: var(--bg-well);
-		opacity: 0;
-		transition: opacity 130ms ease;
-		display: none;
-		border-bottom: 1px solid var(--border);
-	}
-	.diff-split.sidebar-open .diff-rail {
-		display: block;
-		opacity: 1;
-	}
+
 	.diff-rail-sticky {
 		display: flex;
 		flex-direction: column;
 	}
-	.diff-rail-sticky > :global(.rail-scroll) {
-		max-height: 280px;
-		width: 100%;
-	}
-	.rail-body {
-		padding: 8px;
-		width: 100%;
-	}
+
 	.tree-empty {
 		padding: 16px 8px;
 		text-align: center;
 		font-size: 12px;
 		color: var(--fg-subtle);
 	}
+
 	.diff-pane {
 		min-width: 0;
 		padding: 14px;
@@ -358,48 +332,21 @@
 		flex-direction: column;
 		gap: 12px;
 	}
+
 	@media (min-width: 640px) {
 		.diff-filter {
 			width: 240px;
 		}
 	}
+
 	@media (min-width: 860px) {
-		.diff-split {
-			grid-template-columns: 0px minmax(0, 1fr);
-			transition: grid-template-columns 180ms var(--ease-out);
-		}
-		.diff-split.sidebar-open {
-			grid-template-columns: var(--rail-w) minmax(0, 1fr);
-		}
-		.diff-rail {
-			display: block;
-			border-bottom: 0;
-			border-right: 1px solid transparent;
-			border-bottom-left-radius: 7px;
-			overflow-x: clip;
-		}
-		.diff-split.sidebar-open .diff-rail {
-			border-right-color: var(--border);
-		}
 		.diff-rail-sticky {
 			position: sticky;
 			top: 49px;
 			max-height: calc(100dvh - 49px);
 		}
-		.diff-rail-sticky > :global(.rail-scroll) {
-			flex: 1;
-			min-height: 0;
-			max-height: none;
-		}
-		.rail-body {
-			width: var(--rail-w);
-		}
 	}
-	@media (min-width: 1280px) {
-		.diff-split {
-			--rail-w: 256px;
-		}
-	}
+
 	.diff-card {
 		border-radius: 6px;
 		overflow: hidden;
@@ -408,9 +355,11 @@
 		scroll-margin-top: 64px;
 		transition: border-color 140ms ease;
 	}
+
 	.diff-card.is-active {
 		border-color: var(--border-strong);
 	}
+
 	.diff-head {
 		padding: 6px 12px;
 		display: flex;
@@ -421,9 +370,11 @@
 		background: var(--bg-subtle);
 		border-bottom: 1px solid var(--border);
 	}
+
 	.diff-card.is-collapsed .diff-head {
 		border-bottom: 0;
 	}
+
 	.diff-title {
 		display: inline-flex;
 		align-items: center;
@@ -433,52 +384,52 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.card-chev {
-		display: inline-flex;
-		flex-shrink: 0;
-		color: var(--fg-subtle);
-		transition: transform 140ms ease;
-	}
-	.card-chev.is-open {
-		transform: rotate(90deg);
-	}
+
 	.diff-path {
 		font-weight: 500;
 		color: var(--fg);
 	}
+
 	.diff-head-right {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
 		flex-shrink: 0;
 	}
+
 	.view-file-btn {
 		width: 24px;
 		height: 24px;
 		border-radius: 5px;
 	}
+
 	.diff-note {
 		padding: 12px;
 		font-size: 12px;
 		color: var(--fg-subtle);
 	}
+
 	.diff-action-row {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
 	}
+
 	.diff-err {
 		color: var(--danger);
 	}
+
 	.diff-card :global(.diff-scroll) {
 		font-size: 12.5px;
 		line-height: 21px;
 	}
+
 	.diff-table {
 		width: 100%;
 		border-collapse: collapse;
 	}
+
 	.num {
 		width: 40px;
 		padding-inline: 8px;
@@ -486,9 +437,11 @@
 		user-select: none;
 		color: var(--fg-subtle);
 	}
+
 	.num-right {
 		border-right: 1px solid var(--border);
 	}
+
 	.sign {
 		width: 20px;
 		text-align: center;
@@ -496,34 +449,43 @@
 		font-weight: 500;
 		color: var(--fg-faint);
 	}
+
 	.diff-code {
 		padding-right: 12px;
 		white-space: pre;
 	}
+
 	.row-hunk {
 		background: var(--diff-hunk-bg);
 		color: var(--diff-hunk-fg);
 	}
+
 	.hunk-text {
 		padding: 2px 12px;
 		white-space: pre;
 		font-size: 11.5px;
 	}
+
 	.row-add {
 		background: var(--diff-add-bg);
 	}
+
 	.row-add .num {
 		background: var(--diff-add-gutter);
 	}
+
 	.row-add .sign {
 		color: var(--diff-add-fg);
 	}
+
 	.row-del {
 		background: var(--diff-del-bg);
 	}
+
 	.row-del .num {
 		background: var(--diff-del-gutter);
 	}
+
 	.row-del .sign {
 		color: var(--diff-del-fg);
 	}
