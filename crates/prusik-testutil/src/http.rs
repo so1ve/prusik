@@ -30,6 +30,7 @@ impl MockHttpClient {
     ) -> Self {
         let client = Self::new();
         client.set_handler(move |req| Some(handler(req)));
+
         client
     }
 
@@ -70,6 +71,7 @@ impl MockHttpClient {
                 "serviceEndpoint": pds_ep,
             }));
         }
+
         if let Some(knot_ep) = knot_endpoint {
             services.push(json!({
                 "id": "#tangled_knot",
@@ -77,6 +79,7 @@ impl MockHttpClient {
                 "serviceEndpoint": knot_ep,
             }));
         }
+
         let doc = serde_json::to_vec(&json!({
             "id": did,
             "alsoKnownAs": [format!("at://{handle}")],
@@ -89,6 +92,7 @@ impl MockHttpClient {
             "service": services,
         }))
         .unwrap();
+
         self.register_did_doc(did, doc);
     }
 
@@ -105,6 +109,7 @@ impl MockHttpClient {
             path.trim_start_matches('/').to_owned()
         };
         let doc = self.did_docs.lock().unwrap().get(&did_key).cloned()?;
+
         Some(ok_bytes_response(doc))
     }
 
@@ -149,6 +154,15 @@ pub fn ok_bytes_response(body: impl Into<Bytes>) -> HttpResponse {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: body.into(),
+    }
+}
+
+/// Builds an empty [`HttpResponse`] with the given HTTP status code.
+pub fn status_response(status: StatusCode) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
     }
 }
 

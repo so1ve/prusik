@@ -1,9 +1,7 @@
-//! Unified per-repository background maintenance SQL queries (maintenance state
-//! persistence, outbox retry, compaction scheduling, retired pack GC, LFS sweep
-//! scheduling, and next-due timestamp computation).
+//! Unified per-repository background maintenance SQL queries.
 
 use bytes::Bytes;
-use prusik_ports::{OutboxEntry, PackMeta, PortError, RepoMaintenanceState};
+use prusik_ports::{OutboxEntry, PortError, RepoMaintenanceState};
 use prusik_types::{RepoDid, Tid, UnixSeconds, Visibility};
 
 use crate::session::{
@@ -20,117 +18,49 @@ impl_from_row!(RepoMaintenanceState {
     retired_packs_next_retry_at,
 });
 
-/// Loads the persisted per-repository maintenance scheduling and retry state,
-/// returning [`RepoMaintenanceState::default`] when no row has been written.
-pub fn get_maintenance_state<S: SqlSession + ?Sized>(
+fn schedule_lfs_due<S: SqlSession + ?Sized>(
     session: &S,
-) -> Result<RepoMaintenanceState, PortError> {
-    Ok(session
-        .fetch_opt::<RepoMaintenanceState>(
-            "SELECT compaction_retry_count, compaction_next_retry_at, \
-                    lfs_unverified_due_at, lfs_unreferenced_due_at, \
-                    retired_packs_retry_count, retired_packs_next_retry_at \
-             FROM repo_maintenance_state WHERE id = 1",
-            &[],
-        )?
-        .unwrap_or_default())
-}
-
-/// Persists the singleton `repo_maintenance_state` row.
-pub fn put_maintenance_state<S: SqlSession + ?Sized>(
-    session: &S,
-    state: &RepoMaintenanceState,
+    col: &str,
+    due_at: UnixSeconds,
 ) -> Result<(), PortError> {
     session.exec(
-        "INSERT OR REPLACE INTO repo_maintenance_state \
-         (id, compaction_retry_count, compaction_next_retry_at, \
-          lfs_unverified_due_at, lfs_unreferenced_due_at, \
-          retired_packs_retry_count, retired_packs_next_retry_at) \
-         VALUES (1, ?, ?, ?, ?, ?, ?)",
-        &[
-            SqlParam::Int(i64::from(state.compaction_retry_count)),
-            SqlParam::from(state.compaction_next_retry_at),
-            SqlParam::from(state.lfs_unverified_due_at),
-            SqlParam::from(state.lfs_unreferenced_due_at),
-            SqlParam::Int(i64::from(state.retired_packs_retry_count)),
-            SqlParam::from(state.retired_packs_next_retry_at),
-        ],
+        &format!(
+            "INSERT INTO repo_maintenance_state (id, {col}) VALUES (1, ?) \
+             ON CONFLICT(id) DO UPDATE SET \
+                 {col} = CASE \
+                     WHEN repo_maintenance_state.{col} IS NULL OR excluded.{col} < repo_maintenance_state.{col} \
+                     THEN excluded.{col} \
+                     ELSE repo_maintenance_state.{col} \
+                 END"
+        ),
+        &[SqlParam::from(due_at)],
     )
 }
 
-/// Schedules an unverified LFS sweep at `due_at`, preserving any earlier
-/// already-scheduled timestamp in
-/// `repo_maintenance_state.lfs_unverified_due_at`.
 pub fn schedule_lfs_unverified_due<S: SqlSession + ?Sized>(
     session: &S,
     due_at: UnixSeconds,
 ) -> Result<(), PortError> {
-    session.exec(
-        "INSERT INTO repo_maintenance_state (id, lfs_unverified_due_at) VALUES (1, ?) \
-         ON CONFLICT(id) DO UPDATE SET \
-             lfs_unverified_due_at = CASE \
-                 WHEN repo_maintenance_state.lfs_unverified_due_at IS NULL \
-                     OR excluded.lfs_unverified_due_at < repo_maintenance_state.lfs_unverified_due_at \
-                 THEN excluded.lfs_unverified_due_at \
-                 ELSE repo_maintenance_state.lfs_unverified_due_at \
-             END",
-        &[SqlParam::from(due_at)],
-    )
+    schedule_lfs_due(session, "lfs_unverified_due_at", due_at)
 }
 
-/// Schedules an unreferenced LFS GC sweep at `due_at`, preserving any earlier
-/// already-scheduled timestamp in
-/// `repo_maintenance_state.lfs_unreferenced_due_at`.
 pub fn schedule_lfs_unreferenced_due<S: SqlSession + ?Sized>(
     session: &S,
     due_at: UnixSeconds,
 ) -> Result<(), PortError> {
-    session.exec(
-        "INSERT INTO repo_maintenance_state (id, lfs_unreferenced_due_at) VALUES (1, ?) \
-         ON CONFLICT(id) DO UPDATE SET \
-             lfs_unreferenced_due_at = CASE \
-                 WHEN repo_maintenance_state.lfs_unreferenced_due_at IS NULL \
-                     OR excluded.lfs_unreferenced_due_at < repo_maintenance_state.lfs_unreferenced_due_at \
-                 THEN excluded.lfs_unreferenced_due_at \
-                 ELSE repo_maintenance_state.lfs_unreferenced_due_at \
-             END",
-        &[SqlParam::from(due_at)],
-    )
+    schedule_lfs_due(session, "lfs_unreferenced_due_at", due_at)
 }
 
-struct NextMaintenanceDueRow {
-    outbox_due: Option<UnixSeconds>,
-    compaction_due: Option<UnixSeconds>,
-    retiring_due: Option<UnixSeconds>,
-    pull_mirror_due: Option<UnixSeconds>,
-    compaction_retry_due: Option<UnixSeconds>,
-    lfs_unverified_due: Option<UnixSeconds>,
-    lfs_unreferenced_due: Option<UnixSeconds>,
-    retired_packs_retry_due: Option<UnixSeconds>,
-}
-
-impl_from_row!(NextMaintenanceDueRow {
-    outbox_due,
-    compaction_due,
-    retiring_due,
-    pull_mirror_due,
-    compaction_retry_due,
-    lfs_unverified_due,
-    lfs_unreferenced_due,
-    retired_packs_retry_due,
-});
-
-/// Computes the earliest pending Unix timestamp across undelivered public
-/// outbox retries, scheduled compaction, retiring packs, scheduled pull
-/// mirrors, and persisted maintenance retry/LFS timers, or `None` when idle.
+/// Computes the earliest pending Unix timestamp across outbox retries,
+/// scheduled compaction, retiring packs, pull mirrors, and maintenance timers.
 ///
 /// Uses a single `SELECT` with scalar subqueries and a `LEFT JOIN` (zero
-/// `UNION ALL` terms) to stay within Cloudflare Durable Object SQLite's
+/// `UNION ALL` terms) to stay within Cloudflare DO SQLite's
 /// `SQLITE_LIMIT_COMPOUND_SELECT = 5` cap.
 pub fn next_maintenance_due_at<S: SqlSession + ?Sized>(
     session: &S,
 ) -> Result<Option<UnixSeconds>, PortError> {
-    let row = session.fetch_one::<NextMaintenanceDueRow>(
+    let rows = session.query(
         "SELECT \
              (SELECT MIN(next_retry_at) FROM outbox WHERE delivered = 0 AND visibility = 'public'), \
              (SELECT scheduled_at FROM compaction_schedule WHERE id = 1), \
@@ -144,23 +74,26 @@ pub fn next_maintenance_due_at<S: SqlSession + ?Sized>(
          LEFT JOIN repo_maintenance_state AS s ON s.id = 1",
         &[],
     )?;
-    Ok([
-        row.outbox_due,
-        row.compaction_due,
-        row.retiring_due,
-        row.pull_mirror_due,
-        row.compaction_retry_due,
-        row.lfs_unverified_due,
-        row.lfs_unreferenced_due,
-        row.retired_packs_retry_due,
-    ]
-    .into_iter()
-    .flatten()
-    .min())
+
+    let Some(row) = rows.first() else {
+        return Err(PortError::Internal(
+            "expected one SQL row, got none".to_owned(),
+        ));
+    };
+
+    let mut min_due: Option<UnixSeconds> = None;
+    for i in 0..row.len() {
+        if let Some(ts) = row.get::<Option<UnixSeconds>>(i)? {
+            min_due = Some(match min_due {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        }
+    }
+
+    Ok(min_due)
 }
 
-/// Fetches up to `limit` undelivered public outbox frames due at or before
-/// `now` in ascending revision order.
 pub fn list_pending_outbox<S: SqlSession + ?Sized>(
     session: &S,
     repo_did: &RepoDid,
@@ -189,59 +122,6 @@ pub fn list_pending_outbox<S: SqlSession + ?Sized>(
         .collect())
 }
 
-/// Records a failed public outbox delivery attempt for `rev`, incrementing
-/// `attempts` and persisting `next_retry_at`.
-pub fn record_outbox_failure<S: SqlSession + ?Sized>(
-    session: &S,
-    rev: Tid,
-    next_retry_at: UnixSeconds,
-) -> Result<(), PortError> {
-    let clamped = next_retry_at
-        .get()
-        .clamp(MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT);
-    session.exec(
-        "UPDATE outbox SET attempts = attempts + 1, next_retry_at = ? \
-         WHERE rev = ? AND delivered = 0 AND visibility = 'public'",
-        &[SqlParam::Int(clamped), SqlParam::Text(rev.as_str())],
-    )
-}
-
-/// Atomically consumes a due compaction schedule row (`scheduled_at <= now`),
-/// returning `true` if compaction is due.
-pub fn take_due_compaction<S: SqlSession + ?Sized>(
-    session: &S,
-    now: UnixSeconds,
-) -> Result<bool, PortError> {
-    let taken = session.fetch_opt::<i64>(
-        "DELETE FROM compaction_schedule WHERE id = 1 AND scheduled_at <= ? RETURNING 1",
-        &[SqlParam::from(now)],
-    )?;
-    Ok(taken.is_some())
-}
-
-/// Lists packs in `PackState::Retiring` whose `retiring_at <= now`, optionally
-/// capped to `limit` rows.
-pub fn expired_retiring_packs<S: SqlSession + ?Sized>(
-    session: &S,
-    now: UnixSeconds,
-    limit: Option<u32>,
-) -> Result<Vec<PackMeta>, PortError> {
-    let limit_param = match limit {
-        Some(n) => i64::from(n),
-        None => -1,
-    };
-    session.fetch_all(
-        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at, clean \
-         FROM git_packs \
-         WHERE state = 'retiring' AND retiring_at IS NOT NULL AND retiring_at <= ? \
-         ORDER BY retiring_at ASC, pack_id ASC LIMIT ?",
-        &[SqlParam::from(now), SqlParam::Int(limit_param)],
-    )
-}
-
-/// Permanently deletes retired pack rows (and any lingering `git_objects` rows
-/// pointing at them) inside a single transaction, returning the number of pack
-/// rows deleted.
 pub fn delete_retired_packs<S: SqlSession + ?Sized>(
     session: &S,
     pack_ids: &[String],
@@ -249,6 +129,7 @@ pub fn delete_retired_packs<S: SqlSession + ?Sized>(
     if pack_ids.is_empty() {
         return Ok(0);
     }
+
     let pack_ids_json = encode_json_array(pack_ids, "pack_id batch")?;
 
     session.transaction(|tx| {
@@ -258,6 +139,7 @@ pub fn delete_retired_packs<S: SqlSession + ?Sized>(
              RETURNING pack_id",
             &[SqlParam::Text(&pack_ids_json)],
         )?;
+
         if !deleted_ids.is_empty() {
             let deleted_json = encode_json_array(&deleted_ids, "deleted pack_ids")?;
             tx.exec(
@@ -265,12 +147,11 @@ pub fn delete_retired_packs<S: SqlSession + ?Sized>(
                 &[SqlParam::Text(&deleted_json)],
             )?;
         }
+
         Ok(deleted_ids.len() as u64)
     })
 }
 
-/// Pushes `retiring_at` forward to `new_retiring_at` for the specified
-/// retiring packs after a transient object-store deletion failure.
 pub fn defer_retiring_packs<S: SqlSession + ?Sized>(
     session: &S,
     pack_ids: &[String],
@@ -279,10 +160,12 @@ pub fn defer_retiring_packs<S: SqlSession + ?Sized>(
     if pack_ids.is_empty() {
         return Ok(());
     }
+
     let pack_ids_json = encode_json_array(pack_ids, "pack_id batch")?;
     let clamped = new_retiring_at
         .get()
         .clamp(MIN_PORTABLE_SQL_INT, MAX_PORTABLE_SQL_INT);
+
     session.exec(
         "UPDATE git_packs SET retiring_at = ? \
          WHERE pack_id IN (SELECT value FROM json_each(?)) AND state = 'retiring'",

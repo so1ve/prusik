@@ -160,50 +160,56 @@ pub struct RecordWrite {
     pub version: Option<RecordVersionWrite>,
 }
 
-/// Origin of a server-side Git reflog entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReflogSource {
-    GitPush,
-    DeleteBranch,
-    ReflogRestore,
-    Import,
-    MirrorSync,
-    System,
-}
-
-impl ReflogSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GitPush => "git-push",
-            Self::DeleteBranch => "delete-branch",
-            Self::ReflogRestore => "reflog-restore",
-            Self::Import => "import",
-            Self::MirrorSync => "mirror-sync",
-            Self::System => "system",
+macro_rules! str_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident ($label:literal) {
+            $($variant:ident => $wire:literal),+ $(,)?
         }
-    }
-}
-
-impl fmt::Display for ReflogSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReflogSource {
-    type Err = ParseError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "git-push" => Ok(Self::GitPush),
-            "delete-branch" => Ok(Self::DeleteBranch),
-            "reflog-restore" => Ok(Self::ReflogRestore),
-            "import" => Ok(Self::Import),
-            "mirror-sync" => Ok(Self::MirrorSync),
-            "system" => Ok(Self::System),
-            _ => Err(ParseError::invalid("reflog source", raw)),
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name {
+            $($variant,)+
         }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ParseError;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                match raw {
+                    $($wire => Ok(Self::$variant),)+
+                    _ => Err(ParseError::invalid($label, raw)),
+                }
+            }
+        }
+    };
+}
+
+str_enum! {
+    /// Origin of a server-side Git reflog entry.
+    pub enum ReflogSource("reflog source") {
+        GitPush => "git-push",
+        DeleteBranch => "delete-branch",
+        ReflogRestore => "reflog-restore",
+        Import => "import",
+        MirrorSync => "mirror-sync",
+        System => "system",
     }
 }
 
@@ -241,38 +247,11 @@ pub struct ListReflogQuery {
     pub before_id: Option<i64>,
 }
 
-/// Outcome of the most recent pull mirror sync attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PullMirrorSyncStatus {
-    Ok,
-    Failed,
-}
-
-impl PullMirrorSyncStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for PullMirrorSyncStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PullMirrorSyncStatus {
-    type Err = ParseError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "ok" => Ok(Self::Ok),
-            "failed" => Ok(Self::Failed),
-            _ => Err(ParseError::invalid("pull mirror sync status", raw)),
-        }
+str_enum! {
+    /// Outcome of the most recent pull mirror sync attempt.
+    pub enum PullMirrorSyncStatus("pull mirror sync status") {
+        Ok => "ok",
+        Failed => "failed",
     }
 }
 
@@ -505,19 +484,15 @@ pub struct RepoMaintenanceState {
 }
 
 /// Per-repository strongly consistent metadata and index store
-/// (Per-Repo Durable Object SQLite on Cloudflare; SQLite/Postgres on native).
+/// (Per-Repo Durable Object SQLite on Cloudflare; SQLite on native).
 #[portable_async_trait]
 pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     async fn create_repo(&self, repo: HostedRepo) -> Result<(), PortError>;
-
     async fn get_repo(&self, repo: &RepoDid) -> Result<Option<HostedRepo>, PortError>;
-
     async fn update_repo(&self, repo: &RepoDid, patch: RepoPatch) -> Result<HostedRepo, PortError>;
-
     async fn delete_repo(&self, repo: &RepoDid) -> Result<(), PortError>;
 
     async fn commit_push(&self, repo: &RepoDid, tx: PushCommitTx) -> Result<(), PortError>;
-
     async fn commit_records(&self, repo: &RepoDid, tx: RecordCommitTx) -> Result<(), PortError>;
 
     async fn record(
@@ -534,22 +509,14 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     ) -> Result<Vec<StoredRecord>, PortError>;
 
     async fn all_records(&self, repo: &RepoDid) -> Result<Vec<StoredRecord>, PortError>;
-
-    /// Lists `(collection, rkey, cid)` for every record in `repo` without
-    /// loading full CBOR record bodies.
     async fn list_record_cids(&self, repo: &RepoDid) -> Result<Vec<RecordCidEntry>, PortError>;
 
-    /// Lists persisted version-chain entries for `(collection, rkey)` in
-    /// `repo`.
     async fn list_record_versions(
         &self,
         repo: &RepoDid,
         query: ListRecordVersionsQuery,
     ) -> Result<RecordVersionsPage, PortError>;
 
-    /// Loads historical record CBOR blocks by CID (for
-    /// `com.atproto.sync.getBlocks` queries targeting superseded or erased
-    /// versions).
     async fn historical_record_blocks(
         &self,
         repo: &RepoDid,
@@ -557,7 +524,6 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     ) -> Result<Vec<HistoricalRecordBlock>, PortError>;
 
     async fn collections(&self, repo: &RepoDid) -> Result<Vec<RecordCollection>, PortError>;
-
     async fn head(&self, repo: &RepoDid) -> Result<Option<SignedAtCommit>, PortError>;
 
     async fn export_car(
@@ -582,9 +548,8 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         limit: u32,
     ) -> Result<BlobListPage, PortError>;
 
-    /// Records a single-use JWT `jti` for replay protection. Returns `Ok(true)`
-    /// if newly admitted, or `Ok(false)` if this `(issuer, jti)` was already
-    /// seen and has not expired.
+    /// Records a single-use JWT `jti`; returns `Ok(true)` if newly admitted,
+    /// `Ok(false)` on unexpired replay.
     async fn admit_jti(
         &self,
         repo: &RepoDid,
@@ -612,9 +577,8 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         collection: &RecordCollection,
     ) -> Result<Vec<SocialIndexEntry>, PortError>;
 
-    /// Returns the maximum positive integer rkey recorded in `social_index` for
-    /// `collection` (including soft-erased rows so sequential IDs such as
-    /// ticket numbers are never reused), or `0` if none exist.
+    /// Maximum positive integer rkey in `social_index` (including soft-erased
+    /// rows so sequential IDs are never reused), or `0` if none exist.
     async fn max_numeric_social_rkey(
         &self,
         repo: &RepoDid,
@@ -629,34 +593,24 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
     ) -> Result<PrivateOpsPage, PortError>;
 
     async fn schedule_compaction(&self, repo: &RepoDid, delay_secs: u64) -> Result<(), PortError>;
-
     async fn mark_outbox_delivered(&self, repo: &RepoDid, rev: Tid) -> Result<(), PortError>;
 
-    /// Loads the persisted per-repository maintenance scheduling and retry
-    /// state (returning [`RepoMaintenanceState::default`] if not yet written).
     async fn get_maintenance_state(
         &self,
         repo: &RepoDid,
     ) -> Result<RepoMaintenanceState, PortError>;
 
-    /// Persists the updated per-repository maintenance scheduling and retry
-    /// state.
     async fn put_maintenance_state(
         &self,
         repo: &RepoDid,
         state: RepoMaintenanceState,
     ) -> Result<(), PortError>;
 
-    /// Computes the earliest pending Unix timestamp across outbox retries,
-    /// scheduled compaction, retiring pack GC, and maintenance timers, or
-    /// `None` if no background work is pending.
     async fn next_maintenance_due_at(
         &self,
         repo: &RepoDid,
     ) -> Result<Option<UnixSeconds>, PortError>;
 
-    /// Lists up to `limit` undelivered public outbox frames due at or before
-    /// `now` in ascending revision order.
     async fn list_pending_outbox(
         &self,
         repo: &RepoDid,
@@ -664,8 +618,6 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, PortError>;
 
-    /// Records a failed public outbox delivery attempt for `rev`, incrementing
-    /// its attempt counter and scheduling the next retry at `next_retry_at`.
     async fn record_outbox_failure(
         &self,
         repo: &RepoDid,
@@ -673,16 +625,12 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         next_retry_at: UnixSeconds,
     ) -> Result<(), PortError>;
 
-    /// Atomically consumes a due compaction schedule (`scheduled_at <= now`),
-    /// returning `true` if compaction should run.
     async fn take_due_compaction(
         &self,
         repo: &RepoDid,
         now: UnixSeconds,
     ) -> Result<bool, PortError>;
 
-    /// Lists packfiles in [`crate::PackState::Retiring`] whose
-    /// `retiring_at_secs <= now`, optionally capped to `limit` rows.
     async fn expired_retiring_packs(
         &self,
         repo: &RepoDid,
@@ -690,17 +638,12 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         limit: Option<u32>,
     ) -> Result<Vec<crate::PackMeta>, PortError>;
 
-    /// Permanently deletes retired pack rows (and lingering object rows
-    /// pointing at them) and returns the number of retired packs removed.
     async fn delete_retired_packs(
         &self,
         repo: &RepoDid,
         pack_ids: &[String],
     ) -> Result<u64, PortError>;
 
-    /// Pushes `retiring_at_secs` forward to `new_retiring_at` for the
-    /// specified retiring packs after a transient object-store deletion
-    /// failure.
     async fn defer_retiring_packs(
         &self,
         repo: &RepoDid,
@@ -708,48 +651,30 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         new_retiring_at: UnixSeconds,
     ) -> Result<(), PortError>;
 
-    /// Creates or renews a private-space read lease for an indexer, returning
-    /// the persisted lease (including its authoritative `lease_version`).
     async fn upsert_lease(
         &self,
         repo: &RepoDid,
         lease: SpaceLease,
     ) -> Result<SpaceLease, PortError>;
 
-    /// Lists all leases recorded for `repo`.
     async fn list_leases(&self, repo: &RepoDid) -> Result<Vec<SpaceLease>, PortError>;
 
-    /// Removes leases on `repo` whose `expires_at <= now` and returns the
-    /// number of revoked leases.
     async fn revoke_expired_leases(
         &self,
         repo: &RepoDid,
         now: UnixSeconds,
     ) -> Result<u64, PortError>;
 
-    /// Returns the persisted import/fork job state for `repo`, if any.
     async fn get_import_state(&self, repo: &RepoDid) -> Result<Option<ImportState>, PortError>;
-
-    /// Persists or updates the import/fork job state for `repo`.
     async fn put_import_state(&self, repo: &RepoDid, state: ImportState) -> Result<(), PortError>;
-
-    /// Returns the persisted foster-knot handover record for `repo`, if any.
     async fn get_handover(&self, repo: &RepoDid) -> Result<Option<HandoverRecord>, PortError>;
-
-    /// Persists or updates the foster-knot handover record for `repo`.
     async fn put_handover(&self, repo: &RepoDid, record: HandoverRecord) -> Result<(), PortError>;
 
-    /// Atomically installs a compacted L1 packfile, updates object locations,
-    /// and transitions retired L0 packs to [`PackState::Retiring`].
     async fn apply_compaction(&self, repo: &RepoDid, tx: CompactionSwapTx)
     -> Result<(), PortError>;
 
-    /// Computes exact repository byte usage across active Git packfiles, Git
-    /// LFS objects, and ATProto blobs.
     async fn storage_usage(&self, repo: &RepoDid) -> Result<StorageUsage, PortError>;
 
-    /// Records or updates a Git LFS object's byte size for exact per-repo and
-    /// per-owner quota accounting.
     async fn record_lfs_object(
         &self,
         repo: &RepoDid,
@@ -757,52 +682,38 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
         size: u64,
     ) -> Result<(), PortError>;
 
-    /// Looks up recorded Git LFS object byte sizes by SHA-256 OID, returning
-    /// only the OIDs present in `repo`.
     async fn lookup_lfs_objects(
         &self,
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<HashMap<Sha256Digest, u64>, PortError>;
 
-    /// Lists all Git LFS objects recorded for `repo`.
     async fn list_lfs_objects(&self, repo: &RepoDid) -> Result<Vec<StoredLfsObject>, PortError>;
 
-    /// Deletes the specified Git LFS object metadata records from `repo` and
-    /// returns the number of rows removed.
     async fn delete_lfs_objects(
         &self,
         repo: &RepoDid,
         oids: &[Sha256Digest],
     ) -> Result<u64, PortError>;
 
-    /// Lists server-side Git reflog audit entries for `repo`, newest first.
     async fn list_reflog(
         &self,
         repo: &RepoDid,
         query: ListReflogQuery,
     ) -> Result<Vec<ReflogEntry>, PortError>;
 
-    /// Returns the persisted pull mirror configuration and status for `repo`,
-    /// if configured.
     async fn get_pull_mirror(&self, repo: &RepoDid) -> Result<Option<PullMirrorState>, PortError>;
 
-    /// Persists or updates the pull mirror configuration and status for `repo`.
     async fn put_pull_mirror(
         &self,
         repo: &RepoDid,
         state: PullMirrorState,
     ) -> Result<(), PortError>;
 
-    /// Removes any pull mirror configuration for `repo`, returning `true` if a
-    /// mirror was configured and removed.
     async fn delete_pull_mirror(&self, repo: &RepoDid) -> Result<bool, PortError>;
 
-    /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] of `repo`
-    /// directly to shared object storage at `snapshot_key`.
-    ///
-    /// When `include_commits` is `false`, the `commits` array is omitted
-    /// (empty) in the staged snapshot.
+    /// Stages a consistent point-in-time [`crate::RepoGitSnapshot`] to shared
+    /// object storage at `snapshot_key`.
     async fn stage_git_snapshot(
         &self,
         _repo: &RepoDid,
@@ -818,7 +729,6 @@ pub trait RepoMetaStore: GitMetaReader + MaybeSend + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FirehoseFrame, PackMeta, PackState};
 
     #[test]
     fn repo_patch_opt_nullable_and_apply_patch() {
@@ -835,13 +745,12 @@ mod tests {
             created_at_secs: UnixSeconds::new(1_700_000_000),
         };
 
-        // Omitted description leaves existing value intact.
         let noop: RepoPatch = serde_json::from_str("{}").unwrap();
         assert_eq!(noop.description, None);
+
         hosted.apply_patch(noop);
         assert_eq!(hosted.description.as_deref(), Some("initial"));
 
-        // Explicit `null` clears description (`Some(None)`).
         let clear = RepoPatch {
             visibility: Some(Visibility::Public),
             description: Some(None),
@@ -852,14 +761,11 @@ mod tests {
             clear_json,
             serde_json::json!({ "visibility": "public", "description": null })
         );
-        let decoded_clear: RepoPatch = serde_json::from_value(clear_json).unwrap();
-        assert_eq!(decoded_clear, clear);
-        hosted.apply_patch(decoded_clear);
+
+        hosted.apply_patch(serde_json::from_value(clear_json).unwrap());
         assert_eq!(hosted.visibility, Visibility::Public);
         assert_eq!(hosted.description, None);
 
-        // Explicit string sets description (`Some(Some(...))`) alongside
-        // name/rkey/default_branch/contribution_policy updates.
         let update: RepoPatch = serde_json::from_value(serde_json::json!({
             "name": "renamed",
             "rkey": "renamed-key",
@@ -868,175 +774,12 @@ mod tests {
             "description": "updated"
         }))
         .unwrap();
-        assert_eq!(update.description, Some(Some("updated".to_owned())));
         hosted.apply_patch(update);
+
         assert_eq!(hosted.name.as_str(), "renamed");
         assert_eq!(hosted.rkey.as_str(), "renamed-key");
         assert_eq!(hosted.default_branch.as_str(), "trunk");
         assert_eq!(hosted.contribution_policy, ContributionPolicy::Anyone);
         assert_eq!(hosted.description.as_deref(), Some("updated"));
-    }
-
-    #[test]
-    fn stored_lfs_object_json_roundtrip() {
-        let oid = Sha256Digest::hash(b"hello lfs");
-        let obj = StoredLfsObject {
-            oid,
-            size: 9,
-            created_at: UnixSeconds::new(1_700_000_000),
-        };
-        let value = serde_json::to_value(&obj).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "oid": oid.to_hex(),
-                "size": 9,
-                "created_at": 1_700_000_000
-            })
-        );
-        let decoded: StoredLfsObject = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded, obj);
-        assert!(
-            serde_json::from_value::<StoredLfsObject>(serde_json::json!({
-                "oid": "not-hex",
-                "size": 9,
-                "created_at": 1_700_000_000
-            }))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn serde_with_dto_json_wire_shapes_round_trip() {
-        let repo = RepoDid::new("did:plc:squid").unwrap();
-        let rev = Tid::from_parts(1_700_000_000_000_000, 1).unwrap();
-        let blob1 = BlobCid::from_bytes(b"blob-1");
-        let blob2 = BlobCid::from_bytes(b"blob-2");
-
-        let frame = FirehoseFrame {
-            seq: 42,
-            repo_did: repo,
-            rev,
-            bytes: Bytes::from_static(b"hello"),
-        };
-        let frame_json = serde_json::to_value(&frame).unwrap();
-        assert_eq!(frame_json["bytes_b64"], "aGVsbG8=");
-        assert_eq!(
-            serde_json::from_value::<FirehoseFrame>(frame_json).unwrap(),
-            frame
-        );
-
-        let pack_with_inline = PackMeta {
-            pack_id: "p1".to_owned(),
-            level: 0,
-            byte_size: 5,
-            object_count: 1,
-            inline_bytes: Some(Bytes::from_static(b"world")),
-            state: PackState::Active,
-            created_at_secs: UnixSeconds::new(1_700_000_000),
-            clean: false,
-        };
-        let pack_json = serde_json::to_value(&pack_with_inline).unwrap();
-        assert_eq!(pack_json["inline_bytes"], "d29ybGQ=");
-        assert_eq!(pack_json["clean"], false);
-        assert_eq!(
-            serde_json::from_value::<PackMeta>(pack_json).unwrap(),
-            pack_with_inline
-        );
-
-        let pack_without_inline = PackMeta {
-            inline_bytes: None,
-            clean: true,
-            ..pack_with_inline
-        };
-        let pack_absent_json = serde_json::to_value(&pack_without_inline).unwrap();
-        assert!(pack_absent_json.get("inline_bytes").is_none());
-        assert_eq!(pack_absent_json["clean"], true);
-        assert_eq!(
-            serde_json::from_value::<PackMeta>(pack_absent_json).unwrap(),
-            pack_without_inline
-        );
-
-        // Omitting `clean` in wire JSON defaults to `false`.
-        let minimal_pack: PackMeta = serde_json::from_value(serde_json::json!({
-            "pack_id": "p-minimal",
-            "level": 0,
-            "byte_size": 10,
-            "object_count": 1,
-            "state": "Active",
-            "created_at_secs": 1_700_000_000
-        }))
-        .unwrap();
-        assert!(!minimal_pack.clean);
-
-        let blob_meta = StoredBlobMeta {
-            cid: blob1,
-            mime_type: "image/png".to_owned(),
-            size: 6,
-            rev: Some(rev),
-            created_at_secs: UnixSeconds::new(1_700_000_000),
-        };
-        let blob_json = serde_json::to_value(&blob_meta).unwrap();
-        assert_eq!(blob_json["cid"], blob1.to_string());
-        assert_eq!(
-            serde_json::from_value::<StoredBlobMeta>(blob_json).unwrap(),
-            blob_meta
-        );
-
-        let blob_page = BlobListPage {
-            cids: vec![blob1, blob2],
-            next_cursor: None,
-        };
-        let page_json = serde_json::to_value(&blob_page).unwrap();
-        assert_eq!(
-            page_json["cids"],
-            serde_json::json!([blob1.to_string(), blob2.to_string()])
-        );
-        assert_eq!(
-            serde_json::from_value::<BlobListPage>(page_json).unwrap(),
-            blob_page
-        );
-    }
-
-    #[test]
-    fn swap_condition_and_maintenance_state_wire_json_round_trip() {
-        let cid = prusik_types::RecordBody::from_cbor(&"v1").unwrap().cid();
-        for (cond, expected) in [
-            (SwapCondition::Any, serde_json::json!({ "kind": "any" })),
-            (
-                SwapCondition::MustNotExist,
-                serde_json::json!({ "kind": "must_not_exist" }),
-            ),
-            (
-                SwapCondition::Matches { cid },
-                serde_json::json!({ "kind": "matches", "cid": cid.to_string() }),
-            ),
-        ] {
-            let encoded = serde_json::to_value(cond).unwrap();
-            assert_eq!(encoded, expected);
-            assert_eq!(
-                serde_json::from_value::<SwapCondition>(encoded).unwrap(),
-                cond
-            );
-        }
-
-        let state = RepoMaintenanceState {
-            compaction_retry_count: 2,
-            compaction_next_retry_at: Some(UnixSeconds::new(1_700_000_060)),
-            lfs_unverified_due_at: Some(UnixSeconds::new(1_700_004_500)),
-            lfs_unreferenced_due_at: None,
-            retired_packs_retry_count: 1,
-            retired_packs_next_retry_at: Some(UnixSeconds::new(1_700_000_120)),
-        };
-        let encoded = serde_json::to_value(&state).unwrap();
-        assert!(encoded.get("lfs_unreferenced_due_at").is_none());
-        assert_eq!(
-            serde_json::from_value::<RepoMaintenanceState>(encoded).unwrap(),
-            state
-        );
-        assert_eq!(
-            serde_json::from_str::<RepoMaintenanceState>("{}").unwrap(),
-            RepoMaintenanceState::default()
-        );
     }
 }

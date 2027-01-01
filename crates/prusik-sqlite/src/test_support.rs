@@ -1,15 +1,7 @@
-//! In-memory `rusqlite` implementation of [`SqlSession`] for `prusik-sqlite`
-//! unit tests.
-//!
-//! Delegates SQL execution, parameter validation, and panic-safe transactions
-//! to [`crate::rusqlite_session`] and round-trips every query result through
-//! [`crate::codec::encode_rows`] / [`crate::codec::decode_rows`] so every test
-//! simultaneously validates the binary wire codec.
+//! In-memory `rusqlite` [`SqlSession`] for `prusik-sqlite` unit tests,
+//! round-tripping every query result through the binary wire codec.
 
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 
 use prusik_ports::{HostedRepo, PortError};
 use prusik_types::{
@@ -19,11 +11,9 @@ use prusik_types::{
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 
+use super::{RusqliteSession as BaseSession, open_sqlite, transaction_conn};
 use crate::codec::{decode_rows, encode_rows};
 use crate::rpc_util::RpcEnvelope;
-use crate::rusqlite_session::{
-    exec_batch_conn, exec_conn, open_sqlite, query_conn, transaction_conn,
-};
 use crate::session::{SqlParam, SqlRow, SqlSession};
 
 pub struct RusqliteSession {
@@ -33,9 +23,8 @@ pub struct RusqliteSession {
 
 impl RusqliteSession {
     pub fn in_memory(foreign_keys: bool) -> Self {
-        let conn = open_sqlite(None, &[], foreign_keys, UnixSeconds::new(0)).unwrap();
         Self {
-            conn,
+            conn: open_sqlite(None, &[], foreign_keys, UnixSeconds::new(0)).unwrap(),
             tx_depth: Cell::new(0),
         }
     }
@@ -47,18 +36,16 @@ impl RusqliteSession {
 
 impl SqlSession for RusqliteSession {
     fn exec(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), PortError> {
-        exec_conn(&self.conn, sql, params)
+        BaseSession::new(&self.conn).exec(sql, params)
     }
 
     fn query(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<SqlRow>, PortError> {
-        let out = query_conn(&self.conn, sql, params)?;
-        // Exercise binary wire codec on every query result in tests.
-        let wire = encode_rows(&out);
-        decode_rows(&wire)
+        let out = BaseSession::new(&self.conn).query(sql, params)?;
+        decode_rows(&encode_rows(&out))
     }
 
     fn exec_batch(&self, sql: &str) -> Result<(), PortError> {
-        exec_batch_conn(&self.conn, sql)
+        BaseSession::new(&self.conn).exec_batch(sql)
     }
 
     fn transaction<T>(
@@ -72,16 +59,17 @@ impl SqlSession for RusqliteSession {
 pub fn decode_ok<T: DeserializeOwned>(envelope_json: &str) -> T {
     match serde_json::from_str::<RpcEnvelope<T>>(envelope_json) {
         Ok(RpcEnvelope::Ok(val)) => val,
-        Ok(RpcEnvelope::Err(err)) => panic!("expected Ok envelope, got Err({err:?})"),
-        Err(err) => panic!("failed to parse envelope {envelope_json}: {err}"),
+        Ok(RpcEnvelope::Err(err)) => {
+            panic!("expected Ok envelope, got Err({err}) ({envelope_json})")
+        }
+        Err(err) => panic!("failed to decode Ok envelope: {err} ({envelope_json})"),
     }
 }
 
 pub fn decode_err(envelope_json: &str) -> PortError {
     match serde_json::from_str::<RpcEnvelope<serde_json::Value>>(envelope_json) {
         Ok(RpcEnvelope::Err(err)) => err,
-        Ok(RpcEnvelope::Ok(val)) => panic!("expected Err envelope, got Ok({val})"),
-        Err(err) => panic!("failed to parse envelope {envelope_json}: {err}"),
+        other => panic!("expected Err envelope, got {other:?} ({envelope_json})"),
     }
 }
 
@@ -101,15 +89,5 @@ pub fn sample_repo(did: &str, owner: &str, rkey: &str, name: &str) -> HostedRepo
 }
 
 pub fn sha1_oid(prefix: u8, n: u32) -> Oid {
-    let hex = format!("{prefix:02x}{n:038x}");
-    Oid::from_hex(&hex).unwrap()
-}
-
-pub fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => panic!("test future unexpectedly returned Poll::Pending"),
-    }
+    Oid::from_hex(&format!("{prefix:02x}{n:038x}")).unwrap()
 }

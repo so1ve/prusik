@@ -9,13 +9,12 @@ use prusik_ports::{
     StoredBlobMeta, StoredRecord, SwapCondition,
 };
 use prusik_types::{
-    AccountDid, BlobCid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid, UnixSeconds,
-    Visibility,
+    AccountDid, BlobCid, RecordCid, RecordRkey, RepoDid, Tid, UnixSeconds, Visibility,
 };
 
 use super::schema;
 use crate::session::{
-    FromRow, JtiTable, RowCursor, SqlExt, SqlParam, SqlRow, SqlSession, admit_jti_in_table,
+    FromRow, JtiTable, RowCursor, SqlExt, SqlParam, SqlSession, admit_jti_in_table,
     encode_json_array, impl_from_row, paginate_page, sat_i64,
 };
 
@@ -50,16 +49,13 @@ impl_from_row!(PrivateOp {
     created_at_secs,
 });
 
+impl_from_row!(CommitHead { cid, rev, data_cid });
+
 impl FromRow for SignedAtCommit {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        let mut cur = RowCursor::new(row);
+    fn from_cursor(cur: &mut RowCursor<'_>) -> Result<Self, PortError> {
         Ok(Self {
-            head: CommitHead {
-                cid: cur.next()?,
-                rev: cur.next()?,
-                data_cid: cur.next()?,
-            },
-            commit_bytes: cur.next()?,
+            head: cur.next_row()?,
+            commit_bytes: cur.col()?,
         })
     }
 }
@@ -81,6 +77,7 @@ fn verify_swap_condition(
             }),
             None => Ok(()),
         },
+
         SwapCondition::Matches { cid: expected } => match current_cid {
             None => Err(PortError::NotFound(format!(
                 "record at://{repo}/{col}/{rkey} not found"
@@ -121,8 +118,10 @@ pub fn apply_record_writes<S: SqlSession + ?Sized>(
                         SqlParam::Blob(body.as_ref()),
                     ],
                 )?;
+
                 (Some(cid_str), Some(body.as_ref()))
             }
+
             RecordWriteKind::Delete => {
                 session.exec(
                     "DELETE FROM at_records WHERE collection = ? AND rkey = ?",
@@ -172,6 +171,7 @@ pub fn upsert_at_commit<S: SqlSession + ?Sized>(
 ) -> Result<(), PortError> {
     let cid = commit.head.cid.to_string();
     let data_cid = commit.head.data_cid.to_string();
+
     session.exec(
         "INSERT OR REPLACE INTO at_commit (id, cid, rev, data_cid, body) VALUES (1, ?, ?, ?, ?)",
         &[
@@ -180,20 +180,6 @@ pub fn upsert_at_commit<S: SqlSession + ?Sized>(
             SqlParam::Text(&data_cid),
             SqlParam::Blob(commit.commit_bytes.as_ref()),
         ],
-    )
-}
-
-fn prune_private_outbox<S: SqlSession + ?Sized>(session: &S) -> Result<(), PortError> {
-    let Some(cutoff_rev) = session.fetch_opt::<String>(
-        "SELECT rev FROM outbox WHERE visibility = 'private' ORDER BY rev DESC LIMIT 1 OFFSET ?",
-        &[SqlParam::Int(EXPORT_FRAME_WINDOW as i64)],
-    )?
-    else {
-        return Ok(());
-    };
-    session.exec(
-        "DELETE FROM outbox WHERE visibility = 'private' AND rev <= ?",
-        &[SqlParam::Text(&cutoff_rev)],
     )
 }
 
@@ -215,9 +201,19 @@ pub fn insert_outbox<S: SqlSession + ?Sized>(
             SqlParam::from(now),
         ],
     )?;
-    if entry.visibility == Visibility::Private {
-        prune_private_outbox(session)?;
+
+    if entry.visibility == Visibility::Private
+        && let Some(cutoff_rev) = session.fetch_opt::<String>(
+            "SELECT rev FROM outbox WHERE visibility = 'private' ORDER BY rev DESC LIMIT 1 OFFSET ?",
+            &[SqlParam::Int(EXPORT_FRAME_WINDOW as i64)],
+        )?
+    {
+        session.exec(
+            "DELETE FROM outbox WHERE visibility = 'private' AND rev <= ?",
+            &[SqlParam::Text(&cutoff_rev)],
+        )?;
     }
+
     Ok(())
 }
 
@@ -233,28 +229,9 @@ pub fn commit_records<S: SqlSession + ?Sized>(
         if let Some(outbox) = &tx_req.outbox {
             insert_outbox(tx, outbox, now)?;
         }
+
         Ok(())
     })
-}
-
-pub fn record<S: SqlSession + ?Sized>(
-    session: &S,
-    collection: RecordCollection,
-    rkey: RecordRkey,
-) -> Result<Option<StoredRecord>, PortError> {
-    let row = session.fetch_opt::<(RecordCid, Bytes)>(
-        "SELECT cid, body FROM at_records WHERE collection = ? AND rkey = ?",
-        &[
-            SqlParam::Text(collection.as_str()),
-            SqlParam::Text(rkey.as_str()),
-        ],
-    )?;
-    Ok(row.map(|(cid, body)| StoredRecord {
-        collection,
-        rkey,
-        cid,
-        body,
-    }))
 }
 
 pub fn list_records<S: SqlSession + ?Sized>(
@@ -268,6 +245,7 @@ pub fn list_records<S: SqlSession + ?Sized>(
         "SELECT rkey, cid, body FROM at_records \
          WHERE collection = ? AND (? IS NULL OR rkey < ?) ORDER BY rkey DESC LIMIT ?"
     };
+
     let cursor = SqlParam::from(query.cursor.as_deref());
     let rows = session.fetch_all::<(RecordRkey, RecordCid, Bytes)>(
         sql,
@@ -302,6 +280,7 @@ pub fn list_record_versions<S: SqlSession + ?Sized>(
         ],
     )?;
     let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
+
     if total == 0 || query.offset >= total || query.limit == 0 {
         return Ok(RecordVersionsPage {
             total,
@@ -309,15 +288,12 @@ pub fn list_record_versions<S: SqlSession + ?Sized>(
         });
     }
 
-    let sql = if query.newest_first {
-        "SELECT cid, change_id, editor, created_at FROM record_versions \
-         WHERE collection = ? AND rkey = ? ORDER BY id DESC LIMIT ? OFFSET ?"
-    } else {
-        "SELECT cid, change_id, editor, created_at FROM record_versions \
-         WHERE collection = ? AND rkey = ? ORDER BY id ASC LIMIT ? OFFSET ?"
-    };
+    let order = if query.newest_first { "DESC" } else { "ASC" };
     let versions = session.fetch_all::<RecordVersionEntry>(
-        sql,
+        &format!(
+            "SELECT cid, change_id, editor, created_at FROM record_versions \
+             WHERE collection = ? AND rkey = ? ORDER BY id {order} LIMIT ? OFFSET ?"
+        ),
         &[
             SqlParam::Text(query.collection.as_str()),
             SqlParam::Text(query.rkey.as_str()),
@@ -336,7 +312,9 @@ pub fn historical_record_blocks<S: SqlSession + ?Sized>(
     if cids.is_empty() {
         return Ok(Vec::new());
     }
+
     let cids_json = encode_json_array(cids, "record cid batch")?;
+
     session.fetch_all(
         "SELECT cid, body FROM record_versions \
          WHERE cid IN (SELECT value FROM json_each(?)) \
@@ -355,24 +333,6 @@ pub fn load_all_records<S: SqlSession + ?Sized>(
     )
 }
 
-pub fn list_record_cids<S: SqlSession + ?Sized>(
-    session: &S,
-) -> Result<Vec<RecordCidEntry>, PortError> {
-    session.fetch_all(
-        "SELECT collection, rkey, cid FROM at_records ORDER BY collection ASC, rkey ASC",
-        &[],
-    )
-}
-
-pub fn collections<S: SqlSession + ?Sized>(
-    session: &S,
-) -> Result<Vec<RecordCollection>, PortError> {
-    session.fetch_all(
-        "SELECT DISTINCT collection FROM at_records ORDER BY collection ASC",
-        &[],
-    )
-}
-
 pub fn load_head<S: SqlSession + ?Sized>(session: &S) -> Result<Option<SignedAtCommit>, PortError> {
     session.fetch_opt(
         "SELECT cid, rev, data_cid, body FROM at_commit WHERE id = 1",
@@ -380,8 +340,6 @@ pub fn load_head<S: SqlSession + ?Sized>(session: &S) -> Result<Option<SignedAtC
     )
 }
 
-/// Builds a repository CAR v1 export directly via
-/// [`prusik_atproto::repo::export_repo_car`].
 pub fn export_car<S: SqlSession + ?Sized>(
     session: &S,
     path_filter: Option<&str>,
@@ -389,7 +347,9 @@ pub fn export_car<S: SqlSession + ?Sized>(
     let Some(commit) = load_head(session)? else {
         return Ok(None);
     };
+
     let records = load_all_records(session)?;
+
     let car_bytes = prusik_atproto::repo::export_repo_car(
         commit.head.cid.cid(),
         &commit.commit_bytes,
@@ -406,6 +366,7 @@ pub fn register_blob<S: SqlSession + ?Sized>(
     blob: &StoredBlobMeta,
 ) -> Result<(), PortError> {
     let cid_str = blob.cid.to_string();
+
     session.exec(
         "INSERT OR REPLACE INTO blobs (cid, mime_type, size, rev, created_at) VALUES (?, ?, ?, ?, ?)",
         &[
@@ -418,26 +379,6 @@ pub fn register_blob<S: SqlSession + ?Sized>(
     )
 }
 
-pub fn get_blob_meta<S: SqlSession + ?Sized>(
-    session: &S,
-    cid: BlobCid,
-) -> Result<Option<StoredBlobMeta>, PortError> {
-    let cid_str = cid.to_string();
-    let row = session.fetch_opt::<(String, u64, Option<Tid>, UnixSeconds)>(
-        "SELECT mime_type, size, rev, created_at FROM blobs WHERE cid = ?",
-        &[SqlParam::Text(&cid_str)],
-    )?;
-    Ok(
-        row.map(|(mime_type, size, rev, created_at_secs)| StoredBlobMeta {
-            cid,
-            mime_type,
-            size,
-            rev,
-            created_at_secs,
-        }),
-    )
-}
-
 pub fn list_blobs<S: SqlSession + ?Sized>(
     session: &S,
     since: Option<Tid>,
@@ -447,6 +388,7 @@ pub fn list_blobs<S: SqlSession + ?Sized>(
     let limit_usize = limit.max(1) as usize;
     let since_param = SqlParam::from(since.as_ref().map(Tid::as_str));
     let cursor_param = SqlParam::from(cursor);
+
     let rows = session.fetch_all::<BlobCid>(
         "SELECT cid FROM blobs \
          WHERE (? IS NULL OR (rev IS NOT NULL AND rev > ?)) \
@@ -460,6 +402,7 @@ pub fn list_blobs<S: SqlSession + ?Sized>(
             SqlParam::Int(i64::from(limit.max(1)) + 1),
         ],
     )?;
+
     let (cids, next_cursor) = paginate_page(rows, limit_usize, ToString::to_string);
 
     Ok(BlobListPage { cids, next_cursor })
@@ -485,6 +428,7 @@ pub fn list_private_ops<S: SqlSession + ?Sized>(
 ) -> Result<PrivateOpsPage, PortError> {
     let limit_usize = limit.max(1) as usize;
     let since_param = SqlParam::from(since.as_ref().map(Tid::as_str));
+
     let rows = session.fetch_all::<PrivateOp>(
         "SELECT rev, frame, created_at FROM outbox \
          WHERE visibility = 'private' AND (? IS NULL OR rev > ?) \
@@ -495,17 +439,8 @@ pub fn list_private_ops<S: SqlSession + ?Sized>(
             SqlParam::Int(i64::from(limit.max(1)) + 1),
         ],
     )?;
+
     let (ops, next_cursor) = paginate_page(rows, limit_usize, |op| op.rev);
 
     Ok(PrivateOpsPage { ops, next_cursor })
-}
-
-pub fn mark_outbox_delivered<S: SqlSession + ?Sized>(
-    session: &S,
-    rev: Tid,
-) -> Result<(), PortError> {
-    session.exec(
-        "DELETE FROM outbox WHERE rev = ? AND visibility = 'public'",
-        &[SqlParam::Text(rev.as_str())],
-    )
 }

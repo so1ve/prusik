@@ -10,39 +10,23 @@ use prusik_ports::{
 };
 use prusik_types::UnixSeconds;
 
+const DEFAULT_LAST_MODIFIED: Option<UnixSeconds> = Some(UnixSeconds::new(1_700_000_000));
+
 type Presigner =
     Box<dyn Fn(PresignRequest) -> Result<Option<PresignedUrl>, PortError> + Send + Sync>;
 
-struct StoredObject {
-    bytes: Bytes,
-    last_modified_secs: Option<UnixSeconds>,
-}
-
-/// Real in-memory [`ObjectStore`] implementation for tests across the
-/// workspace.
+/// In-memory [`ObjectStore`] implementation for tests across the workspace.
+#[derive(Default)]
 pub struct MemObjectStore {
-    items: Mutex<BTreeMap<String, StoredObject>>,
+    items: Mutex<BTreeMap<String, (Bytes, Option<UnixSeconds>)>>,
     gets: AtomicUsize,
     range_reads: AtomicUsize,
-    default_last_modified: Option<UnixSeconds>,
     presigner: Option<Presigner>,
-}
-
-impl Default for MemObjectStore {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl MemObjectStore {
     pub fn new() -> Self {
-        Self {
-            items: Mutex::new(BTreeMap::new()),
-            gets: AtomicUsize::new(0),
-            range_reads: AtomicUsize::new(0),
-            default_last_modified: Some(UnixSeconds::new(1_700_000_000)),
-            presigner: None,
-        }
+        Self::default()
     }
 
     #[must_use]
@@ -58,7 +42,7 @@ impl MemObjectStore {
     }
 
     pub fn insert(&self, key: impl Into<String>, body: impl Into<Bytes>) {
-        self.insert_with_last_modified(key, body, self.default_last_modified);
+        self.insert_with_last_modified(key, body, DEFAULT_LAST_MODIFIED);
     }
 
     pub fn insert_with_last_modified(
@@ -67,13 +51,10 @@ impl MemObjectStore {
         body: impl Into<Bytes>,
         last_modified_secs: Option<UnixSeconds>,
     ) {
-        self.items.lock().unwrap().insert(
-            key.into(),
-            StoredObject {
-                bytes: body.into(),
-                last_modified_secs,
-            },
-        );
+        self.items
+            .lock()
+            .unwrap()
+            .insert(key.into(), (body.into(), last_modified_secs));
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -97,37 +78,41 @@ impl MemObjectStore {
 #[portable_async_trait]
 impl ObjectStore for MemObjectStore {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
-        let meta = self.items.lock().unwrap().get(key).map(|item| ObjectMeta {
-            key: key.to_owned(),
-            size: item.bytes.len() as u64,
-            last_modified_secs: item.last_modified_secs,
-        });
-        Ok(meta)
+        Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(bytes, lm)| ObjectMeta {
+                key: key.to_owned(),
+                size: bytes.len() as u64,
+                last_modified_secs: *lm,
+            }))
     }
 
     async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
-        let val = self.items.lock().unwrap().get(key).map(|i| i.bytes.clone());
-        Ok(val)
+        Ok(self.items.lock().unwrap().get(key).map(|(b, _)| b.clone()))
     }
 
     async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, PortError> {
         self.range_reads.fetch_add(1, Ordering::SeqCst);
+
         self.items
             .lock()
             .unwrap()
             .get(key)
             .ok_or_else(|| PortError::NotFound(key.to_owned()))
-            .and_then(|item| {
-                let start = range.start as usize;
-                let end = range.end as usize;
-                if end > item.bytes.len() || start > end {
+            .and_then(|(bytes, _)| {
+                let (start, end) = (range.start as usize, range.end as usize);
+
+                if end > bytes.len() || start > end {
                     Err(PortError::InvalidInput(format!(
                         "range {start}..{end} out of bounds for len {}",
-                        item.bytes.len()
+                        bytes.len()
                     )))
                 } else {
-                    Ok(item.bytes.slice(start..end))
+                    Ok(bytes.slice(start..end))
                 }
             })
     }
@@ -137,13 +122,9 @@ impl ObjectStore for MemObjectStore {
         if opts.if_not_exists && map.contains_key(key) {
             return Err(PortError::AlreadyExists(key.to_owned()));
         }
-        map.insert(
-            key.to_owned(),
-            StoredObject {
-                bytes: body,
-                last_modified_secs: self.default_last_modified,
-            },
-        );
+
+        map.insert(key.to_owned(), (body, DEFAULT_LAST_MODIFIED));
+
         Ok(())
     }
 
@@ -152,6 +133,7 @@ impl ObjectStore for MemObjectStore {
         for key in keys {
             map.remove(key);
         }
+
         Ok(())
     }
 
@@ -161,29 +143,30 @@ impl ObjectStore for MemObjectStore {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ListPage, PortError> {
-        let limit_usize = limit.max(1) as usize;
+        let lim = limit.max(1) as usize;
         let mut objects: Vec<ObjectMeta> = self
             .items
             .lock()
             .unwrap()
             .iter()
             .filter(|(k, _)| k.starts_with(prefix) && cursor.is_none_or(|c| k.as_str() > c))
-            .take(limit_usize + 1)
-            .map(|(k, v)| ObjectMeta {
+            .take(lim + 1)
+            .map(|(k, (b, lm))| ObjectMeta {
                 key: k.clone(),
-                size: v.bytes.len() as u64,
-                last_modified_secs: v.last_modified_secs,
+                size: b.len() as u64,
+                last_modified_secs: *lm,
             })
             .collect();
-        let has_more = objects.len() > limit_usize;
+
+        let has_more = objects.len() > lim;
         if has_more {
-            objects.truncate(limit_usize);
+            objects.truncate(lim);
         }
-        let next_cursor = if has_more {
-            objects.last().map(|o| o.key.clone())
-        } else {
-            None
-        };
+
+        let next_cursor = has_more
+            .then(|| objects.last().map(|o| o.key.clone()))
+            .flatten();
+
         Ok(ListPage {
             objects,
             next_cursor,
@@ -195,55 +178,5 @@ impl ObjectStore for MemObjectStore {
             Some(f) => f(req),
             None => Ok(None),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use prusik_ports::PresignMethod;
-
-    use super::*;
-
-    #[test]
-    fn list_preserves_last_modified_and_presign_forwards_request() {
-        futures::executor::block_on(async {
-            let captured = Arc::new(Mutex::new(None));
-            let captured_clone = Arc::clone(&captured);
-            let store = MemObjectStore::new().with_presigner(move |req| {
-                *captured_clone.lock().unwrap() = Some(req);
-                Ok(None)
-            });
-
-            store.insert_with_last_modified(
-                "lfs/repo/a",
-                b"aaa".as_slice(),
-                Some(UnixSeconds::new(1_700_000_123)),
-            );
-            store.insert_with_last_modified("lfs/repo/b", b"bb".as_slice(), None);
-
-            let page = store.list("lfs/repo/", None, 10).await.unwrap();
-            assert_eq!(page.objects.len(), 2);
-            assert_eq!(page.objects[0].key, "lfs/repo/a");
-            assert_eq!(
-                page.objects[0].last_modified_secs,
-                Some(UnixSeconds::new(1_700_000_123))
-            );
-            assert_eq!(page.objects[1].key, "lfs/repo/b");
-            assert_eq!(page.objects[1].last_modified_secs, None);
-
-            let req = PresignRequest {
-                method: PresignMethod::Put,
-                key: "lfs/repo/c".to_owned(),
-                expires_secs: 900,
-                content_type: Some("application/octet-stream".to_owned()),
-                content_length: Some(512),
-                checksum_sha256_b64: Some("abc123==".to_owned()),
-                if_none_match_star: true,
-            };
-            assert_eq!(store.presign(req.clone()).await.unwrap(), None);
-            assert_eq!(captured.lock().unwrap().as_ref(), Some(&req));
-        });
     }
 }

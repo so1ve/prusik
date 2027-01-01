@@ -25,12 +25,15 @@ pub const COMPUTE_ENDPOINT_ARCHIVE: &str = "/_internal/compute/archive";
 /// Header carrying the target repository DID on streaming binary compute
 /// endpoints (`receive-pack`, `upload-pack`).
 pub const COMPUTE_HEADER_REPO_DID: &str = "x-prusik-repo-did";
+
 /// Header carrying the repository Git object format (`sha1` or `sha256`) on
 /// streaming binary compute endpoints (`receive-pack`, `upload-pack`).
 pub const COMPUTE_HEADER_OBJECT_FORMAT: &str = "x-prusik-object-format";
+
 /// Required header carrying the shared object-store key of a gzip-compressed
 /// NDJSON `RepoGitSnapshot` on streaming binary compute endpoints.
 pub const COMPUTE_HEADER_SNAPSHOT_KEY: &str = "x-prusik-snapshot-key";
+
 /// Structured header carrying the violated byte limit on HTTP `413` responses.
 pub const COMPUTE_HEADER_SIZE_LIMIT: &str = "x-prusik-size-limit";
 
@@ -73,7 +76,9 @@ pub fn write_snapshot_object_line(out: &mut Vec<u8>, loc: &PackLocation) -> Resu
         ),
     )
     .map_err(|err| PortError::Internal(format!("encode git snapshot object row: {err}")))?;
+
     out.push(b'\n');
+
     Ok(())
 }
 
@@ -94,7 +99,9 @@ pub fn write_commit_line(out: &mut Vec<u8>, row: &CommitRow) -> Result<(), PortE
         ),
     )
     .map_err(|err| PortError::Internal(format!("encode git commit row: {err}")))?;
+
     out.push(b'\n');
+
     Ok(())
 }
 
@@ -199,37 +206,77 @@ enum SnapshotBodyRow {
     Commit(CommitRow),
 }
 
-fn next_seq_field<'de, A, T, V>(seq: &mut A, index: usize, expecting: &V) -> Result<T, A::Error>
-where
-    A: serde::de::SeqAccess<'de>,
-    T: Deserialize<'de>,
-    V: serde::de::Expected,
-{
+fn next_field<'de, A: serde::de::SeqAccess<'de>, T: Deserialize<'de>, V: serde::de::Expected>(
+    seq: &mut A,
+    idx: usize,
+    exp: &V,
+) -> Result<T, A::Error> {
     seq.next_element()?
-        .ok_or_else(|| serde::de::Error::invalid_length(index, expecting))
+        .ok_or_else(|| serde::de::Error::invalid_length(idx, exp))
 }
 
-fn decode_commit_seq<'de, A, V>(seq: &mut A, expecting: &V) -> Result<CommitRow, A::Error>
-where
-    A: serde::de::SeqAccess<'de>,
-    V: serde::de::Expected,
-{
+fn decode_commit_seq<'de, A: serde::de::SeqAccess<'de>, V: serde::de::Expected>(
+    seq: &mut A,
+    exp: &V,
+) -> Result<CommitRow, A::Error> {
     Ok(CommitRow {
-        oid: next_seq_field(seq, 1, expecting)?,
-        tree_oid: next_seq_field(seq, 2, expecting)?,
-        parents: next_seq_field(seq, 3, expecting)?,
-        author_time: next_seq_field(seq, 4, expecting)?,
-        committer_time: next_seq_field(seq, 5, expecting)?,
-        author_line: next_seq_field(seq, 6, expecting)?,
-        summary: next_seq_field(seq, 7, expecting)?,
+        oid: next_field(seq, 1, exp)?,
+        tree_oid: next_field(seq, 2, exp)?,
+        parents: next_field(seq, 3, exp)?,
+        author_time: next_field(seq, 4, exp)?,
+        committer_time: next_field(seq, 5, exp)?,
+        author_line: next_field(seq, 6, exp)?,
+        summary: next_field(seq, 7, exp)?,
     })
+}
+
+fn decode_row_seq<'de, A: serde::de::SeqAccess<'de>, V: serde::de::Expected, R>(
+    mut seq: A,
+    exp: &V,
+    with_pack_id: bool,
+    on_obj: impl FnOnce(Option<String>, StagedObjectRow) -> R,
+    on_commit: impl FnOnce(CommitRow) -> R,
+) -> Result<R, A::Error> {
+    let tag: Cow<'de, str> = next_field(&mut seq, 0, exp)?;
+
+    let (row, expected_len) = match tag.as_ref() {
+        "o" => {
+            let oid = next_field(&mut seq, 1, exp)?;
+            let WireObjectKind(kind) = next_field(&mut seq, 2, exp)?;
+            let pack_id = if with_pack_id {
+                Some(next_field(&mut seq, 3, exp)?)
+            } else {
+                None
+            };
+
+            let off = usize::from(with_pack_id);
+            let obj = StagedObjectRow {
+                oid,
+                kind,
+                pack_offset: next_field(&mut seq, 3 + off, exp)?,
+                compressed_len: next_field(&mut seq, 4 + off, exp)?,
+                uncompressed_len: next_field(&mut seq, 5 + off, exp)?,
+                delta_base: next_field(&mut seq, 6 + off, exp)?,
+            };
+
+            (on_obj(pack_id, obj), 7 + off)
+        }
+        "c" => (on_commit(decode_commit_seq(&mut seq, exp)?), 8),
+        other => return Err(serde::de::Error::unknown_variant(other, &["o", "c"])),
+    };
+
+    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+        return Err(serde::de::Error::invalid_length(expected_len + 1, exp));
+    }
+
+    Ok(row)
 }
 
 impl<'de> Deserialize<'de> for SnapshotBodyRow {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RowVisitor;
+        struct V;
 
-        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = SnapshotBodyRow;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -238,49 +285,37 @@ impl<'de> Deserialize<'de> for SnapshotBodyRow {
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                mut seq: A,
+                seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let tag: Cow<'de, str> = next_seq_field(&mut seq, 0, &self)?;
-                let row = match tag.as_ref() {
-                    "o" => {
-                        let oid = next_seq_field(&mut seq, 1, &self)?;
-                        let WireObjectKind(kind) = next_seq_field(&mut seq, 2, &self)?;
-                        let pack_id = next_seq_field(&mut seq, 3, &self)?;
-                        let pack_offset = next_seq_field(&mut seq, 4, &self)?;
-                        let compressed_len = next_seq_field(&mut seq, 5, &self)?;
-                        let uncompressed_len = next_seq_field(&mut seq, 6, &self)?;
-                        let delta_base = next_seq_field(&mut seq, 7, &self)?;
+                decode_row_seq(
+                    seq,
+                    &self,
+                    true,
+                    |pack_id, o| {
                         SnapshotBodyRow::Object(PackLocation {
-                            oid,
-                            kind,
-                            pack_id,
-                            pack_offset,
-                            compressed_len,
-                            uncompressed_len,
-                            delta_base,
+                            oid: o.oid,
+                            kind: o.kind,
+                            pack_id: pack_id.unwrap(),
+                            pack_offset: o.pack_offset,
+                            compressed_len: o.compressed_len,
+                            uncompressed_len: o.uncompressed_len,
+                            delta_base: o.delta_base,
                         })
-                    }
-                    "c" => SnapshotBodyRow::Commit(decode_commit_seq(&mut seq, &self)?),
-                    other => {
-                        return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
-                    }
-                };
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(9, &self));
-                }
-                Ok(row)
+                    },
+                    SnapshotBodyRow::Commit,
+                )
             }
         }
 
-        deserializer.deserialize_seq(RowVisitor)
+        deserializer.deserialize_seq(V)
     }
 }
 
 impl<'de> Deserialize<'de> for StagedIndexRow {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RowVisitor;
+        struct V;
 
-        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = StagedIndexRow;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -289,45 +324,19 @@ impl<'de> Deserialize<'de> for StagedIndexRow {
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                mut seq: A,
+                seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let tag: Cow<'de, str> = next_seq_field(&mut seq, 0, &self)?;
-                let (row, expected_len) = match tag.as_ref() {
-                    "o" => {
-                        let oid = next_seq_field(&mut seq, 1, &self)?;
-                        let WireObjectKind(kind) = next_seq_field(&mut seq, 2, &self)?;
-                        let pack_offset = next_seq_field(&mut seq, 3, &self)?;
-                        let compressed_len = next_seq_field(&mut seq, 4, &self)?;
-                        let uncompressed_len = next_seq_field(&mut seq, 5, &self)?;
-                        let delta_base = next_seq_field(&mut seq, 6, &self)?;
-                        (
-                            StagedIndexRow::Object(StagedObjectRow {
-                                oid,
-                                kind,
-                                pack_offset,
-                                compressed_len,
-                                uncompressed_len,
-                                delta_base,
-                            }),
-                            7usize,
-                        )
-                    }
-                    "c" => (
-                        StagedIndexRow::Commit(decode_commit_seq(&mut seq, &self)?),
-                        8usize,
-                    ),
-                    other => {
-                        return Err(serde::de::Error::unknown_variant(other, &["o", "c"]));
-                    }
-                };
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(expected_len + 1, &self));
-                }
-                Ok(row)
+                decode_row_seq(
+                    seq,
+                    &self,
+                    false,
+                    |_, o| StagedIndexRow::Object(o),
+                    StagedIndexRow::Commit,
+                )
             }
         }
 
-        deserializer.deserialize_seq(RowVisitor)
+        deserializer.deserialize_seq(V)
     }
 }
 
@@ -348,12 +357,14 @@ fn read_bounded_line<R: BufRead>(
     let n = reader
         .read_line(line)
         .map_err(|err| PortError::Corrupt(err_context(err)))?;
+
     *total_bytes = total_bytes.saturating_add(n as u64);
     if *total_bytes > max_decompressed_bytes {
         return Err(PortError::Corrupt(format!(
             "decompressed git snapshot exceeds limit of {max_decompressed_bytes} bytes"
         )));
     }
+
     Ok(n > 0)
 }
 
@@ -405,6 +416,7 @@ fn decode_git_snapshot_ndjson_gz_bounded(
         serde_json::from_str(header_line).map_err(|err| {
             PortError::Corrupt(format!("malformed git snapshot header line 1: {err}"))
         })?;
+
     if tag != "h" {
         return Err(PortError::Corrupt(format!(
             "malformed git snapshot header line 1: unexpected tag {tag:?}"
@@ -436,6 +448,7 @@ fn decode_git_snapshot_ndjson_gz_bounded(
         let row: SnapshotBodyRow = serde_json::from_str(trimmed).map_err(|err| {
             PortError::Corrupt(format!("malformed git snapshot line {line_number}: {err}"))
         })?;
+
         match row {
             SnapshotBodyRow::Object(loc) => objects.push(loc),
             SnapshotBodyRow::Commit(commit) => commits.push(commit),
@@ -706,6 +719,7 @@ mod tests {
     fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(raw).unwrap();
+
         enc.finish().unwrap()
     }
 
@@ -742,7 +756,9 @@ mod tests {
              [\"o\",\"{oid_a}\",1,\"p1\",12,100,200,null]\r\n\
              [\"c\",\"{oid_a}\",\"{oid_b}\",[],10,20,\"Alice <a@example.com>\",\"init\"]\r\n"
         );
+
         let decoded = decode_git_snapshot_ndjson_gz(&gzip_bytes(raw.as_bytes())).unwrap();
+
         assert_eq!(decoded.object_format, ObjectFormat::Sha1);
         assert_eq!(
             decoded.default_branch.as_ref().map(BranchName::as_str),
@@ -758,145 +774,68 @@ mod tests {
 
     #[test]
     fn git_snapshot_ndjson_gz_rejects_malformed_gzip_headers_rows_and_oversized_payloads() {
-        let valid_oid = "a".repeat(40);
-        let valid_header = r#"["h","sha1","main",{},[]]"#;
+        let oid = "a".repeat(40);
+        let hdr = r#"["h","sha1","main",{},[]]"#;
 
         let valid_gz = gzip_bytes(b"[\"h\",\"sha1\",null,{},[]]\n");
-        let mut truncated_gz = valid_gz.clone();
-        truncated_gz.truncate(truncated_gz.len().saturating_sub(4));
-
-        let mut bad_crc_gz = valid_gz;
-        let crc_idx = bad_crc_gz.len() - 6;
-        bad_crc_gz[crc_idx] ^= 0xff;
+        let mut trunc = valid_gz.clone();
+        trunc.truncate(trunc.len() - 4);
+        let mut bad_crc = valid_gz;
+        let idx = bad_crc.len() - 6;
+        bad_crc[idx] ^= 0xff;
 
         let raw_json = serde_json::to_vec(&RepoGitSnapshot::default()).unwrap();
-        let raw_json_gz = gzip_bytes(&raw_json);
-
-        let invalid_cases: Vec<(&str, Vec<u8>)> = vec![
-            ("empty bytes", Vec::new()),
-            ("not gzip", b"not gzip at all".to_vec()),
-            ("uncompressed json object", raw_json),
-            ("uncompressed ndjson", format!("{valid_header}\n").into_bytes()),
-            ("truncated gzip stream", truncated_gz),
-            ("corrupt gzip crc", bad_crc_gz),
-            ("gzipped empty payload", gzip_bytes(b"")),
-            ("gzipped json object", raw_json_gz),
-            ("gzipped invalid utf-8", gzip_bytes(&[0xff, 0xfe, b'\n'])),
-            (
-                "blank line 1 before header",
-                gzip_bytes(format!("\n{valid_header}\n").as_bytes()),
-            ),
-            (
-                "object row on line 1 instead of header",
-                gzip_bytes(format!(r#"["o","{valid_oid}",1,"p1",12,1,2,null]"#).as_bytes()),
-            ),
-            (
-                "header wrong tag",
-                gzip_bytes(br#"["x","sha1","main",{},[]]"#),
-            ),
-            (
-                "header missing packs field",
-                gzip_bytes(br#"["h","sha1","main",{}]"#),
-            ),
-            (
-                "header extra trailing field",
-                gzip_bytes(br#"["h","sha1","main",{},[],"extra"]"#),
-            ),
-            (
-                "header invalid object format",
-                gzip_bytes(br#"["h","md5","main",{},[]]"#),
-            ),
-            (
-                "duplicate header on line 2",
-                gzip_bytes(format!("{valid_header}\n{valid_header}\n").as_bytes()),
-            ),
-            (
-                "unknown body row tag",
-                gzip_bytes(
-                    format!("{valid_header}\n[\"x\",\"{valid_oid}\",1,\"p1\",12,1,2,null]\n")
-                        .as_bytes(),
-                ),
-            ),
-            (
-                "7-element staged-index object row missing pack_id",
-                gzip_bytes(
-                    format!("{valid_header}\n[\"o\",\"{valid_oid}\",1,12,1,2,null]\n").as_bytes(),
-                ),
-            ),
-            (
-                "7-element object row missing delta_base",
-                gzip_bytes(
-                    format!("{valid_header}\n[\"o\",\"{valid_oid}\",1,\"p1\",12,1,2]\n").as_bytes(),
-                ),
-            ),
-            (
-                "9-element object row with extra element",
-                gzip_bytes(
-                    format!(
-                        "{valid_header}\n[\"o\",\"{valid_oid}\",1,\"p1\",12,1,2,null,\"extra\"]\n"
-                    )
-                    .as_bytes(),
-                ),
-            ),
-            (
-                "invalid object kind in snapshot row",
-                gzip_bytes(
-                    format!("{valid_header}\n[\"o\",\"{valid_oid}\",9,\"p1\",12,1,2,null]\n")
-                        .as_bytes(),
-                ),
-            ),
-            (
-                "malformed commit row missing summary",
-                gzip_bytes(
-                    format!(
-                        "{valid_header}\n[\"c\",\"{valid_oid}\",\"{valid_oid}\",[],1,2,\"author\"]\n"
-                    )
-                    .as_bytes(),
-                ),
-            ),
-            (
-                "malformed commit row extra element",
-                gzip_bytes(
-                    format!(
-                        "{valid_header}\n[\"c\",\"{valid_oid}\",\"{valid_oid}\",[],1,2,\"author\",\"msg\",\"extra\"]\n"
-                    )
-                    .as_bytes(),
-                ),
-            ),
-            (
-                "trailing garbage after json array",
-                gzip_bytes(
-                    format!(
-                        "{valid_header}\n[\"o\",\"{valid_oid}\",1,\"p1\",12,1,2,null] trailing\n"
-                    )
-                    .as_bytes(),
-                ),
-            ),
+        let raw_invalid: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"not gzip".to_vec(),
+            raw_json.clone(),
+            format!("{hdr}\n").into_bytes(),
+            trunc,
+            bad_crc,
+            gzip_bytes(b""),
+            gzip_bytes(&raw_json),
+            gzip_bytes(&[0xff, 0xfe, b'\n']),
+        ];
+        let gz_lines = [
+            format!("\n{hdr}\n"),
+            format!(r#"["o","{oid}",1,"p1",12,1,2,null]"#),
+            r#"["x","sha1","main",{},[]]"#.into(),
+            r#"["h","sha1","main",{}]"#.into(),
+            r#"["h","sha1","main",{},[],"extra"]"#.into(),
+            r#"["h","md5","main",{},[]]"#.into(),
+            format!("{hdr}\n{hdr}\n"),
+            format!("{hdr}\n[\"x\",\"{oid}\",1,\"p1\",12,1,2,null]\n"),
+            format!("{hdr}\n[\"o\",\"{oid}\",1,12,1,2,null]\n"),
+            format!("{hdr}\n[\"o\",\"{oid}\",1,\"p1\",12,1,2]\n"),
+            format!("{hdr}\n[\"o\",\"{oid}\",1,\"p1\",12,1,2,null,\"extra\"]\n"),
+            format!("{hdr}\n[\"o\",\"{oid}\",9,\"p1\",12,1,2,null]\n"),
+            format!("{hdr}\n[\"c\",\"{oid}\",\"{oid}\",[],1,2,\"author\"]\n"),
+            format!("{hdr}\n[\"c\",\"{oid}\",\"{oid}\",[],1,2,\"author\",\"msg\",\"extra\"]\n"),
+            format!("{hdr}\n[\"o\",\"{oid}\",1,\"p1\",12,1,2,null] trailing\n"),
         ];
 
-        for (label, payload) in invalid_cases {
-            let err = decode_git_snapshot_ndjson_gz(&payload).unwrap_err();
-            assert!(
-                matches!(err, PortError::Corrupt(_)),
-                "case {label:?} expected PortError::Corrupt, got {err:?}"
-            );
+        for payload in raw_invalid
+            .into_iter()
+            .chain(gz_lines.into_iter().map(|s| gzip_bytes(s.as_bytes())))
+        {
+            assert!(matches!(
+                decode_git_snapshot_ndjson_gz(&payload),
+                Err(PortError::Corrupt(_))
+            ));
         }
 
-        // Bounded decompressed size check: exact limit succeeds, limit - 1
-        // fails on both header and body lines.
-        let one_obj_raw =
-            format!("{valid_header}\n[\"o\",\"{valid_oid}\",3,\"p1\",12,10,20,null]\n");
-        let one_obj_gz = gzip_bytes(one_obj_raw.as_bytes());
-        let exact_len = one_obj_raw.len() as u64;
-        assert!(decode_git_snapshot_ndjson_gz_bounded(&one_obj_gz, exact_len).is_ok());
+        let one_raw = format!("{hdr}\n[\"o\",\"{oid}\",3,\"p1\",12,10,20,null]\n");
+        let one_gz = gzip_bytes(one_raw.as_bytes());
+        let exact = one_raw.len() as u64;
 
-        let body_over =
-            decode_git_snapshot_ndjson_gz_bounded(&one_obj_gz, exact_len - 1).unwrap_err();
-        assert!(matches!(body_over, PortError::Corrupt(_)));
-
-        let header_over =
-            decode_git_snapshot_ndjson_gz_bounded(&one_obj_gz, (valid_header.len() as u64) - 1)
-                .unwrap_err();
-        assert!(matches!(header_over, PortError::Corrupt(_)));
+        assert!(decode_git_snapshot_ndjson_gz_bounded(&one_gz, exact).is_ok());
+        assert!(matches!(
+            decode_git_snapshot_ndjson_gz_bounded(&one_gz, exact - 1),
+            Err(PortError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_git_snapshot_ndjson_gz_bounded(&one_gz, hdr.len() as u64 - 1),
+            Err(PortError::Corrupt(_))
+        ));
     }
 }

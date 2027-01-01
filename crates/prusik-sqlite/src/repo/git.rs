@@ -10,9 +10,9 @@ use prusik_ports::{
 };
 use prusik_types::{BranchName, Oid, RefName, RefTransition, UnixSeconds};
 
-use super::{atproto, lfs, maintenance, schema};
+use super::{atproto, maintenance, schema};
 use crate::session::{
-    FromRow, RowCursor, SqlExt, SqlParam, SqlRow, SqlSession, add_secs_clamped, encode_json_array,
+    FromRow, RowCursor, SqlExt, SqlParam, SqlSession, add_secs_clamped, encode_json_array,
     impl_from_row, insert_batch, sat_i64,
 };
 
@@ -20,118 +20,6 @@ const OBJECT_LOOKUP_BATCH_SIZE: usize = 512;
 const MAX_REFLOG_ENTRIES: i64 = 1_000;
 const DEFAULT_REFLOG_LIMIT: u32 = 50;
 const MAX_REFLOG_LIMIT: u32 = 200;
-
-fn decode_opt_hex_oid(raw: Option<&str>) -> Result<Option<Oid>, PortError> {
-    raw.map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
-        .transpose()
-}
-
-impl FromRow for ReflogEntry {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        let mut cur = RowCursor::new(row);
-        let id = cur.next()?;
-        let ref_name = cur.next()?;
-        let old_hex: Option<String> = cur.next()?;
-        let new_hex: Option<String> = cur.next()?;
-        Ok(Self {
-            id,
-            ref_name,
-            old_oid: decode_opt_hex_oid(old_hex.as_deref())?,
-            new_oid: decode_opt_hex_oid(new_hex.as_deref())?,
-            actor: cur.next()?,
-            source: cur.next()?,
-            created_at_secs: cur.next()?,
-        })
-    }
-}
-
-fn append_reflog_entries<S: SqlSession + ?Sized>(
-    tx: &S,
-    now: UnixSeconds,
-    updates: &[RefUpdate],
-    ctx: &ReflogContext,
-) -> Result<(), PortError> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let actor_param = match &ctx.actor {
-        Some(did) => SqlParam::Text(did.as_str()),
-        None => SqlParam::Null,
-    };
-    let source_param = SqlParam::Text(ctx.source.as_str());
-    for upd in updates {
-        let old_hex = upd.transition.old_oid().map(Oid::to_hex);
-        let new_hex = upd.transition.new_oid().map(Oid::to_hex);
-        tx.exec(
-            "INSERT INTO git_reflog (ref_name, old_oid, new_oid, actor, source, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
-            &[
-                SqlParam::Text(upd.name.as_str()),
-                old_hex
-                    .as_deref()
-                    .map(SqlParam::Text)
-                    .unwrap_or(SqlParam::Null),
-                new_hex
-                    .as_deref()
-                    .map(SqlParam::Text)
-                    .unwrap_or(SqlParam::Null),
-                actor_param,
-                source_param,
-                SqlParam::from(now),
-            ],
-        )?;
-    }
-    tx.exec(
-        "DELETE FROM git_reflog \
-         WHERE id <= (SELECT id FROM git_reflog ORDER BY id DESC LIMIT 1 OFFSET ?)",
-        &[SqlParam::Int(MAX_REFLOG_ENTRIES)],
-    )?;
-    Ok(())
-}
-
-/// Lists server-side Git reflog entries ordered newest-first (`id DESC`).
-pub fn list_reflog<S: SqlSession + ?Sized>(
-    session: &S,
-    query: &ListReflogQuery,
-) -> Result<Vec<ReflogEntry>, PortError> {
-    let limit = if query.limit == 0 {
-        DEFAULT_REFLOG_LIMIT
-    } else {
-        query.limit.clamp(1, MAX_REFLOG_LIMIT)
-    };
-    match (&query.ref_name, query.before_id) {
-        (Some(ref_name), Some(before_id)) => session.fetch_all(
-            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
-             FROM git_reflog WHERE ref_name = ? AND id < ? \
-             ORDER BY id DESC LIMIT ?",
-            &[
-                SqlParam::Text(ref_name.as_str()),
-                SqlParam::Int(before_id),
-                SqlParam::Int(i64::from(limit)),
-            ],
-        ),
-        (Some(ref_name), None) => session.fetch_all(
-            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
-             FROM git_reflog WHERE ref_name = ? \
-             ORDER BY id DESC LIMIT ?",
-            &[
-                SqlParam::Text(ref_name.as_str()),
-                SqlParam::Int(i64::from(limit)),
-            ],
-        ),
-        (None, Some(before_id)) => session.fetch_all(
-            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
-             FROM git_reflog WHERE id < ? \
-             ORDER BY id DESC LIMIT ?",
-            &[SqlParam::Int(before_id), SqlParam::Int(i64::from(limit))],
-        ),
-        (None, None) => session.fetch_all(
-            "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
-             FROM git_reflog ORDER BY id DESC LIMIT ?",
-            &[SqlParam::Int(i64::from(limit))],
-        ),
-    }
-}
 
 const GIT_OBJECTS_UPGRADE_DELTA_CONFLICT_SQL: &str = " ON CONFLICT(oid) DO UPDATE SET \
      pack_id = excluded.pack_id, \
@@ -142,32 +30,49 @@ const GIT_OBJECTS_UPGRADE_DELTA_CONFLICT_SQL: &str = " ON CONFLICT(oid) DO UPDAT
      delta_base = NULL \
  WHERE git_objects.delta_base IS NOT NULL AND excluded.delta_base IS NULL";
 
-fn parse_pack_state(
-    state_str: &str,
-    retiring_at: Option<UnixSeconds>,
-) -> Result<PackState, PortError> {
-    match state_str {
-        "active" => Ok(PackState::Active),
-        "retiring" => Ok(PackState::Retiring {
-            retiring_at_secs: retiring_at.unwrap_or_default(),
-        }),
-        other => Err(PortError::Corrupt(format!("bad pack state {other}"))),
+fn decode_opt_hex_oid(raw: Option<&str>) -> Result<Option<Oid>, PortError> {
+    raw.map(|h| Oid::from_hex(h).map_err(|e| PortError::Corrupt(e.to_string())))
+        .transpose()
+}
+
+impl FromRow for ReflogEntry {
+    fn from_cursor(cur: &mut RowCursor<'_>) -> Result<Self, PortError> {
+        let id = cur.col()?;
+        let ref_name = cur.col()?;
+        let old_hex: Option<String> = cur.col()?;
+        let new_hex: Option<String> = cur.col()?;
+
+        Ok(Self {
+            id,
+            ref_name,
+            old_oid: decode_opt_hex_oid(old_hex.as_deref())?,
+            new_oid: decode_opt_hex_oid(new_hex.as_deref())?,
+            actor: cur.col()?,
+            source: cur.col()?,
+            created_at_secs: cur.col()?,
+        })
     }
 }
 
 impl FromRow for PackMeta {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        let mut cur = RowCursor::new(row);
-        let pack_id = cur.next()?;
-        let level = cur.next()?;
-        let byte_size = cur.next()?;
-        let object_count = cur.next()?;
-        let inline_bytes = cur.next()?;
-        let state_str: String = cur.next()?;
-        let retiring_at: Option<UnixSeconds> = cur.next()?;
-        let created_at_secs = cur.next()?;
-        let clean = cur.next()?;
-        let state = parse_pack_state(&state_str, retiring_at)?;
+    fn from_cursor(cur: &mut RowCursor<'_>) -> Result<Self, PortError> {
+        let pack_id = cur.col()?;
+        let level = cur.col()?;
+        let byte_size = cur.col()?;
+        let object_count = cur.col()?;
+        let inline_bytes = cur.col()?;
+        let state_str: String = cur.col()?;
+        let retiring_at: Option<UnixSeconds> = cur.col()?;
+        let created_at_secs = cur.col()?;
+        let clean = cur.col()?;
+
+        let state = match state_str.as_str() {
+            "active" => PackState::Active,
+            "retiring" => PackState::Retiring {
+                retiring_at_secs: retiring_at.unwrap_or_default(),
+            },
+            other => return Err(PortError::Corrupt(format!("bad pack state {other}"))),
+        };
 
         Ok(Self {
             pack_id,
@@ -201,53 +106,105 @@ pub(super) fn decode_parents_blob(
             "malformed parents blob in git_commits".to_owned(),
         ));
     }
-    let mut parents = Vec::with_capacity(parents_blob.len() / hash_len);
-    for chunk in parents_blob.chunks_exact(hash_len) {
-        parents.push(Oid::from_bytes(chunk).map_err(|e| PortError::Corrupt(e.to_string()))?);
-    }
-    Ok(parents)
+
+    parents_blob
+        .chunks_exact(hash_len)
+        .map(|chunk| Oid::from_bytes(chunk).map_err(|e| PortError::Corrupt(e.to_string())))
+        .collect()
 }
 
-pub(super) fn encode_parents_blob(parents: &[Oid]) -> Vec<u8> {
-    let total_len: usize = parents.iter().map(|p| p.as_bytes().len()).sum();
-    let mut blob = Vec::with_capacity(total_len);
+fn encode_parents_blob(parents: &[Oid]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(parents.iter().map(|p| p.as_bytes().len()).sum());
     for p in parents {
         blob.extend_from_slice(p.as_bytes());
     }
+
     blob
 }
 
 impl FromRow for CommitRow {
-    fn from_row(row: &SqlRow) -> Result<Self, PortError> {
-        let mut cur = RowCursor::new(row);
-        let oid: Oid = cur.next()?;
-        let tree_oid = cur.next()?;
-        let parents_blob: Vec<u8> = cur.next()?;
+    fn from_cursor(cur: &mut RowCursor<'_>) -> Result<Self, PortError> {
+        let oid: Oid = cur.col()?;
+        let tree_oid = cur.col()?;
+        let parents_blob: Vec<u8> = cur.col()?;
         let parents = decode_parents_blob(oid.format().hash_len(), &parents_blob)?;
 
         Ok(Self {
             oid,
             tree_oid,
             parents,
-            author_time: cur.next()?,
-            committer_time: cur.next()?,
-            author_line: cur.next()?,
-            summary: cur.next()?,
+            author_time: cur.col()?,
+            committer_time: cur.col()?,
+            author_line: cur.col()?,
+            summary: cur.col()?,
         })
     }
 }
 
-enum ResolvedPushIndex<'a> {
-    Inline {
-        objects: &'a [PackLocation],
-        commits: &'a [CommitRow],
-    },
-    Staged(&'a str),
+fn append_reflog_entries<S: SqlSession + ?Sized>(
+    tx: &S,
+    now: UnixSeconds,
+    updates: &[RefUpdate],
+    ctx: &ReflogContext,
+) -> Result<(), PortError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let actor_param = SqlParam::from(ctx.actor.as_ref().map(|d| d.as_str()));
+    let source_param = SqlParam::Text(ctx.source.as_str());
+
+    for upd in updates {
+        let old_hex = upd.transition.old_oid().map(Oid::to_hex);
+        let new_hex = upd.transition.new_oid().map(Oid::to_hex);
+        tx.exec(
+            "INSERT INTO git_reflog (ref_name, old_oid, new_oid, actor, source, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Text(upd.name.as_str()),
+                SqlParam::from(old_hex.as_deref()),
+                SqlParam::from(new_hex.as_deref()),
+                actor_param,
+                source_param,
+                SqlParam::from(now),
+            ],
+        )?;
+    }
+
+    tx.exec(
+        "DELETE FROM git_reflog \
+         WHERE id <= (SELECT id FROM git_reflog ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        &[SqlParam::Int(MAX_REFLOG_ENTRIES)],
+    )
 }
 
-enum ResolvedCompactionIndex<'a> {
-    Inline(&'a [PackLocation]),
-    Staged(&'a str),
+/// Lists server-side Git reflog entries ordered newest-first (`id DESC`).
+pub fn list_reflog<S: SqlSession + ?Sized>(
+    session: &S,
+    query: &ListReflogQuery,
+) -> Result<Vec<ReflogEntry>, PortError> {
+    let limit = if query.limit == 0 {
+        DEFAULT_REFLOG_LIMIT
+    } else {
+        query.limit.clamp(1, MAX_REFLOG_LIMIT)
+    };
+
+    let ref_p = SqlParam::from(query.ref_name.as_ref().map(RefName::as_str));
+    let before_p = SqlParam::from(query.before_id);
+
+    session.fetch_all(
+        "SELECT id, ref_name, old_oid, new_oid, actor, source, created_at \
+         FROM git_reflog \
+         WHERE (? IS NULL OR ref_name = ?) AND (? IS NULL OR id < ?) \
+         ORDER BY id DESC LIMIT ?",
+        &[
+            ref_p,
+            ref_p,
+            before_p,
+            before_p,
+            SqlParam::Int(i64::from(limit)),
+        ],
+    )
 }
 
 pub fn load_ref_snapshot<S: SqlSession + ?Sized>(
@@ -278,6 +235,7 @@ fn upsert_pack<S: SqlSession + ?Sized>(session: &S, pack: &PackMeta) -> Result<(
         PackState::Retiring { retiring_at_secs } => ("retiring", Some(retiring_at_secs)),
     };
     let effective_clean = pack.clean && pack.inline_bytes.is_none();
+
     session.exec(
         "INSERT OR REPLACE INTO git_packs \
          (pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at, clean) \
@@ -314,48 +272,18 @@ fn insert_objects<S: SqlSession + ?Sized>(
     };
 
     insert_batch(session, prefix, suffix, 7, objects, |loc, params| {
-        params.push(SqlParam::Blob(loc.oid.as_bytes()));
-        params.push(SqlParam::Int(i64::from(loc.kind.as_u8())));
-        params.push(SqlParam::Text(&loc.pack_id));
-        params.push(SqlParam::Int(sat_i64(loc.pack_offset)));
-        params.push(SqlParam::Int(sat_i64(loc.compressed_len)));
-        params.push(SqlParam::Int(sat_i64(loc.uncompressed_len)));
-        params.push(SqlParam::from(loc.delta_base.as_ref().map(Oid::as_bytes)));
+        params.extend([
+            SqlParam::Blob(loc.oid.as_bytes()),
+            SqlParam::Int(i64::from(loc.kind.as_u8())),
+            SqlParam::Text(&loc.pack_id),
+            SqlParam::Int(sat_i64(loc.pack_offset)),
+            SqlParam::Int(sat_i64(loc.compressed_len)),
+            SqlParam::Int(sat_i64(loc.uncompressed_len)),
+            SqlParam::from(loc.delta_base.as_ref().map(Oid::as_bytes)),
+        ]);
     })
 }
 
-fn insert_commits<S: SqlSession + ?Sized>(
-    session: &S,
-    commits: &[CommitRow],
-) -> Result<(), PortError> {
-    if commits.is_empty() {
-        return Ok(());
-    }
-    let encoded: Vec<(&CommitRow, Vec<u8>)> = commits
-        .iter()
-        .map(|c| (c, encode_parents_blob(&c.parents)))
-        .collect();
-
-    insert_batch(
-        session,
-        "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ",
-        "",
-        7,
-        &encoded,
-        |(c, parents_blob), params| {
-            params.push(SqlParam::Blob(c.oid.as_bytes()));
-            params.push(SqlParam::Blob(c.tree_oid.as_bytes()));
-            params.push(SqlParam::Blob(parents_blob));
-            params.push(SqlParam::Int(c.author_time));
-            params.push(SqlParam::Int(c.committer_time));
-            params.push(SqlParam::Text(&c.author_line));
-            params.push(SqlParam::Text(&c.summary));
-        },
-    )
-}
-
-/// Inserts a batch of staged Git object index rows into `_staged_git_objects`
-/// respecting the 100 bound-parameter SQLite limit (14 rows x 7 columns = 98).
 pub(super) fn insert_staged_object_rows<S: SqlSession + ?Sized>(
     session: &S,
     stage_id: &str,
@@ -381,76 +309,74 @@ pub(super) fn insert_staged_object_rows<S: SqlSession + ?Sized>(
     };
 
     insert_batch(session, prefix, suffix, 7, objects, |loc, params| {
-        params.push(SqlParam::Text(stage_id));
-        params.push(SqlParam::Blob(loc.oid.as_bytes()));
-        params.push(SqlParam::Int(i64::from(loc.kind.as_u8())));
-        params.push(SqlParam::Int(sat_i64(loc.pack_offset)));
-        params.push(SqlParam::Int(sat_i64(loc.compressed_len)));
-        params.push(SqlParam::Int(sat_i64(loc.uncompressed_len)));
-        params.push(SqlParam::from(loc.delta_base.as_ref().map(Oid::as_bytes)));
+        params.extend([
+            SqlParam::Text(stage_id),
+            SqlParam::Blob(loc.oid.as_bytes()),
+            SqlParam::Int(i64::from(loc.kind.as_u8())),
+            SqlParam::Int(sat_i64(loc.pack_offset)),
+            SqlParam::Int(sat_i64(loc.compressed_len)),
+            SqlParam::Int(sat_i64(loc.uncompressed_len)),
+            SqlParam::from(loc.delta_base.as_ref().map(Oid::as_bytes)),
+        ]);
     })
 }
 
-/// Test/staging convenience inserting [`PackLocation`] slices into
-/// `_staged_git_objects`.
-#[cfg(any(test, feature = "test-support"))]
-pub fn insert_staged_objects<S: SqlSession + ?Sized>(
+fn insert_commits_into<S: SqlSession + ?Sized>(
     session: &S,
-    stage_id: &str,
-    objects: &[PackLocation],
-    replace: bool,
-) -> Result<(), PortError> {
-    let rows: Vec<StagedObjectRow> = objects
-        .iter()
-        .map(|loc| StagedObjectRow {
-            oid: loc.oid,
-            kind: loc.kind,
-            pack_offset: loc.pack_offset,
-            compressed_len: loc.compressed_len,
-            uncompressed_len: loc.uncompressed_len,
-            delta_base: loc.delta_base,
-        })
-        .collect();
-    insert_staged_object_rows(session, stage_id, &rows, replace)
-}
-
-/// Inserts a batch of staged commit-graph rows into `_staged_git_commits`
-/// respecting the 100 bound-parameter SQLite limit (12 rows x 8 columns = 96).
-pub(super) fn insert_staged_commits<S: SqlSession + ?Sized>(
-    session: &S,
-    stage_id: &str,
+    stage_id: Option<&str>,
     commits: &[CommitRow],
 ) -> Result<(), PortError> {
     if commits.is_empty() {
         return Ok(());
     }
+
     let encoded: Vec<(&CommitRow, Vec<u8>)> = commits
         .iter()
         .map(|c| (c, encode_parents_blob(&c.parents)))
         .collect();
+    let (prefix, cols) = if stage_id.is_some() {
+        (
+            "INSERT OR IGNORE INTO _staged_git_commits (stage_id, oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ",
+            8,
+        )
+    } else {
+        (
+            "INSERT OR IGNORE INTO git_commits (oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ",
+            7,
+        )
+    };
 
     insert_batch(
         session,
-        "INSERT OR IGNORE INTO _staged_git_commits (stage_id, oid, tree_oid, parents, author_time, committer_time, author_line, summary) VALUES ",
+        prefix,
         "",
-        8,
+        cols,
         &encoded,
         |(c, parents_blob), params| {
-            params.push(SqlParam::Text(stage_id));
-            params.push(SqlParam::Blob(c.oid.as_bytes()));
-            params.push(SqlParam::Blob(c.tree_oid.as_bytes()));
-            params.push(SqlParam::Blob(parents_blob));
-            params.push(SqlParam::Int(c.author_time));
-            params.push(SqlParam::Int(c.committer_time));
-            params.push(SqlParam::Text(&c.author_line));
-            params.push(SqlParam::Text(&c.summary));
+            if let Some(sid) = stage_id {
+                params.push(SqlParam::Text(sid));
+            }
+            params.extend([
+                SqlParam::Blob(c.oid.as_bytes()),
+                SqlParam::Blob(c.tree_oid.as_bytes()),
+                SqlParam::Blob(parents_blob),
+                SqlParam::Int(c.author_time),
+                SqlParam::Int(c.committer_time),
+                SqlParam::Text(&c.author_line),
+                SqlParam::Text(&c.summary),
+            ]);
         },
     )
 }
 
-/// Atomically merges staged pack object (and, for non-replacing pushes,
-/// commit-graph) rows for `stage_id` into `git_objects` / `git_commits` and
-/// deletes the staging rows for `stage_id`.
+pub(super) fn insert_staged_commits<S: SqlSession + ?Sized>(
+    session: &S,
+    stage_id: &str,
+    commits: &[CommitRow],
+) -> Result<(), PortError> {
+    insert_commits_into(session, Some(stage_id), commits)
+}
+
 pub fn merge_staged_index_into_repo<S: SqlSession + ?Sized>(
     session: &S,
     stage_id: &str,
@@ -466,13 +392,15 @@ pub fn merge_staged_index_into_repo<S: SqlSession + ?Sized>(
             &[SqlParam::Text(pack_id), SqlParam::Text(stage_id)],
         )?;
     } else {
-        let sql = format!(
-            "INSERT INTO git_objects \
-             (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) \
-             SELECT oid, kind, ?, pack_offset, compressed_len, uncompressed_len, delta_base \
-             FROM _staged_git_objects WHERE stage_id = ?{GIT_OBJECTS_UPGRADE_DELTA_CONFLICT_SQL}"
-        );
-        session.exec(&sql, &[SqlParam::Text(pack_id), SqlParam::Text(stage_id)])?;
+        session.exec(
+            &format!(
+                "INSERT INTO git_objects \
+                 (oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base) \
+                 SELECT oid, kind, ?, pack_offset, compressed_len, uncompressed_len, delta_base \
+                 FROM _staged_git_objects WHERE stage_id = ?{GIT_OBJECTS_UPGRADE_DELTA_CONFLICT_SQL}"
+            ),
+            &[SqlParam::Text(pack_id), SqlParam::Text(stage_id)],
+        )?;
         session.exec(
             "INSERT OR IGNORE INTO git_commits \
              (oid, tree_oid, parents, author_time, committer_time, author_line, summary) \
@@ -481,6 +409,7 @@ pub fn merge_staged_index_into_repo<S: SqlSession + ?Sized>(
             &[SqlParam::Text(stage_id)],
         )?;
     }
+
     schema::clear_staged_index(session, stage_id)
 }
 
@@ -490,28 +419,30 @@ fn check_ref_transition(
     transition: RefTransition,
 ) -> Result<Option<Oid>, PortError> {
     match transition {
-        RefTransition::Create { new } => {
-            if let Some(actual) = current_oid {
-                return Err(PortError::CasConflict(format!(
-                    "ref {name} already exists at {actual}"
-                )));
-            }
-            Ok(Some(new))
-        }
+        RefTransition::Create { new } => match current_oid {
+            Some(actual) => Err(PortError::CasConflict(format!(
+                "ref {name} already exists at {actual}"
+            ))),
+            None => Ok(Some(new)),
+        },
+
         RefTransition::Advance { old, new } => {
             if current_oid != Some(old) {
                 return Err(PortError::CasConflict(format!(
                     "ref {name} expected {old}, found {current_oid:?}"
                 )));
             }
+
             Ok(Some(new))
         }
+
         RefTransition::Delete { old } => {
             if current_oid != Some(old) {
                 return Err(PortError::CasConflict(format!(
                     "ref {name} delete expected {old}, found {current_oid:?}"
                 )));
             }
+
             Ok(None)
         }
     }
@@ -527,37 +458,23 @@ fn apply_ref_updates<S: SqlSession + ?Sized>(
             "SELECT oid FROM git_refs WHERE name = ?",
             &[SqlParam::Text(name.as_str())],
         )?;
-        let next_oid = check_ref_transition(name, current_oid, *transition)?;
 
-        match (current_oid, next_oid) {
-            (None, Some(new)) => {
-                session.exec(
-                    "INSERT INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
-                    &[
-                        SqlParam::Text(name.as_str()),
-                        SqlParam::Blob(new.as_bytes()),
-                        SqlParam::from(now),
-                    ],
-                )?;
-            }
-            (Some(_), Some(new)) => {
-                session.exec(
-                    "UPDATE git_refs SET oid = ?, updated_at = ? WHERE name = ?",
-                    &[
-                        SqlParam::Blob(new.as_bytes()),
-                        SqlParam::from(now),
-                        SqlParam::Text(name.as_str()),
-                    ],
-                )?;
-            }
-            (_, None) => {
-                session.exec(
-                    "DELETE FROM git_refs WHERE name = ?",
-                    &[SqlParam::Text(name.as_str())],
-                )?;
-            }
+        match check_ref_transition(name, current_oid, *transition)? {
+            Some(new) => session.exec(
+                "INSERT OR REPLACE INTO git_refs (name, oid, updated_at) VALUES (?, ?, ?)",
+                &[
+                    SqlParam::Text(name.as_str()),
+                    SqlParam::Blob(new.as_bytes()),
+                    SqlParam::from(now),
+                ],
+            )?,
+            None => session.exec(
+                "DELETE FROM git_refs WHERE name = ?",
+                &[SqlParam::Text(name.as_str())],
+            )?,
         }
     }
+
     Ok(())
 }
 
@@ -568,13 +485,12 @@ fn has_non_public_refs<S: SqlSession + ?Sized>(session: &S) -> Result<bool, Port
     )
 }
 
-/// Preflight check that verifies every [`RefUpdate`] compare-and-swap
-/// precondition against `git_refs` without mutating any rows.
 pub fn verify_ref_updates_cas<S: SqlSession + ?Sized>(
     session: &S,
     ref_updates: &[RefUpdate],
 ) -> Result<(), PortError> {
     let mut simulated: HashMap<&RefName, Option<Oid>> = HashMap::with_capacity(ref_updates.len());
+
     for update in ref_updates {
         let current_oid = if let Some(&cached) = simulated.get(&update.name) {
             cached
@@ -584,30 +500,12 @@ pub fn verify_ref_updates_cas<S: SqlSession + ?Sized>(
                 &[SqlParam::Text(update.name.as_str())],
             )?
         };
+
         let next_oid = check_ref_transition(&update.name, current_oid, update.transition)?;
         simulated.insert(&update.name, next_oid);
     }
-    Ok(())
-}
 
-fn query_objects_batch<S: SqlSession + ?Sized>(
-    session: &S,
-    oids: &[Oid],
-) -> Result<Vec<PackLocation>, PortError> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for chunk in oids.chunks(OBJECT_LOOKUP_BATCH_SIZE) {
-        let hex_json = encode_json_array(chunk, "oid batch")?;
-        let rows: Vec<PackLocation> = session.fetch_all(
-            "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
-             FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
-            &[SqlParam::Text(&hex_json)],
-        )?;
-        out.extend(rows);
-    }
-    Ok(out)
+    Ok(())
 }
 
 pub fn lookup_objects<S: SqlSession + ?Sized>(
@@ -618,48 +516,59 @@ pub fn lookup_objects<S: SqlSession + ?Sized>(
     if oids.is_empty() {
         return Ok(Vec::new());
     }
+
     let mut seen: HashSet<Oid> = HashSet::with_capacity(oids.len());
-    let mut frontier: Vec<Oid> = Vec::with_capacity(oids.len());
-    for &oid in oids {
-        if seen.insert(oid) {
-            frontier.push(oid);
-        }
-    }
+    let mut frontier: Vec<Oid> = oids.iter().copied().filter(|&o| seen.insert(o)).collect();
     let mut found: HashMap<Oid, PackLocation> = HashMap::with_capacity(frontier.len());
 
     for depth in 0..=max_delta_depth {
         if frontier.is_empty() {
             break;
         }
-        let batch = query_objects_batch(session, &frontier)?;
+
         let mut next = Vec::new();
-        for loc in batch {
-            if depth < max_delta_depth
-                && let Some(base_oid) = loc.delta_base
-                && seen.insert(base_oid)
-            {
-                next.push(base_oid);
+        for chunk in frontier.chunks(OBJECT_LOOKUP_BATCH_SIZE) {
+            let hex_json = encode_json_array(chunk, "oid batch")?;
+            let rows: Vec<PackLocation> = session.fetch_all(
+                "SELECT oid, kind, pack_id, pack_offset, compressed_len, uncompressed_len, delta_base \
+                 FROM git_objects WHERE oid IN (SELECT unhex(value) FROM json_each(?))",
+                &[SqlParam::Text(&hex_json)],
+            )?;
+
+            for loc in rows {
+                if depth < max_delta_depth
+                    && let Some(base_oid) = loc.delta_base
+                    && seen.insert(base_oid)
+                {
+                    next.push(base_oid);
+                }
+                found.insert(loc.oid, loc);
             }
-            found.insert(loc.oid, loc);
         }
+
         frontier = next;
     }
 
     Ok(found.into_values().collect())
 }
 
-fn list_packs_inner<S: SqlSession + ?Sized>(
+pub fn list_packs_inner<S: SqlSession + ?Sized>(
     session: &S,
     include_inline: bool,
 ) -> Result<Vec<PackMeta>, PortError> {
-    let sql = if include_inline {
-        "SELECT pack_id, level, byte_size, object_count, inline_bytes, state, retiring_at, created_at, clean \
-         FROM git_packs ORDER BY created_at ASC"
+    let inline_col = if include_inline {
+        "inline_bytes"
     } else {
-        "SELECT pack_id, level, byte_size, object_count, NULL AS inline_bytes, state, retiring_at, created_at, clean \
-         FROM git_packs ORDER BY created_at ASC"
+        "NULL AS inline_bytes"
     };
-    session.fetch_all(sql, &[])
+
+    session.fetch_all(
+        &format!(
+            "SELECT pack_id, level, byte_size, object_count, {inline_col}, state, retiring_at, created_at, clean \
+             FROM git_packs ORDER BY created_at ASC"
+        ),
+        &[],
+    )
 }
 
 pub fn list_packs<S: SqlSession + ?Sized>(session: &S) -> Result<Vec<PackMeta>, PortError> {
@@ -670,46 +579,28 @@ pub fn list_pack_headers<S: SqlSession + ?Sized>(session: &S) -> Result<Vec<Pack
     list_packs_inner(session, false)
 }
 
-/// Atomically applies a Git push transaction (ref CAS, optional default branch,
-/// pack/object/commit-graph index — inline or merged from `stage_id` — plus
-/// ATProto record writes, signed ATProto commit, outbox entry, and LFS GC
-/// scheduling on ref deletion/updates).
 pub fn commit_push<S: SqlSession + ?Sized>(
     session: &S,
     now: UnixSeconds,
     tx_req: &PushCommitTx,
     stage_id: Option<&str>,
 ) -> Result<(), PortError> {
-    let resolved_pack = match &tx_req.pack {
-        Some(pack) => {
-            let index = match &pack.index {
-                PackIndex::Inline { objects, commits } => {
-                    ResolvedPushIndex::Inline { objects, commits }
-                }
-                PackIndex::Staged { .. } => {
-                    let Some(sid) = stage_id else {
-                        return Err(PortError::Unsupported(
-                            "unresolved staged pack index_key requires a stage_id".to_owned(),
-                        ));
-                    };
-                    ResolvedPushIndex::Staged(sid)
-                }
-            };
-            Some((&pack.meta, index))
-        }
-        None => None,
-    };
+    if let Some(pack) = &tx_req.pack
+        && matches!(pack.index, PackIndex::Staged { .. })
+        && stage_id.is_none()
+    {
+        return Err(PortError::Unsupported(
+            "unresolved staged pack index_key requires a stage_id".to_owned(),
+        ));
+    }
 
     session.transaction(|tx| {
         let meta = schema::require_repo_meta(tx)?;
 
-        // 1. Atomic Ref CAS verification & mutation (+ optional audit reflog)
         apply_ref_updates(tx, now, &tx_req.ref_updates)?;
         if let Some(reflog) = &tx_req.reflog {
             append_reflog_entries(tx, now, &tx_req.ref_updates, reflog)?;
         }
-
-        // 2. Optional default branch update
         if let Some(branch) = &tx_req.new_default_branch {
             tx.exec(
                 "UPDATE repo_meta SET default_branch = ? WHERE id = 1",
@@ -717,8 +608,6 @@ pub fn commit_push<S: SqlSession + ?Sized>(
             )?;
         }
 
-        // 3. Packfile clean-flag invariants + pack/object/commit index (inline
-        //    or merged from staging)
         let existing_active_packs: i64 =
             tx.fetch_one("SELECT COUNT(*) FROM git_packs WHERE state = 'active'", &[])?;
         let has_dirty_ref_op = tx_req.ref_updates.iter().any(|u| {
@@ -728,30 +617,30 @@ pub fn commit_push<S: SqlSession + ?Sized>(
                     RefTransition::Delete { .. } | RefTransition::Advance { .. }
                 )
         });
-        if has_dirty_ref_op || (resolved_pack.is_some() && existing_active_packs > 0) {
+        if has_dirty_ref_op || (tx_req.pack.is_some() && existing_active_packs > 0) {
             tx.exec("UPDATE git_packs SET clean = 0 WHERE state = 'active'", &[])?;
         }
 
-        if let Some((pack_meta_in, index)) = resolved_pack {
-            let mut pack_meta = pack_meta_in.clone();
-            pack_meta.clean = pack_meta_in.clean
-                && pack_meta_in.inline_bytes.is_none()
+        if let Some(pack) = &tx_req.pack {
+            let mut pack_meta = pack.meta.clone();
+            pack_meta.clean = pack.meta.clean
+                && pack.meta.inline_bytes.is_none()
                 && existing_active_packs == 0
                 && !has_dirty_ref_op
                 && !has_non_public_refs(tx)?;
             upsert_pack(tx, &pack_meta)?;
-            match index {
-                ResolvedPushIndex::Staged(sid) => {
-                    merge_staged_index_into_repo(tx, sid, &pack_meta_in.pack_id, false)?;
+
+            match &pack.index {
+                PackIndex::Staged { .. } => {
+                    merge_staged_index_into_repo(tx, stage_id.unwrap(), &pack.meta.pack_id, false)?;
                 }
-                ResolvedPushIndex::Inline { objects, commits } => {
+                PackIndex::Inline { objects, commits } => {
                     insert_objects(tx, objects, false)?;
-                    insert_commits(tx, commits)?;
+                    insert_commits_into(tx, None, commits)?;
                 }
             }
         }
 
-        // 4. ATProto records, signed commit, and transactional outbox
         atproto::apply_record_writes(tx, &meta.did, &tx_req.record_writes)?;
         if let Some(at_commit) = &tx_req.at_commit {
             atproto::upsert_at_commit(tx, at_commit)?;
@@ -760,8 +649,6 @@ pub fn commit_push<S: SqlSession + ?Sized>(
             atproto::insert_outbox(tx, outbox, now)?;
         }
 
-        // 5. Persisted unreferenced LFS GC scheduling when refs are deleted or
-        //    updated on a repo that tracks LFS objects.
         let has_deleted_ref = tx_req
             .ref_updates
             .iter()
@@ -770,7 +657,9 @@ pub fn commit_push<S: SqlSession + ?Sized>(
             .ref_updates
             .iter()
             .any(|u| matches!(u.transition, RefTransition::Advance { .. }));
-        if (has_deleted_ref || has_advanced_ref) && lfs::has_lfs_objects(tx)? {
+        if (has_deleted_ref || has_advanced_ref)
+            && tx.fetch_one::<bool>("SELECT EXISTS(SELECT 1 FROM lfs_objects)", &[])?
+        {
             let due_at = if has_deleted_ref {
                 now
             } else {
@@ -783,51 +672,40 @@ pub fn commit_push<S: SqlSession + ?Sized>(
     })
 }
 
-/// Atomically installs a compacted L1 packfile, updates object locations
-/// (inline or merged from `stage_id`), transitions superseded packs to
-/// `PackState::Retiring`, prunes unreachable commit-graph rows, and clears
-/// `compaction_schedule`.
 pub fn apply_compaction<S: SqlSession + ?Sized>(
     session: &S,
     swap_tx: &CompactionSwapTx,
     stage_id: Option<&str>,
 ) -> Result<(), PortError> {
-    let resolved_objects = match &swap_tx.objects {
-        CompactionIndex::Inline { objects } => ResolvedCompactionIndex::Inline(objects),
-        CompactionIndex::Staged { .. } => {
-            let Some(sid) = stage_id else {
-                return Err(PortError::Unsupported(
-                    "unresolved staged compaction index_key requires a stage_id".to_owned(),
-                ));
-            };
-            ResolvedCompactionIndex::Staged(sid)
-        }
-    };
+    if matches!(swap_tx.objects, CompactionIndex::Staged { .. }) && stage_id.is_none() {
+        return Err(PortError::Unsupported(
+            "unresolved staged compaction index_key requires a stage_id".to_owned(),
+        ));
+    }
 
     session.transaction(|tx| {
         schema::require_repo_meta(tx)?;
-
-        // 1. Insert the new consolidated L1 pack metadata row.
         upsert_pack(tx, &swap_tx.new_pack)?;
 
-        // 2. Re-point surviving reachable objects to the new L1 pack.
-        match resolved_objects {
-            ResolvedCompactionIndex::Staged(sid) => {
-                merge_staged_index_into_repo(tx, sid, &swap_tx.new_pack.pack_id, true)?;
+        match &swap_tx.objects {
+            CompactionIndex::Staged { .. } => {
+                merge_staged_index_into_repo(
+                    tx,
+                    stage_id.unwrap(),
+                    &swap_tx.new_pack.pack_id,
+                    true,
+                )?;
             }
-            ResolvedCompactionIndex::Inline(objects) => {
-                insert_objects(tx, objects, true)?;
-            }
+            CompactionIndex::Inline { objects } => insert_objects(tx, objects, true)?,
         }
 
-        // 3. Remove pruned/unreachable object rows still pointing to retired
-        //    packs and transition those packs to `retiring`.
         let retire_ids: Vec<&str> = swap_tx
             .retire_pack_ids
             .iter()
             .map(String::as_str)
             .filter(|&id| id != swap_tx.new_pack.pack_id)
             .collect();
+
         if !retire_ids.is_empty() {
             let retire_json = encode_json_array(&retire_ids, "retire_pack_ids")?;
             tx.exec(
@@ -844,8 +722,6 @@ pub fn apply_compaction<S: SqlSession + ?Sized>(
             )?;
         }
 
-        // 4. Invalidate `clean` if concurrent packs, non-public refs, or
-        //    concurrent ref mutations since the compaction snapshot exist.
         let active_count: i64 =
             tx.fetch_one("SELECT COUNT(*) FROM git_packs WHERE state = 'active'", &[])?;
         let refs_changed = if let Some(expected) = swap_tx.expected_refs_digest.as_deref() {
@@ -853,26 +729,22 @@ pub fn apply_compaction<S: SqlSession + ?Sized>(
                 "SELECT name, oid FROM git_refs ORDER BY name ASC",
                 &[],
             )?;
-            let live =
-                refs_snapshot_digest(live_refs.iter().map(|(name, oid)| (name.as_str(), oid)));
-            live != expected
+            refs_snapshot_digest(live_refs.iter().map(|(n, o)| (n.as_str(), o))) != expected
         } else {
             false
         };
+
         if active_count != 1 || has_non_public_refs(tx)? || refs_changed {
             tx.exec("UPDATE git_packs SET clean = 0 WHERE state = 'active'", &[])?;
         }
 
-        // 5. Prune commit-graph rows for unreachable commits and clear
-        //    schedule.
         tx.exec(
             "DELETE FROM git_commits \
              WHERE NOT EXISTS (SELECT 1 FROM git_objects WHERE git_objects.oid = git_commits.oid)",
             &[],
         )?;
-        tx.exec("DELETE FROM compaction_schedule WHERE id = 1", &[])?;
 
-        Ok(())
+        tx.exec("DELETE FROM compaction_schedule WHERE id = 1", &[])
     })
 }
 
@@ -882,6 +754,7 @@ pub fn schedule_compaction<S: SqlSession + ?Sized>(
     delay_secs: u64,
 ) -> Result<(), PortError> {
     let at = add_secs_clamped(now, delay_secs);
+
     session.exec(
         "INSERT OR REPLACE INTO compaction_schedule (id, scheduled_at) VALUES (1, ?)",
         &[SqlParam::from(at)],

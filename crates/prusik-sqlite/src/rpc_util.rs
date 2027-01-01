@@ -27,8 +27,7 @@ pub struct AdmitJtiReq {
 }
 
 /// Transparent wrapper serializing `Option<Bytes>` identically to
-/// `Option<String>` (`null` or a standard Base64 string) so RPC callers pass
-/// typed bytes without manual Base64 encoding or decoding.
+/// `Option<String>` (`null` or a standard Base64 string).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct OptB64Bytes(#[serde(with = "opt_b64_bytes")] pub Option<Bytes>);
@@ -67,6 +66,7 @@ pub fn parse_payload<T: DeserializeOwned>(
     } else {
         payload_json
     };
+
     serde_json::from_str(raw)
         .map_err(|err| PortError::InvalidInput(format!("invalid {method} payload: {err}")))
 }
@@ -93,42 +93,32 @@ pub fn encode_result<T: Serialize>(res: &Result<T, PortError>) -> String {
     }
 }
 
-/// Returns `Some(message)` when `err` represents an unexpected server/storage
-/// failure that Durable Object hosts should log, or `None` for normal client
-/// / domain errors (`NotFound`, `CasConflict`, `InvalidSwap`, `InvalidInput`,
-/// `AlreadyExists`, `Unauthorized`).
 pub fn unexpected_rpc_error(err: &PortError) -> Option<String> {
-    if err.is_expected_rpc_error() {
-        None
-    } else {
-        Some(err.to_string())
-    }
+    (!err.is_expected_rpc_error()).then(|| err.to_string())
 }
 
 pub fn encode_b64(bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(bytes)
 }
 
-pub fn decode_b64(raw: &str) -> Result<Bytes, PortError> {
+fn decode_b64_de<E: serde::de::Error>(s: &str) -> Result<Bytes, E> {
     BASE64_STANDARD
-        .decode(raw)
+        .decode(s)
         .map(Bytes::from)
-        .map_err(|err| PortError::InvalidInput(format!("invalid base64 payload: {err}")))
+        .map_err(E::custom)
 }
 
 pub mod b64_bytes {
     use bytes::Bytes;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    use super::{decode_b64, encode_b64};
-
-    pub fn serialize<S: Serializer>(value: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_b64(value))
+    pub fn serialize<S: Serializer>(bytes: &Bytes, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::encode_b64(bytes))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        decode_b64(&raw).map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+        let s = String::deserialize(d)?;
+        super::decode_b64_de(&s)
     }
 }
 
@@ -136,25 +126,16 @@ pub mod opt_b64_bytes {
     use bytes::Bytes;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    use super::{decode_b64, encode_b64};
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<Bytes>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(bytes) => serializer.serialize_some(&encode_b64(bytes)),
-            None => serializer.serialize_none(),
+    pub fn serialize<S: Serializer>(val: &Option<Bytes>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(bytes) => s.serialize_some(&super::encode_b64(bytes)),
+            None => s.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Bytes>, D::Error> {
-        let opt = Option::<String>::deserialize(deserializer)?;
-        opt.as_deref()
-            .map(decode_b64)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Bytes>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| super::decode_b64_de(&s))
             .transpose()
-            .map_err(serde::de::Error::custom)
     }
 }

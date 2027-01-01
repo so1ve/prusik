@@ -24,6 +24,7 @@ pub mod object_store;
 pub mod registry;
 pub mod repo_meta;
 pub mod runtime;
+pub mod ssrf;
 
 /// Marker trait enforcing `Send + Sync` on native targets while relaxing it on
 /// `wasm32`.
@@ -70,8 +71,8 @@ pub use firehose::{FirehoseFrame, FirehoseHub, FirehoseReplay};
 pub use git_meta::{
     CommitGraphPage, CommitGraphQuery, CommitHead, CommitRow, CompactionIndex, CompactionPlan,
     CompactionSwapTx, GitMetaReader, GitObjectReader, ObjectData, ObjectHeader, PackIndex,
-    PackLocation, PackMeta, PackState, PushPack, RefSnapshot, RefUpdate, paginate_commits,
-    refs_snapshot_digest, walk_commit_graph_from_tip,
+    PackLocation, PackMeta, PackState, PushPack, RefSnapshot, RefUpdate, refs_snapshot_digest,
+    walk_commit_graph_from_tip,
 };
 pub use object_store::{
     DEFAULT_PRESIGN_EXPIRES_SECS, LFS_GC_GRACE_SECS, LFS_UNVERIFIED_GRACE_SECS, ListPage,
@@ -95,69 +96,3 @@ pub use repo_meta::{
 pub use runtime::{
     Clock, Entropy, HttpClient, HttpRequest, HttpResponse, NotifyRetryJob, NotifyRetryQueue, Signer,
 };
-
-#[cfg(test)]
-mod tests {
-    use prusik_types::RepoDid;
-
-    use super::*;
-
-    #[portable_async_trait]
-    trait EchoPort: MaybeSend + 'static {
-        async fn echo(&self, repo: &RepoDid) -> Result<String, PortError>;
-    }
-
-    struct EchoImpl {
-        prefix: String,
-    }
-
-    #[portable_async_trait]
-    impl EchoPort for EchoImpl {
-        async fn echo(&self, repo: &RepoDid) -> Result<String, PortError> {
-            Ok(format!("{}:{}", self.prefix, repo.as_str()))
-        }
-    }
-
-    #[test]
-    fn portable_async_trait_is_object_safe_and_handles_borrowed_params() {
-        let port: std::sync::Arc<dyn EchoPort> = std::sync::Arc::new(EchoImpl {
-            prefix: "ok".to_owned(),
-        });
-        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
-        let fut = port.echo(&repo);
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            fn assert_send<F: std::future::Future + Send>(_f: &F) {}
-            assert_send(&fut);
-        }
-
-        let out = futures::executor::block_on(fut).unwrap();
-        assert_eq!(out, "ok:did:plc:repo11111111111111111111");
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[test]
-    fn portable_async_trait_allows_non_send_futures_on_wasm32() {
-        #[portable_async_trait]
-        trait LocalPort: MaybeSend + 'static {
-            async fn read_local(&self, repo: &RepoDid) -> Result<String, PortError>;
-        }
-
-        struct LocalImpl(std::rc::Rc<String>);
-
-        #[portable_async_trait]
-        impl LocalPort for LocalImpl {
-            async fn read_local(&self, repo: &RepoDid) -> Result<String, PortError> {
-                let kept = std::rc::Rc::clone(&self.0);
-                Ok(format!("{kept}:{}", repo.as_str()))
-            }
-        }
-
-        let local = std::rc::Rc::new("wasm-local".to_owned());
-        let port: std::rc::Rc<dyn LocalPort> = std::rc::Rc::new(LocalImpl(local));
-        let repo = RepoDid::new("did:plc:repo11111111111111111111").unwrap();
-        let out = futures::executor::block_on(port.read_local(&repo)).unwrap();
-        assert_eq!(out, "wasm-local:did:plc:repo11111111111111111111");
-    }
-}

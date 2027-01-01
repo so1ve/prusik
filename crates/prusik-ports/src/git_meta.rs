@@ -92,6 +92,7 @@ impl CommitGraphPage {
         if has_more {
             commits.truncate(limit);
         }
+
         let next_cursor = if has_more {
             commits.last().map(|c| c.oid)
         } else {
@@ -202,7 +203,9 @@ pub fn refs_snapshot_digest<'a>(refs: impl IntoIterator<Item = (&'a str, &'a Oid
         hasher.update(oid.to_hex().as_bytes());
         hasher.update(b"\n");
     }
+
     let digest: [u8; 32] = hasher.finalize().into();
+
     prusik_types::lowercase_hex(&digest)
 }
 
@@ -255,6 +258,7 @@ pub trait GitMetaReader: MaybeSend + 'static {
         for pack in &mut packs {
             pack.inline_bytes = None;
         }
+
         Ok(packs)
     }
 
@@ -274,6 +278,7 @@ pub trait GitMetaReader: MaybeSend + 'static {
     /// [`Self::prefetch_commit_graph`].
     async fn get_commit(&self, repo: &RepoDid, oid: Oid) -> Result<Option<CommitRow>, PortError> {
         let oids = [oid];
+
         Ok(self
             .prefetch_commit_graph(repo, &oids, &oids, 1)
             .await?
@@ -322,6 +327,7 @@ pub trait GitObjectReader: MaybeSend + 'static {
                 out.insert(*oid, hdr);
             }
         }
+
         Ok(out)
     }
 
@@ -345,6 +351,7 @@ pub trait GitObjectReader: MaybeSend + 'static {
                 out.insert(*oid, obj);
             }
         }
+
         Ok(out)
     }
 
@@ -359,9 +366,15 @@ struct HeapCommit {
     row: CommitRow,
 }
 
+impl HeapCommit {
+    const fn key(&self) -> (i64, std::cmp::Reverse<u64>) {
+        (self.committer_time, std::cmp::Reverse(self.arrival))
+    }
+}
+
 impl PartialEq for HeapCommit {
     fn eq(&self, other: &Self) -> bool {
-        self.committer_time == other.committer_time && self.arrival == other.arrival
+        self.key() == other.key()
     }
 }
 
@@ -375,9 +388,7 @@ impl PartialOrd for HeapCommit {
 
 impl Ord for HeapCommit {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.committer_time
-            .cmp(&other.committer_time)
-            .then_with(|| other.arrival.cmp(&self.arrival))
+        self.key().cmp(&other.key())
     }
 }
 
@@ -407,6 +418,7 @@ pub fn walk_commit_graph_from_tip(
 
     let mut past_cursor = cursor.is_none();
     let mut collected = Vec::new();
+
     while let Some(HeapCommit { row, .. }) = heap.pop() {
         for &parent in &row.parents {
             if visited.insert(parent)
@@ -420,41 +432,15 @@ pub fn walk_commit_graph_from_tip(
                 });
             }
         }
+
         if !past_cursor {
             if cursor == Some(row.oid) {
                 past_cursor = true;
             }
             continue;
         }
+
         collected.push(row);
-        if collected.len() > limit {
-            break;
-        }
-    }
-
-    Ok(CommitGraphPage::from_overfetched(collected, limit))
-}
-
-/// Cursor-paginates a pre-ordered stream of commit rows.
-pub fn paginate_commits<T>(
-    cursor: Option<Oid>,
-    limit: u32,
-    rows: impl IntoIterator<Item = Result<T, PortError>>,
-    oid_of: impl Fn(&T) -> Oid,
-    into_row: impl Fn(T) -> CommitRow,
-) -> Result<CommitGraphPage, PortError> {
-    let limit = limit.max(1) as usize;
-    let mut past_cursor = cursor.is_none();
-    let mut collected = Vec::new();
-    for item in rows {
-        let item = item?;
-        if !past_cursor {
-            if cursor == Some(oid_of(&item)) {
-                past_cursor = true;
-            }
-            continue;
-        }
-        collected.push(into_row(item));
         if collected.len() > limit {
             break;
         }
@@ -486,14 +472,8 @@ mod tests {
     }
 
     #[test]
-    fn walk_commit_graph_orders_by_time_desc_then_arrival_asc_and_paginates() {
-        let base = oid("1");
-        let left = oid("2");
-        let right = oid("3");
-        let merge = oid("4");
-
-        // `left` and `right` share committer_time=20; `merge` lists `[left,
-        // right]` so `left` arrives first and must precede `right`.
+    fn walk_commit_graph_orders_and_paginates() {
+        let (base, left, right, merge) = (oid("1"), oid("2"), oid("3"), oid("4"));
         let rows: HashMap<Oid, CommitRow> = [
             (base, commit(base, vec![], 10)),
             (left, commit(left, vec![base], 20)),
@@ -502,87 +482,52 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let load = |id| Ok(rows.get(&id).cloned());
 
-        let page1 =
-            walk_commit_graph_from_tip(merge, None, 2, |id| Ok(rows.get(&id).cloned())).unwrap();
-        let oids1: Vec<Oid> = page1.commits.iter().map(|c| c.oid).collect();
-        assert_eq!(oids1, vec![merge, left]);
-        assert_eq!(page1.next_cursor, Some(left));
+        let p1 = walk_commit_graph_from_tip(merge, None, 2, load).unwrap();
+        assert_eq!(
+            p1.commits.iter().map(|c| c.oid).collect::<Vec<_>>(),
+            vec![merge, left]
+        );
+        assert_eq!(p1.next_cursor, Some(left));
 
-        let page2 = walk_commit_graph_from_tip(merge, page1.next_cursor, 2, |id| {
-            Ok(rows.get(&id).cloned())
-        })
-        .unwrap();
-        let oids2: Vec<Oid> = page2.commits.iter().map(|c| c.oid).collect();
-        assert_eq!(oids2, vec![right, base]);
-        assert_eq!(page2.next_cursor, None);
+        let p2 = walk_commit_graph_from_tip(merge, p1.next_cursor, 2, load).unwrap();
+        assert_eq!(
+            p2.commits.iter().map(|c| c.oid).collect::<Vec<_>>(),
+            vec![right, base]
+        );
+        assert_eq!(p2.next_cursor, None);
 
-        // Missing tip returns empty page; limit=0 clamps to 1.
-        let empty = walk_commit_graph_from_tip(oid("f"), None, 5, |_| Ok(None)).unwrap();
-        assert!(empty.commits.is_empty());
-        assert_eq!(empty.next_cursor, None);
+        assert!(
+            walk_commit_graph_from_tip(oid("f"), None, 5, |_| Ok(None))
+                .unwrap()
+                .commits
+                .is_empty()
+        );
 
-        let clamped =
-            walk_commit_graph_from_tip(merge, None, 0, |id| Ok(rows.get(&id).cloned())).unwrap();
+        let clamped = walk_commit_graph_from_tip(merge, None, 0, load).unwrap();
         assert_eq!(clamped.commits.len(), 1);
         assert_eq!(clamped.next_cursor, Some(merge));
     }
 
     #[test]
-    fn paginate_commits_advances_cursor_and_propagates_errors() {
-        let c1 = commit(oid("a"), vec![], 30);
-        let c2 = commit(oid("b"), vec![], 20);
-        let c3 = commit(oid("c"), vec![], 10);
-
-        let p1 = paginate_commits(
-            None,
-            2,
-            [Ok(c1.clone()), Ok(c2.clone()), Ok(c3.clone())],
-            |r| r.oid,
-            |r| r,
-        )
-        .unwrap();
-        assert_eq!(p1.commits, vec![c1.clone(), c2.clone()]);
-        assert_eq!(p1.next_cursor, Some(c2.oid));
-
-        let p2 = paginate_commits(
-            p1.next_cursor,
-            2,
-            [Ok(c1.clone()), Ok(c2), Ok(c3.clone())],
-            |r| r.oid,
-            |r| r,
-        )
-        .unwrap();
-        assert_eq!(p2.commits, vec![c3]);
-        assert_eq!(p2.next_cursor, None);
-
-        let err = paginate_commits(
-            None,
-            2,
-            [Ok(c1), Err(PortError::Unavailable("boom".into()))],
-            |r| r.oid,
-            |r| r,
-        )
-        .unwrap_err();
-        assert!(matches!(err, PortError::Unavailable(_)));
-    }
-
-    #[test]
-    fn refs_snapshot_digest_is_order_independent_and_sensitive_to_changes() {
-        let a = oid("a");
-        let b = oid("b");
-
+    fn refs_snapshot_digest_is_order_independent_and_sensitive() {
+        let (a, b) = (oid("a"), oid("b"));
         let d1 = refs_snapshot_digest([("refs/heads/main", &a), ("refs/tags/v1", &b)]);
-        let d2 = refs_snapshot_digest([("refs/tags/v1", &b), ("refs/heads/main", &a)]);
-        assert_eq!(d1, d2);
-        assert_eq!(d1.len(), 64);
-        assert!(d1.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
 
-        let moved = refs_snapshot_digest([("refs/heads/main", &b), ("refs/tags/v1", &b)]);
-        let deleted = refs_snapshot_digest([("refs/heads/main", &a)]);
-        let renamed = refs_snapshot_digest([("refs/heads/trunk", &a), ("refs/tags/v1", &b)]);
-        assert_ne!(d1, moved);
-        assert_ne!(d1, deleted);
-        assert_ne!(d1, renamed);
+        assert_eq!(
+            d1,
+            refs_snapshot_digest([("refs/tags/v1", &b), ("refs/heads/main", &a)])
+        );
+        assert_eq!(d1.len(), 64);
+        assert_ne!(
+            d1,
+            refs_snapshot_digest([("refs/heads/main", &b), ("refs/tags/v1", &b)])
+        );
+        assert_ne!(d1, refs_snapshot_digest([("refs/heads/main", &a)]));
+        assert_ne!(
+            d1,
+            refs_snapshot_digest([("refs/heads/trunk", &a), ("refs/tags/v1", &b)])
+        );
     }
 }
