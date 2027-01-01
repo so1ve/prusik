@@ -68,6 +68,19 @@ pub struct PackTransferOptions {
     pub include_tag: bool,
 }
 
+impl PackTransferOptions {
+    pub fn try_apply_token(&mut self, token: &str) -> bool {
+        match token {
+            "ofs-delta" => self.ofs_delta = true,
+            "thin-pack" => self.thin_pack = true,
+            "include-tag" => self.include_tag = true,
+            _ => return false,
+        }
+
+        true
+    }
+}
+
 /// Common fetch/negotiation arguments parsed identically in protocol v1 and
 /// protocol v2 `upload-pack` requests.
 #[derive(Default)]
@@ -153,6 +166,7 @@ pub fn parse_upload_pack_request(
     if caps_section.iter().any(|l| l.starts_with(b"command=")) {
         return upload_v2::parse_v2_request(&caps_section, &args_section, expected_format);
     }
+
     upload_v1::parse_v1_upload_pack(body, expected_format).map(UploadPackRequest::V1)
 }
 
@@ -176,12 +190,14 @@ pub fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GitErro
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|err| GitError::Protocol(format!("invalid gzip body: {err}")))?;
+
     if out.len() > max_bytes {
         return Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes {
             actual: out.len() as u64,
             limit: max_bytes as u64,
         }));
     }
+
     Ok(out)
 }
 

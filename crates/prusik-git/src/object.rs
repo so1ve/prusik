@@ -17,36 +17,32 @@ pub fn extract_commit_row(
     data: &[u8],
     format: ObjectFormat,
 ) -> Result<CommitRow, GitError> {
-    let commit = gix_object::CommitRef::from_bytes(data, format.kind()).map_err(|e| {
-        GitError::CorruptObject {
-            oid: Some(oid),
-            message: format!("invalid commit object: {e}"),
-        }
-    })?;
+    let corrupt = |ctx: &str, e: &dyn std::fmt::Display| GitError::CorruptObject {
+        oid: Some(oid),
+        message: format!("invalid commit {ctx}: {e}"),
+    };
+
+    let commit = gix_object::CommitRef::from_bytes(data, format.kind())
+        .map_err(|e| corrupt("object", &e))?;
+
     let tree_oid = Oid::from(commit.tree());
     let parents: Vec<Oid> = commit.parents().map(Oid::from).collect();
-    let author_sig = commit.author().map_err(|e| GitError::CorruptObject {
-        oid: Some(oid),
-        message: format!("invalid commit author: {e}"),
-    })?;
-    let committer_sig = commit.committer().map_err(|e| GitError::CorruptObject {
-        oid: Some(oid),
-        message: format!("invalid commit committer: {e}"),
-    })?;
-    let author_time = author_sig
+    let author_time = commit
+        .author()
+        .map_err(|e| corrupt("author", &e))?
         .time()
-        .map_err(|e| GitError::CorruptObject {
-            oid: Some(oid),
-            message: format!("invalid commit author timestamp: {e}"),
-        })?
+        .map_err(|e| corrupt("author timestamp", &e))?
         .seconds;
-    let committer_time = committer_sig
+    let committer_time = commit
+        .committer()
+        .map_err(|e| corrupt("committer", &e))?
         .time()
         .map_err(|e| GitError::CorruptObject {
             oid: Some(oid),
             message: format!("invalid commit committer timestamp: {e}"),
         })?
         .seconds;
+
     let author_line = String::from_utf8_lossy(commit.author.as_ref())
         .trim()
         .to_string();
@@ -76,6 +72,7 @@ pub fn parse_tag_header(
             message: format!("invalid tag object: {e}"),
         }
     })?;
+
     Ok((Oid::from(tag.target()), kind_from_gix(tag.target_kind)))
 }
 
@@ -84,45 +81,8 @@ pub fn parse_tag_header(
 pub fn parse_tag_target(bytes: &[u8], format: ObjectFormat) -> Option<Oid> {
     let tag = gix_object::TagRef::from_bytes(bytes, format.kind()).ok()?;
     let oid = Oid::from(tag.target());
+
     (oid.format() == format).then_some(oid)
-}
-
-/// A single entry decoded from a raw Git tree object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedTreeEntry<'a> {
-    pub name: &'a [u8],
-    pub oid: Oid,
-    pub is_tree: bool,
-    pub is_blob: bool,
-}
-
-/// Parses all entries from a raw Git tree object using
-/// `gix_object::TreeRefIter`.
-pub fn parse_tree_entries<'a>(
-    bytes: &'a [u8],
-    format: ObjectFormat,
-) -> Result<Vec<ParsedTreeEntry<'a>>, GitError> {
-    let mut out = Vec::new();
-    for entry in gix_object::TreeRefIter::from_bytes(bytes, format.kind()) {
-        let entry = entry.map_err(|e| GitError::CorruptObject {
-            oid: None,
-            message: format!("invalid tree entry: {e}"),
-        })?;
-        let kind = entry.mode.kind();
-        let is_tree = matches!(kind, EntryKind::Tree);
-        let is_blob = matches!(
-            kind,
-            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link
-        );
-        let oid = Oid::from(entry.oid.to_owned());
-        out.push(ParsedTreeEntry {
-            name: entry.filename.as_ref(),
-            oid,
-            is_tree,
-            is_blob,
-        });
-    }
-    Ok(out)
 }
 
 /// Iterates child `(oid, kind)` references inside a raw Git tree object,
@@ -142,11 +102,13 @@ pub fn iter_tree_children<'a>(
                 }));
             }
         };
+
         let child_kind = match entry.mode.kind() {
             EntryKind::Commit => return None,
             EntryKind::Tree => ObjectKind::Tree,
             EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => ObjectKind::Blob,
         };
+
         Some(Ok((Oid::from(entry.oid.to_owned()), child_kind)))
     })
 }

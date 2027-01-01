@@ -2,30 +2,19 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid};
 
 use crate::error::GitError;
 
-/// Incremental packfile / Git object hasher supporting both SHA-1 (with
-/// collision-attack detection via `sha1dc`) and SHA-256.
-pub struct PackHasher(gix_hash::Hasher);
+/// Computes the raw digest of `bytes` under `format` (with SHA-1 collision
+/// detection via `sha1dc`).
+pub fn try_hash_bytes(format: ObjectFormat, bytes: &[u8]) -> Result<Oid, GitError> {
+    let mut hasher = gix_hash::hasher(format.kind());
+    hasher.update(bytes);
 
-impl PackHasher {
-    pub fn new(format: ObjectFormat) -> Self {
-        Self(gix_hash::hasher(format.kind()))
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    /// Finalizes the digest, returning an error if SHA-1 collision detection
-    /// triggers.
-    pub fn try_finalize(self) -> Result<Oid, GitError> {
-        self.0
-            .try_finalize()
-            .map(Oid::from)
-            .map_err(|err| GitError::CorruptObject {
-                oid: None,
-                message: err.to_string(),
-            })
-    }
+    hasher
+        .try_finalize()
+        .map(Oid::from)
+        .map_err(|err| GitError::CorruptObject {
+            oid: None,
+            message: err.to_string(),
+        })
 }
 
 /// Computes the canonical Git object hash (`"<kind> <len>\0<data>"`) for

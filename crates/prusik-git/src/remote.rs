@@ -99,11 +99,13 @@ impl RemoteDiscovery {
         {
             return Some(branch);
         }
+
         let head_oid = self
             .refs
             .iter()
             .find(|r| r.name == "HEAD")
             .and_then(|r| r.oid)?;
+
         self.refs.iter().find_map(|r| {
             if r.oid == Some(head_oid) {
                 r.name
@@ -123,20 +125,35 @@ struct RemoteClient<'a> {
 }
 
 impl RemoteClient<'_> {
-    async fn get_info_refs(&self) -> Result<Bytes, GitError> {
-        let info_url = endpoint_url(self.url, "info/refs", Some("service=git-upload-pack"))?;
-        let mut req = HttpRequest::get(info_url);
-        apply_common_headers(&mut req, self.auth, true)?;
-        req.headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static(UPLOAD_PACK_ADVERT_MIME),
-        );
+    async fn send(
+        &self,
+        stage: &str,
+        mut req: HttpRequest,
+        protocol_v2: bool,
+        accept: &'static str,
+    ) -> Result<Bytes, GitError> {
+        apply_common_headers(&mut req, self.auth, protocol_v2)?;
+        req.headers
+            .insert(header::ACCEPT, HeaderValue::from_static(accept));
 
         let resp = self.http.execute(req).await?;
         if !resp.status.is_success() {
-            return Err(http_status_error("info/refs", resp.status, &resp.body));
+            return Err(http_status_error(stage, resp.status, &resp.body));
         }
+
         Ok(resp.body)
+    }
+
+    async fn get_info_refs(&self) -> Result<Bytes, GitError> {
+        let info_url = endpoint_url(self.url, "info/refs", Some("service=git-upload-pack"))?;
+
+        self.send(
+            "info/refs",
+            HttpRequest::get(info_url),
+            true,
+            UPLOAD_PACK_ADVERT_MIME,
+        )
+        .await
     }
 
     async fn post_upload_pack(
@@ -151,21 +168,13 @@ impl RemoteClient<'_> {
         if let Some(limit) = max_response_bytes {
             req = req.with_max_response_bytes(limit);
         }
-        apply_common_headers(&mut req, self.auth, protocol_v2)?;
         req.headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(UPLOAD_PACK_REQUEST_MIME),
         );
-        req.headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static(UPLOAD_PACK_RESULT_MIME),
-        );
 
-        let resp = self.http.execute(req).await?;
-        if !resp.status.is_success() {
-            return Err(http_status_error(stage, resp.status, &resp.body));
-        }
-        Ok(resp.body)
+        self.send(stage, req, protocol_v2, UPLOAD_PACK_RESULT_MIME)
+            .await
     }
 
     async fn discover_v2_ls_refs(&self, cap_lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
@@ -177,10 +186,9 @@ impl RemoteClient<'_> {
             if line.is_empty() {
                 continue;
             }
-            if let Some(val) = line.strip_prefix("object-format=") {
-                object_format = ObjectFormat::from_capability(val).ok_or_else(|| {
-                    GitError::Protocol(format!("remote advertised unknown object-format={val}"))
-                })?;
+
+            if let Some(fmt) = parse_remote_object_format(line)? {
+                object_format = fmt;
             }
             capabilities.push(line.to_string());
         }
@@ -202,20 +210,12 @@ impl RemoteClient<'_> {
         pkt::write_flush(&mut body);
 
         let resp_body = self.post_upload_pack("ls-refs", body, true, None).await?;
-        for frame in pkt::parse_pkt_lines(&resp_body, None) {
-            let (pkt, _) = frame?;
-            match pkt {
-                PktLine::Flush | PktLine::ResponseEnd => break,
-                PktLine::Delim => continue,
-                PktLine::Data(raw) => {
-                    if let Some((remote_ref, head_symref)) = parse_ls_refs_line(raw, object_format)?
-                    {
-                        if let Some(symref) = head_symref {
-                            discovery.head_symref = Some(symref);
-                        }
-                        discovery.refs.push(remote_ref);
-                    }
+        for raw in collect_pkt_data_until_flush(pkt::parse_pkt_lines(&resp_body, None))? {
+            if let Some((remote_ref, head_symref)) = parse_ls_refs_line(raw, object_format)? {
+                if let Some(symref) = head_symref {
+                    discovery.head_symref = Some(symref);
                 }
+                discovery.refs.push(remote_ref);
             }
         }
 
@@ -232,12 +232,15 @@ impl RemoteClient<'_> {
         let mut body = write_v2_command_header("fetch", discovery)?;
         pkt::write_str(&mut body, "ofs-delta\n")?;
         pkt::write_str(&mut body, "no-progress\n")?;
+
         for oid in wants {
             pkt::write_str(&mut body, &format!("want {oid}\n"))?;
         }
+
         for oid in haves {
             pkt::write_str(&mut body, &format!("have {oid}\n"))?;
         }
+
         pkt::write_str(&mut body, "done\n")?;
         pkt::write_flush(&mut body);
 
@@ -260,28 +263,26 @@ impl RemoteClient<'_> {
         haves: &[Oid],
         limits: &PackLimits,
     ) -> Result<Bytes, GitError> {
-        let mut caps = Vec::new();
-        let use_sideband = if discovery.has_capability("side-band-64k") {
-            caps.push("side-band-64k".to_string());
-            true
-        } else if discovery.has_capability("side-band") {
-            caps.push("side-band".to_string());
-            true
-        } else {
-            false
-        };
-        if discovery.has_capability("ofs-delta") {
-            caps.push("ofs-delta".to_string());
+        let mut caps: Vec<String> = Vec::new();
+        let use_sideband = ["side-band-64k", "side-band"]
+            .into_iter()
+            .find(|c| discovery.has_capability(c))
+            .map(|c| caps.push(c.to_string()))
+            .is_some();
+
+        for cap in ["ofs-delta", "no-progress"] {
+            if discovery.has_capability(cap) {
+                caps.push(cap.to_string());
+            }
         }
-        if discovery.has_capability("no-progress") {
-            caps.push("no-progress".to_string());
-        }
+
         if discovery.has_capability("object-format") {
             caps.push(format!(
                 "object-format={}",
                 discovery.object_format.capability()
             ));
         }
+
         if discovery.has_capability("agent") {
             caps.push(format!("agent={DEFAULT_AGENT}"));
         }
@@ -294,10 +295,13 @@ impl RemoteClient<'_> {
                 pkt::write_str(&mut body, &format!("want {oid}\n"))?;
             }
         }
+
         pkt::write_flush(&mut body);
+
         for oid in haves {
             pkt::write_str(&mut body, &format!("have {oid}\n"))?;
         }
+
         pkt::write_str(&mut body, "done\n")?;
 
         let resp_body = self
@@ -393,6 +397,7 @@ pub async fn fetch_remote_pack(
             "remote upload-pack response did not contain a valid Git PACK".into(),
         ));
     }
+
     limits.check_pack_bytes(pack.len() as u64)?;
 
     Ok(pack)
@@ -401,6 +406,7 @@ pub async fn fetch_remote_pack(
 fn validate_unique_oids(oids: &[Oid], format: ObjectFormat) -> Result<Vec<Oid>, GitError> {
     let mut seen = HashSet::with_capacity(oids.len());
     let mut unique = Vec::with_capacity(oids.len());
+
     for &oid in oids {
         if oid.format() != format {
             return Err(GitError::UnsupportedObjectFormat {
@@ -412,6 +418,7 @@ fn validate_unique_oids(oids: &[Oid], format: ObjectFormat) -> Result<Vec<Oid>, 
             unique.push(oid);
         }
     }
+
     Ok(unique)
 }
 
@@ -420,12 +427,8 @@ fn parse_ls_refs_line(
     object_format: ObjectFormat,
 ) -> Result<Option<(RemoteRef, Option<String>)>, GitError> {
     let line = decode_remote_line(raw)?;
-    if let Some(err_msg) = line.strip_prefix("ERR ") {
-        return Err(GitError::Protocol(format!(
-            "remote ls-refs error: {}",
-            err_msg.trim()
-        )));
-    }
+    check_remote_err_prefix(line.as_bytes(), "remote ls-refs error")?;
+
     if line.is_empty() {
         return Ok(None);
     }
@@ -449,6 +452,7 @@ fn parse_ls_refs_line(
 
     let mut peeled = None;
     let mut head_symref = None;
+
     for attr in parts {
         if let Some(target) = attr.strip_prefix("symref-target:") {
             if ref_name == "HEAD" {
@@ -492,10 +496,8 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
     if let Some(cap_bytes) = cap_bytes {
         let cap_text = decode_remote_line(cap_bytes)?;
         for token in cap_text.split_whitespace() {
-            if let Some(val) = token.strip_prefix("object-format=") {
-                object_format = ObjectFormat::from_capability(val).ok_or_else(|| {
-                    GitError::Protocol(format!("remote advertised unknown object-format={val}"))
-                })?;
+            if let Some(fmt) = parse_remote_object_format(token)? {
+                object_format = fmt;
             } else if let Some(target) = token.strip_prefix("symref=HEAD:") {
                 head_symref = Some(target.to_string());
             }
@@ -505,34 +507,24 @@ fn parse_v1_discovery(lines: &[&[u8]]) -> Result<RemoteDiscovery, GitError> {
 
     let mut refs: Vec<RemoteRef> = Vec::new();
 
-    // Parse first ref line (ignoring the empty-repo `capabilities^{}`
-    // placeholder).
-    let first_ref_line = decode_remote_line(first_ref_bytes)?;
-    if let Some(err_msg) = first_ref_line.strip_prefix("ERR ") {
-        return Err(GitError::Protocol(format!(
-            "remote info/refs error: {}",
-            err_msg.trim()
-        )));
-    }
-    if !first_ref_line.is_empty() {
-        let (oid_hex, ref_name) = split_v1_ref_line(first_ref_line)?;
-        let oid = parse_typed_oid(oid_hex, object_format)?;
-        if ref_name != "capabilities^{}" {
-            refs.push(RemoteRef {
-                name: ref_name.to_string(),
-                oid: Some(oid),
-                peeled: None,
-            });
-        }
-    }
-
-    for &raw in rest {
+    for (idx, raw) in std::iter::once(first_ref_bytes)
+        .chain(rest.iter().copied())
+        .enumerate()
+    {
         let line = decode_remote_line(raw)?;
+        if idx == 0 {
+            check_remote_err_prefix(line.as_bytes(), "remote info/refs error")?;
+        }
         if line.is_empty() {
             continue;
         }
+
         let (oid_hex, ref_name) = split_v1_ref_line(line)?;
         let oid = parse_typed_oid(oid_hex, object_format)?;
+        if idx == 0 && ref_name == "capabilities^{}" {
+            continue;
+        }
+
         if let Some(base_ref) = ref_name.strip_suffix("^{}") {
             if let Some(prev) = refs.iter_mut().rev().find(|r| r.name == base_ref) {
                 prev.peeled = Some(oid);
@@ -569,6 +561,7 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
 
     for frame in pkt::parse_pkt_lines(body, None) {
         let (pkt, _) = frame?;
+
         match pkt {
             PktLine::Flush | PktLine::ResponseEnd => break,
             PktLine::Delim => {
@@ -586,15 +579,11 @@ fn parse_v2_fetch_response(body: &[u8], limits: &PackLimits) -> Result<Bytes, Gi
                 let inner = match raw.first().copied().and_then(SidebandChannel::from_byte) {
                     Some(SidebandChannel::Data) => &raw[1..],
                     Some(SidebandChannel::Progress) => continue,
-                    Some(SidebandChannel::Error) => {
-                        let msg = String::from_utf8_lossy(&raw[1..]).trim().to_string();
-
-                        return Err(GitError::Protocol(format!("remote error: {msg}")));
-                    }
+                    Some(SidebandChannel::Error) => return Err(remote_sideband_error(&raw[1..])),
                     None => raw,
                 };
 
-                check_remote_err_prefix(inner)?;
+                check_remote_err_prefix(inner, "remote error")?;
 
                 if section == Section::Header {
                     let header_name = trim_lf_bytes(inner);
@@ -669,7 +658,8 @@ fn parse_v1_upload_pack_response(
                 }
 
                 let line = trim_lf_bytes(raw);
-                check_remote_err_prefix(line)?;
+                check_remote_err_prefix(line, "remote error")?;
+
                 // Consume standard v1 negotiation lines (`NAK`, `ACK ...`,
                 // `shallow ...`, `unshallow ...`).
                 if line == b"NAK"
@@ -706,6 +696,7 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
                 String::from_utf8_lossy(line)
             )));
         }
+
         skip_to_flush = true;
     }
 
@@ -718,6 +709,7 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
                 break;
             }
         }
+
         if !saw_flush {
             return Err(GitError::Protocol(
                 "missing flush packet after Smart HTTP service preamble".into(),
@@ -725,10 +717,16 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
         }
     }
 
+    collect_pkt_data_until_flush(frames)
+}
+
+fn collect_pkt_data_until_flush<'a>(
+    frames: impl Iterator<Item = Result<(PktLine<'a>, usize), GitError>>,
+) -> Result<Vec<&'a [u8]>, GitError> {
     let mut lines = Vec::new();
+
     for frame in frames {
-        let (pkt, _) = frame?;
-        match pkt {
+        match frame?.0 {
             PktLine::Flush | PktLine::ResponseEnd => break,
             PktLine::Delim => continue,
             PktLine::Data(payload) => lines.push(payload),
@@ -738,6 +736,23 @@ fn parse_info_refs_lines(body: &[u8]) -> Result<Vec<&[u8]>, GitError> {
     Ok(lines)
 }
 
+fn parse_remote_object_format(token: &str) -> Result<Option<ObjectFormat>, GitError> {
+    let Some(val) = token.strip_prefix("object-format=") else {
+        return Ok(None);
+    };
+
+    ObjectFormat::from_capability(val)
+        .map(Some)
+        .ok_or_else(|| GitError::Protocol(format!("remote advertised unknown object-format={val}")))
+}
+
+fn remote_sideband_error(data: &[u8]) -> GitError {
+    GitError::Protocol(format!(
+        "remote error: {}",
+        String::from_utf8_lossy(data).trim()
+    ))
+}
+
 fn endpoint_url(base: &Url, suffix: &str, query: Option<&str>) -> Result<Url, GitError> {
     if !matches!(base.scheme(), "http" | "https") {
         return Err(GitError::Protocol(format!(
@@ -745,6 +760,7 @@ fn endpoint_url(base: &Url, suffix: &str, query: Option<&str>) -> Result<Url, Gi
             base.scheme()
         )));
     }
+
     if base.query().is_some() || base.fragment().is_some() {
         return Err(GitError::Protocol(
             "remote repository URL must not include query parameters or fragments".into(),
@@ -752,6 +768,7 @@ fn endpoint_url(base: &Url, suffix: &str, query: Option<&str>) -> Result<Url, Gi
     }
 
     let mut url = base.clone();
+
     // Strip any accidental URL userinfo so credentials travel strictly via the
     // `Authorization` header.
     let _ = url.set_username("");
@@ -776,6 +793,7 @@ fn apply_common_headers(
         req.headers
             .insert(GIT_PROTOCOL_HEADER, HeaderValue::from_static("version=2"));
     }
+
     match auth {
         RemoteSyncAuth::None => {}
         RemoteSyncAuth::Bearer { token } => {
@@ -797,6 +815,7 @@ fn apply_common_headers(
 fn http_status_error(stage: &str, status: http::StatusCode, body: &[u8]) -> GitError {
     let detail = String::from_utf8_lossy(body);
     let trimmed = detail.trim();
+
     if trimmed.is_empty() {
         GitError::Protocol(format!("remote {stage} failed with HTTP {status}"))
     } else {
@@ -811,6 +830,7 @@ fn split_v1_ref_line(line: &str) -> Result<(&str, &str), GitError> {
     let (oid_hex, ref_name) = line
         .split_once(' ')
         .ok_or_else(|| GitError::Protocol(format!("malformed v1 ref line: {line:?}")))?;
+
     if ref_name.is_empty() {
         return Err(GitError::Protocol("empty ref name in v1 ref line".into()));
     }
@@ -833,10 +853,7 @@ fn handle_sideband_frame(
             Ok(())
         }
         SidebandChannel::Progress => Ok(()),
-        SidebandChannel::Error => {
-            let msg = String::from_utf8_lossy(data).trim().to_string();
-            Err(GitError::Protocol(format!("remote error: {msg}")))
-        }
+        SidebandChannel::Error => Err(remote_sideband_error(data)),
     }
 }
 
@@ -859,15 +876,18 @@ fn write_v2_command_header(
             &format!("object-format={}\n", discovery.object_format.capability()),
         )?;
     }
+
     pkt::write_delim(&mut body);
+
     Ok(body)
 }
 
-fn check_remote_err_prefix(line: &[u8]) -> Result<(), GitError> {
+fn check_remote_err_prefix(line: &[u8], prefix: &str) -> Result<(), GitError> {
     if let Some(err_bytes) = line.strip_prefix(b"ERR ") {
-        let msg = String::from_utf8_lossy(err_bytes).trim().to_string();
-        return Err(GitError::Protocol(format!("remote error: {msg}")));
+        let lossy = String::from_utf8_lossy(err_bytes);
+        return Err(GitError::Protocol(format!("{prefix}: {}", lossy.trim())));
     }
+
     Ok(())
 }
 
@@ -883,6 +903,7 @@ mod tests {
     fn upload_pack_response_limit_accounts_for_sideband_64k_framing_and_saturates() {
         let one_gib = 1024 * 1024 * 1024;
         let limit = upload_pack_response_limit(one_gib);
+
         assert!(
             limit > one_gib + 256 * 1024,
             "expected > 1 GiB + 256 KiB framing headroom, got {limit}"

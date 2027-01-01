@@ -35,6 +35,7 @@ impl CommitCache {
         if limit == 0 {
             return Ok(());
         }
+
         let mut missing: Vec<Oid> = starts
             .iter()
             .copied()
@@ -50,6 +51,7 @@ impl CommitCache {
             .prefetch_commit_graph(reader.repo(), &missing, stop_at, limit)
             .await?;
         let exhausted = rows.len() < limit;
+
         for row in rows {
             self.rows.entry(row.oid).or_insert(row);
         }
@@ -62,6 +64,7 @@ impl CommitCache {
         } else {
             &missing[..missing.len().min(limit)]
         };
+
         for &oid in checked {
             if !self.rows.contains_key(&oid) {
                 self.unindexed.insert(oid);
@@ -81,19 +84,23 @@ impl CommitCache {
         if let Some(row) = self.rows.get(&oid) {
             return Ok(Some(row.clone()));
         }
+
         if !self.unindexed.contains(&oid) {
             self.prefetch(reader, &[oid], stop_at, prefetch_limit)
                 .await?;
+
             if let Some(row) = self.rows.get(&oid) {
                 return Ok(Some(row.clone()));
             }
         }
+
         let Some((kind, bytes)) = reader.read(&oid, reader.limits().max_object_bytes).await? else {
             return Ok(None);
         };
         if kind != ObjectKind::Commit {
             return Ok(None);
         }
+
         let row = extract_commit_row(oid, &bytes, reader.format())?;
         self.rows.insert(oid, row.clone());
 
@@ -125,21 +132,14 @@ impl CommitCache {
             return Ok(());
         }
 
-        let fetched = reader.read_batch(&unindexed_commits).await?;
         let format = reader.format();
-        for commit_oid in unindexed_commits {
-            let Some((kind, bytes)) = fetched.get(&commit_oid) else {
-                return Err(GitError::MissingObject(commit_oid));
-            };
-            if *kind != ObjectKind::Commit {
-                return Err(GitError::ObjectTypeMismatch {
-                    oid: commit_oid,
-                    expected: ObjectKind::Commit,
-                    actual: *kind,
-                });
-            }
-            let row = extract_commit_row(commit_oid, bytes, format)?;
-            self.rows.insert(commit_oid, row);
+
+        for (commit_oid, bytes) in reader
+            .read_typed_batch(&unindexed_commits, ObjectKind::Commit)
+            .await?
+        {
+            self.rows
+                .insert(commit_oid, extract_commit_row(commit_oid, &bytes, format)?);
         }
 
         Ok(())

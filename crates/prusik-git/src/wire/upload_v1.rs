@@ -29,12 +29,6 @@ pub struct V1UploadCaps {
     pub object_format: Option<ObjectFormat>,
 }
 
-impl V1UploadCaps {
-    pub const fn uses_sideband(&self) -> bool {
-        !matches!(self.side_band, SideBandMode::None)
-    }
-}
-
 /// Parsed protocol v0/v1 `upload-pack` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct V1UploadPackRequest {
@@ -61,7 +55,9 @@ pub fn parse_v1_upload_pack(
         let PktLine::Data(raw) = pkt else {
             continue;
         };
+
         let line = decode_utf8_line(raw, "protocol v1 upload-pack line")?;
+
         if let Some(rest) = line.strip_prefix("want ") {
             if !seen_first_want {
                 seen_first_want = true;
@@ -100,15 +96,13 @@ fn parse_v1_caps<'a>(
     let mut caps = V1UploadCaps::default();
 
     for cap in tokens {
-        if apply_sideband_cap(&mut caps.side_band, cap) {
+        if apply_sideband_cap(&mut caps.side_band, cap) || caps.pack_options.try_apply_token(cap) {
             continue;
         }
+
         match cap {
             "multi_ack_detailed" => caps.multi_ack = MultiAckMode::Detailed,
             "no-done" => caps.no_done = true,
-            "ofs-delta" => caps.pack_options.ofs_delta = true,
-            "thin-pack" => caps.pack_options.thin_pack = true,
-            "include-tag" => caps.pack_options.include_tag = true,
             "no-progress" => caps.no_progress = true,
             "multi_ack" | "filter" => {}
             other => {
@@ -145,6 +139,7 @@ fn write_v1_acks(out: &mut Vec<u8>, caps: &V1UploadCaps, common_haves: &[Oid], t
         for oid in common_haves {
             pkt::write_line_truncated(out, &format!("ACK {oid} common"));
         }
+
         match (tail, common_haves.last().copied()) {
             (V1AckTail::AcksOnly { ready: true }, Some(last)) => {
                 pkt::write_line_truncated(out, &format!("ACK {last} ready"));
@@ -181,6 +176,7 @@ pub fn format_v1_upload_pack_acks_only(
     let mut out = Vec::new();
     write_v1_shallow_preamble(&mut out, shallow, unshallow);
     write_v1_acks(&mut out, caps, common_haves, V1AckTail::AcksOnly { ready });
+
     out
 }
 

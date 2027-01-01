@@ -6,7 +6,7 @@ use prusik_types::{ObjectKind, Oid, RefName};
 use crate::GitReadEngine;
 use crate::cache::{MAX_METADATA_OBJECT_BYTES, dedup_oids};
 use crate::error::ReadsError;
-use crate::objects::{MAX_TAG_DEPTH, Peeled, parse_tag};
+use crate::objects::{MAX_TAG_DEPTH, parse_tag};
 
 const MAX_SUFFIX_OPS: usize = 64;
 const MAX_ANCESTOR_STEPS: usize = 4096;
@@ -61,9 +61,11 @@ impl GitReadEngine {
             None | Some("") => "HEAD",
             Some(s) => s,
         };
+
         if !is_valid_revspec_chars(spec) || spec.contains(':') {
             return Err(ReadsError::RefNotFound);
         }
+
         let (oid, origin) = self.resolve_chain(snapshot, spec).await?;
         let commit = self.peel_to_commit(oid).await.map_err(or_ref_not_found)?;
         if origin == ResolvedOrigin::RawOid
@@ -82,6 +84,7 @@ impl GitReadEngine {
     ) -> Result<(Oid, ResolvedOrigin), ReadsError> {
         let mut rest = raw;
         let mut ops: Vec<&str> = Vec::new();
+
         while let Some(at) = rest.rfind(['~', '^']) {
             ops.push(&rest[at..]);
             rest = &rest[..at];
@@ -92,6 +95,7 @@ impl GitReadEngine {
 
         let (mut current, origin) = self.resolve_atom(snapshot, rest).await?;
         let mut remaining_steps = MAX_ANCESTOR_STEPS;
+
         for op in ops.into_iter().rev() {
             let (next, rem) = self.apply_suffix(current, remaining_steps, op).await?;
             current = next;
@@ -117,6 +121,7 @@ impl GitReadEngine {
                 .get(&head_ref)
                 .copied()
                 .ok_or(ReadsError::RefNotFound)?;
+
             return Ok((oid, ResolvedOrigin::PublicRef));
         }
 
@@ -125,11 +130,13 @@ impl GitReadEngine {
             if !ref_name.is_public() {
                 return Err(ReadsError::RefNotFound);
             }
+
             let oid = snapshot
                 .refs
                 .get(&ref_name)
                 .copied()
                 .ok_or(ReadsError::RefNotFound)?;
+
             return Ok((oid, ResolvedOrigin::PublicRef));
         }
 
@@ -145,6 +152,7 @@ impl GitReadEngine {
             {
                 return Ok((oid, ResolvedOrigin::PublicRef));
             }
+
             if self.objects.header(&oid).await?.is_some() {
                 return Ok((oid, ResolvedOrigin::RawOid));
             }
@@ -166,6 +174,7 @@ impl GitReadEngine {
         if steps == 0 {
             return Ok(commit);
         }
+
         let prefetched: HashMap<Oid, Vec<Oid>> = if steps > 1 {
             self.meta
                 .prefetch_commit_graph(&self.repo, &[commit], &[], steps.saturating_add(1))
@@ -176,6 +185,7 @@ impl GitReadEngine {
         } else {
             HashMap::new()
         };
+
         let mut verified = false;
         for _ in 0..steps {
             if let Some(parents) = prefetched.get(&commit) {
@@ -189,6 +199,7 @@ impl GitReadEngine {
                 verified = true;
             }
         }
+
         if !verified
             && !matches!(
                 self.objects.header(&commit).await?,
@@ -212,17 +223,15 @@ impl GitReadEngine {
             let rem = budget.checked_sub(steps).ok_or(ReadsError::RefNotFound)?;
             let commit = self.peel_to_commit(base).await.map_err(or_ref_not_found)?;
             let ancestor = self.walk_first_parents(commit, steps).await?;
+
             return Ok((ancestor, rem));
         }
 
         let rest = suffix.strip_prefix('^').ok_or(ReadsError::RefNotFound)?;
+
         if let Some(kind) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             let target = match kind {
-                "" => self
-                    .peeled_target(base)
-                    .await
-                    .map_err(or_ref_not_found)?
-                    .unwrap_or(base),
+                "" => self.peel(base).await.map_err(or_ref_not_found)?.1,
                 "object" => {
                     if self.objects.header(&base).await?.is_some() {
                         base
@@ -233,7 +242,7 @@ impl GitReadEngine {
                 "commit" => self.peel_to_commit(base).await.map_err(or_ref_not_found)?,
                 "tree" => self.peel_to_tree(base).await.map_err(or_ref_not_found)?,
                 "blob" => match self.peel(base).await.map_err(or_ref_not_found)? {
-                    Peeled::Blob(blob) => blob,
+                    (ObjectKind::Blob, blob) => blob,
                     _ => return Err(ReadsError::RefNotFound),
                 },
                 "tag" => match self.objects.header(&base).await? {
@@ -242,10 +251,12 @@ impl GitReadEngine {
                 },
                 _ => return Err(ReadsError::RefNotFound),
             };
+
             return Ok((target, budget));
         }
 
         let commit = self.peel_to_commit(base).await.map_err(or_ref_not_found)?;
+
         match parse_count(rest).ok_or(ReadsError::RefNotFound)? {
             0 => Ok((commit, budget)),
             n => {
@@ -273,19 +284,9 @@ impl GitReadEngine {
         .then_some(parent))
     }
 
-    async fn peeled_target(&self, oid: Oid) -> Result<Option<Oid>, ReadsError> {
-        match self.objects.header(&oid).await? {
-            Some((ObjectKind::Tag, _)) => {
-                let peeled = self.peel(oid).await?;
-                Ok(Some(peeled.oid()))
-            }
-            Some(_) => Ok(None),
-            None => Err(ReadsError::ObjectNotFound(oid)),
-        }
-    }
-
-    async fn peel(&self, mut oid: Oid) -> Result<Peeled, ReadsError> {
+    async fn peel(&self, mut oid: Oid) -> Result<(ObjectKind, Oid), ReadsError> {
         let mut expected: Option<ObjectKind> = None;
+
         for _ in 0..MAX_TAG_DEPTH {
             let Some((kind, _)) = self.objects.header(&oid).await? else {
                 return Err(ReadsError::ObjectNotFound(oid));
@@ -299,16 +300,14 @@ impl GitReadEngine {
                     actual: kind,
                 });
             }
-            match kind {
-                ObjectKind::Commit => return Ok(Peeled::Commit(oid)),
-                ObjectKind::Tree => return Ok(Peeled::Tree(oid)),
-                ObjectKind::Blob => return Ok(Peeled::Blob(oid)),
-                ObjectKind::Tag => {
-                    let tag = self.load_tag(oid).await?;
-                    oid = tag.target;
-                    expected = Some(tag.target_kind);
-                }
+
+            if kind != ObjectKind::Tag {
+                return Ok((kind, oid));
             }
+
+            let tag = self.load_tag(oid).await?;
+            oid = tag.target;
+            expected = Some(tag.target_kind);
         }
 
         Err(ReadsError::DepthExceeded("annotated tag chain"))
@@ -316,23 +315,23 @@ impl GitReadEngine {
 
     pub(crate) async fn peel_to_commit(&self, oid: Oid) -> Result<Oid, ReadsError> {
         match self.peel(oid).await? {
-            Peeled::Commit(commit) => Ok(commit),
-            other => Err(ReadsError::ObjectType {
+            (ObjectKind::Commit, commit) => Ok(commit),
+            (actual, _) => Err(ReadsError::ObjectType {
                 oid,
                 expected: ObjectKind::Commit,
-                actual: other.kind(),
+                actual,
             }),
         }
     }
 
     async fn peel_to_tree(&self, oid: Oid) -> Result<Oid, ReadsError> {
         match self.peel(oid).await? {
-            Peeled::Tree(tree) => Ok(tree),
-            Peeled::Commit(commit) => self.commit_tree(commit).await,
-            Peeled::Blob(_) => Err(ReadsError::ObjectType {
+            (ObjectKind::Tree, tree) => Ok(tree),
+            (ObjectKind::Commit, commit) => self.commit_tree(commit).await,
+            (actual, _) => Err(ReadsError::ObjectType {
                 oid,
                 expected: ObjectKind::Tree,
-                actual: ObjectKind::Blob,
+                actual,
             }),
         }
     }
@@ -343,16 +342,17 @@ impl GitReadEngine {
         snapshot: &RefSnapshot,
     ) -> Result<bool, ReadsError> {
         let public_oids = dedup_oids(
-            &snapshot
+            snapshot
                 .refs
                 .iter()
                 .filter(|(name, _)| name.is_public())
-                .map(|(_, &oid)| oid)
-                .collect::<Vec<_>>(),
+                .map(|(_, &oid)| oid),
         );
+
         if public_oids.is_empty() {
             return Ok(false);
         }
+
         if public_oids.contains(&target) {
             return Ok(true);
         }
@@ -360,6 +360,7 @@ impl GitReadEngine {
         let headers = self.objects.headers(&public_oids).await?;
         let mut starts = Vec::new();
         let mut pending_tags: Vec<Oid> = Vec::new();
+
         for oid in public_oids {
             match headers.get(&oid) {
                 Some(&(ObjectKind::Commit, _)) => starts.push(oid),
@@ -386,14 +387,16 @@ impl GitReadEngine {
         starts: &mut Vec<Oid>,
     ) -> Result<bool, ReadsError> {
         let mut seen_tags: HashSet<Oid> = HashSet::new();
+
         for _ in 0..MAX_TAG_DEPTH {
-            let tag_oids: Vec<Oid> = dedup_oids(&pending_tags)
+            let tag_oids: Vec<Oid> = dedup_oids(pending_tags)
                 .into_iter()
                 .filter(|oid| seen_tags.insert(*oid))
                 .collect();
             if tag_oids.is_empty() {
                 break;
             }
+
             let raw_tags = self
                 .objects
                 .read_batch(&tag_oids, MAX_METADATA_OBJECT_BYTES)
@@ -409,11 +412,12 @@ impl GitReadEngine {
                     stepped.push((tag.target, tag.target_kind));
                 }
             }
+
             if stepped.is_empty() {
                 break;
             }
 
-            let target_oids = dedup_oids(&stepped.iter().map(|&(oid, _)| oid).collect::<Vec<_>>());
+            let target_oids = dedup_oids(stepped.iter().map(|&(oid, _)| oid));
             let target_headers = self.objects.headers(&target_oids).await?;
 
             let mut next_tags = Vec::new();
@@ -424,6 +428,7 @@ impl GitReadEngine {
                 if actual_kind != expected_kind {
                     continue;
                 }
+
                 match actual_kind {
                     ObjectKind::Commit => {
                         if oid == target {
@@ -435,6 +440,7 @@ impl GitReadEngine {
                     ObjectKind::Tree | ObjectKind::Blob => {}
                 }
             }
+
             pending_tags = next_tags;
         }
 
@@ -448,6 +454,7 @@ impl GitReadEngine {
     ) -> Result<bool, ReadsError> {
         let mut seen: HashSet<Oid> = HashSet::new();
         let mut frontier: Vec<Oid> = Vec::new();
+
         for &oid in starts {
             if oid == target {
                 return Ok(true);
@@ -466,6 +473,7 @@ impl GitReadEngine {
                 .meta
                 .prefetch_commit_graph(&self.repo, &frontier, &stop_at, batch_limit)
                 .await?;
+
             for row in rows {
                 if row.oid == target || row.parents.contains(&target) {
                     return Ok(true);
@@ -478,6 +486,7 @@ impl GitReadEngine {
                 .copied()
                 .filter(|oid| !parents_map.contains_key(oid))
                 .collect();
+
             if !still_missing.is_empty() {
                 let commits = self.load_commits_batch(&still_missing).await?;
                 for commit in commits {
@@ -490,6 +499,7 @@ impl GitReadEngine {
 
             let mut in_mem: VecDeque<Oid> = frontier.into();
             let mut next_frontier: Vec<Oid> = Vec::new();
+
             while let Some(cur) = in_mem.pop_front() {
                 if let Some(parents) = parents_map.remove(&cur) {
                     for parent in parents {
@@ -504,6 +514,7 @@ impl GitReadEngine {
                     next_frontier.push(cur);
                 }
             }
+
             frontier = next_frontier;
         }
 
@@ -529,9 +540,11 @@ impl GitReadEngine {
                 frontier.push(parent);
             }
         }
+
         while !frontier.is_empty() {
             let commits = self.load_commits_batch(&frontier).await?;
             let mut next_frontier = Vec::new();
+
             for commit in commits {
                 for parent in commit.parents {
                     if seen.insert(parent) {
@@ -539,6 +552,7 @@ impl GitReadEngine {
                     }
                 }
             }
+
             frontier = next_frontier;
         }
 

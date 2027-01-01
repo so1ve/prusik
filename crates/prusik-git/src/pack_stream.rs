@@ -14,16 +14,12 @@ use crate::pack_format::{EntryHeaderDecoder, OfsDeltaDecoder, PACK_HEADER_LEN, p
 /// buffering the packfile in memory, deadlocking on EOF, or allowing zlib bombs
 /// / varint DoS to spin the runtime.
 pub struct PackStreamFramer {
-    counters: FramerCounters,
-    state: PackFramerState,
-}
-
-struct FramerCounters {
     hash_len: usize,
     limits: PackLimits,
     total_pack_bytes: u64,
     total_inflated_bytes: u64,
     objects_remaining: u32,
+    state: PackFramerState,
 }
 
 enum PackFramerState {
@@ -59,13 +55,6 @@ impl PackFramerState {
     }
 }
 
-enum StepOutcome {
-    Stay,
-    NeedMore,
-    Transition(PackFramerState),
-    Done,
-}
-
 /// Result of feeding a chunk into [`PackStreamFramer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackFeedStatus {
@@ -78,13 +67,11 @@ pub enum PackFeedStatus {
 impl PackStreamFramer {
     pub fn new(format: ObjectFormat, limits: PackLimits) -> Self {
         Self {
-            counters: FramerCounters {
-                hash_len: format.hash_len(),
-                limits,
-                total_pack_bytes: 0,
-                total_inflated_bytes: 0,
-                objects_remaining: 0,
-            },
+            hash_len: format.hash_len(),
+            limits,
+            total_pack_bytes: 0,
+            total_inflated_bytes: 0,
+            objects_remaining: 0,
             state: PackFramerState::Header {
                 buf: [0u8; PACK_HEADER_LEN],
                 filled: 0,
@@ -92,64 +79,6 @@ impl PackStreamFramer {
         }
     }
 
-    pub fn feed(&mut self, input: &[u8]) -> Result<PackFeedStatus, GitError> {
-        let mut pos = 0usize;
-        let mut scratch = [0u8; 8192];
-
-        loop {
-            if matches!(self.state, PackFramerState::Done) {
-                return Ok(PackFeedStatus::Done { consumed: pos });
-            }
-            if pos >= input.len() {
-                return Ok(PackFeedStatus::NeedMore);
-            }
-
-            let outcome = match &mut self.state {
-                PackFramerState::Header { buf, filled } => {
-                    self.counters.step_header(buf, filled, input, &mut pos)
-                }
-                PackFramerState::EntryHeader(decoder) => {
-                    self.counters.step_entry_header(decoder, input, &mut pos)
-                }
-                PackFramerState::OfsDeltaOffset {
-                    decoder,
-                    declared_size,
-                } => self
-                    .counters
-                    .step_ofs_delta_offset(decoder, *declared_size, input, &mut pos),
-                PackFramerState::RefDeltaBase {
-                    remaining,
-                    declared_size,
-                } => self
-                    .counters
-                    .step_ref_delta_base(remaining, *declared_size, input, &mut pos),
-                PackFramerState::Zlib {
-                    decomp,
-                    declared_size,
-                } => self
-                    .counters
-                    .step_zlib(decomp, *declared_size, input, &mut pos, &mut scratch),
-                PackFramerState::Trailer { remaining } => {
-                    self.counters.step_trailer(remaining, input, &mut pos)
-                }
-                PackFramerState::Done => unreachable!("checked before match"),
-            }?;
-
-            match outcome {
-                StepOutcome::Stay => {}
-                StepOutcome::NeedMore => return Ok(PackFeedStatus::NeedMore),
-                StepOutcome::Transition(next) => self.state = next,
-                StepOutcome::Done => {
-                    self.state = PackFramerState::Done;
-
-                    return Ok(PackFeedStatus::Done { consumed: pos });
-                }
-            }
-        }
-    }
-}
-
-impl FramerCounters {
     fn account_pack_bytes(&mut self, delta: usize) -> Result<(), GitError> {
         self.total_pack_bytes = self.total_pack_bytes.saturating_add(delta as u64);
         self.limits.check_pack_bytes(self.total_pack_bytes)?;
@@ -167,116 +96,159 @@ impl FramerCounters {
         }
     }
 
-    fn step_header(
-        &mut self,
-        buf: &mut [u8; PACK_HEADER_LEN],
-        filled: &mut usize,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<StepOutcome, GitError> {
-        let take = (PACK_HEADER_LEN - *filled).min(input.len() - *pos);
-        buf[*filled..*filled + take].copy_from_slice(&input[*pos..*pos + take]);
-        *filled += take;
-        *pos += take;
-        self.account_pack_bytes(take)?;
-
-        if *filled < PACK_HEADER_LEN {
-            return Ok(StepOutcome::Stay);
-        }
-
-        self.objects_remaining = parse_pack_header(buf, self.limits)?;
-        Ok(StepOutcome::Transition(self.next_entry_or_trailer()))
-    }
-
-    fn step_entry_header(
-        &mut self,
-        decoder: &mut EntryHeaderDecoder,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<StepOutcome, GitError> {
-        let byte = input[*pos];
-        *pos += 1;
-        let finished = decoder.push_byte(byte)?;
-        self.account_pack_bytes(1)?;
-
-        let Some((obj_type, size)) = finished else {
-            return Ok(StepOutcome::Stay);
-        };
-
-        self.limits.check_object_bytes(size)?;
-        self.limits
-            .check_total_inflated_bytes(self.total_inflated_bytes.saturating_add(size))?;
-
-        let next = match obj_type {
-            6 => PackFramerState::OfsDeltaOffset {
-                decoder: OfsDeltaDecoder::new(),
-                declared_size: size,
-            },
-            7 => PackFramerState::RefDeltaBase {
-                remaining: self.hash_len,
-                declared_size: size,
-            },
-            _ => PackFramerState::zlib(size),
-        };
-
-        Ok(StepOutcome::Transition(next))
-    }
-
-    fn step_ofs_delta_offset(
-        &mut self,
-        decoder: &mut OfsDeltaDecoder,
-        declared_size: u64,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<StepOutcome, GitError> {
-        let byte = input[*pos];
-        *pos += 1;
-        let finished = decoder.push_byte(byte)?;
-        self.account_pack_bytes(1)?;
-
-        if finished.is_none() {
-            return Ok(StepOutcome::Stay);
-        }
-
-        Ok(StepOutcome::Transition(PackFramerState::zlib(
-            declared_size,
-        )))
-    }
-
-    fn step_ref_delta_base(
+    fn skip_bytes(
         &mut self,
         remaining: &mut usize,
-        declared_size: u64,
         input: &[u8],
         pos: &mut usize,
-    ) -> Result<StepOutcome, GitError> {
+    ) -> Result<bool, GitError> {
         let take = (*remaining).min(input.len() - *pos);
         *remaining -= take;
         *pos += take;
         self.account_pack_bytes(take)?;
 
-        if *remaining > 0 {
-            return Ok(StepOutcome::Stay);
-        }
-
-        Ok(StepOutcome::Transition(PackFramerState::zlib(
-            declared_size,
-        )))
+        Ok(*remaining == 0)
     }
 
+    pub fn feed(&mut self, input: &[u8]) -> Result<PackFeedStatus, GitError> {
+        let mut pos = 0usize;
+        let mut scratch = [0u8; 8192];
+
+        loop {
+            if matches!(self.state, PackFramerState::Done) {
+                return Ok(PackFeedStatus::Done { consumed: pos });
+            }
+            if pos >= input.len() {
+                return Ok(PackFeedStatus::NeedMore);
+            }
+
+            let next_state = match &mut self.state {
+                PackFramerState::Header { buf, filled } => {
+                    let take = (PACK_HEADER_LEN - *filled).min(input.len() - pos);
+                    buf[*filled..*filled + take].copy_from_slice(&input[pos..pos + take]);
+                    *filled += take;
+                    pos += take;
+
+                    let completed = (*filled == PACK_HEADER_LEN).then_some(*buf);
+                    self.account_pack_bytes(take)?;
+
+                    if let Some(hdr) = completed {
+                        self.objects_remaining = parse_pack_header(&hdr, self.limits)?;
+                        Some(self.next_entry_or_trailer())
+                    } else {
+                        None
+                    }
+                }
+
+                PackFramerState::EntryHeader(decoder) => {
+                    let byte = input[pos];
+                    pos += 1;
+                    let finished = decoder.push_byte(byte)?;
+                    self.account_pack_bytes(1)?;
+
+                    if let Some((obj_type, size)) = finished {
+                        self.limits.check_object_bytes(size)?;
+                        self.limits.check_total_inflated_bytes(
+                            self.total_inflated_bytes.saturating_add(size),
+                        )?;
+
+                        Some(match obj_type {
+                            6 => PackFramerState::OfsDeltaOffset {
+                                decoder: OfsDeltaDecoder::new(),
+                                declared_size: size,
+                            },
+                            7 => PackFramerState::RefDeltaBase {
+                                remaining: self.hash_len,
+                                declared_size: size,
+                            },
+                            _ => PackFramerState::zlib(size),
+                        })
+                    } else {
+                        None
+                    }
+                }
+
+                PackFramerState::OfsDeltaOffset {
+                    decoder,
+                    declared_size,
+                } => {
+                    let byte = input[pos];
+                    pos += 1;
+                    let declared_size = *declared_size;
+                    let finished = decoder.push_byte(byte)?;
+                    self.account_pack_bytes(1)?;
+
+                    finished.map(|_| PackFramerState::zlib(declared_size))
+                }
+
+                PackFramerState::RefDeltaBase {
+                    remaining,
+                    declared_size,
+                } => {
+                    let mut rem = *remaining;
+                    let declared_size = *declared_size;
+                    let done = self.skip_bytes(&mut rem, input, &mut pos)?;
+                    if let PackFramerState::RefDeltaBase { remaining, .. } = &mut self.state {
+                        *remaining = rem;
+                    }
+
+                    done.then(|| PackFramerState::zlib(declared_size))
+                }
+
+                PackFramerState::Zlib { .. } => {
+                    let Some(next) = self.step_zlib(input, &mut pos, &mut scratch)? else {
+                        return Ok(PackFeedStatus::NeedMore);
+                    };
+                    next
+                }
+
+                PackFramerState::Trailer { remaining } => {
+                    let mut rem = *remaining;
+                    let done = self.skip_bytes(&mut rem, input, &mut pos)?;
+                    if let PackFramerState::Trailer { remaining } = &mut self.state {
+                        *remaining = rem;
+                    }
+
+                    if done {
+                        self.state = PackFramerState::Done;
+                        return Ok(PackFeedStatus::Done { consumed: pos });
+                    }
+
+                    None
+                }
+
+                PackFramerState::Done => unreachable!("checked before match"),
+            };
+
+            if let Some(next) = next_state {
+                self.state = next;
+            }
+        }
+    }
+
+    /// Returns `Ok(None)` when more input is required, `Ok(Some(Some(next)))`
+    /// on stream end, or `Ok(Some(None))` to keep decompressing.
     fn step_zlib(
         &mut self,
-        decomp: &mut Decompress,
-        declared_size: u64,
         input: &[u8],
         pos: &mut usize,
         scratch: &mut [u8; 8192],
-    ) -> Result<StepOutcome, GitError> {
+    ) -> Result<Option<Option<PackFramerState>>, GitError> {
+        let PackFramerState::Zlib {
+            decomp,
+            declared_size,
+        } = &mut self.state
+        else {
+            unreachable!();
+        };
+
+        let declared_size = *declared_size;
         let before_in = decomp.total_in();
         let before_out = decomp.total_out();
         let status = decomp
             .decompress(&input[*pos..], scratch, FlushDecompress::None)
             .map_err(|err| GitError::Pack(format!("pack zlib stream error: {err}")))?;
+
         let consumed_in = (decomp.total_in() - before_in) as usize;
         let produced_out = decomp.total_out() - before_out;
         let total_entry_out = decomp.total_out();
@@ -290,6 +262,7 @@ impl FramerCounters {
                 "pack entry inflated bytes {total_entry_out} exceed declared size {declared_size}"
             )));
         }
+
         self.limits
             .check_total_inflated_bytes(self.total_inflated_bytes)?;
 
@@ -300,33 +273,15 @@ impl FramerCounters {
                         "pack entry inflated size {total_entry_out} does not match declared size {declared_size}"
                     )));
                 }
-                self.objects_remaining -= 1;
 
-                Ok(StepOutcome::Transition(self.next_entry_or_trailer()))
+                self.objects_remaining -= 1;
+                Ok(Some(Some(self.next_entry_or_trailer())))
             }
             FlateStatus::Ok | FlateStatus::BufError if consumed_in == 0 && produced_out == 0 => {
-                Ok(StepOutcome::NeedMore)
+                Ok(None)
             }
-            FlateStatus::Ok | FlateStatus::BufError => Ok(StepOutcome::Stay),
+            FlateStatus::Ok | FlateStatus::BufError => Ok(Some(None)),
         }
-    }
-
-    fn step_trailer(
-        &mut self,
-        remaining: &mut usize,
-        input: &[u8],
-        pos: &mut usize,
-    ) -> Result<StepOutcome, GitError> {
-        let take = (*remaining).min(input.len() - *pos);
-        *remaining -= take;
-        *pos += take;
-        self.account_pack_bytes(take)?;
-
-        if *remaining > 0 {
-            return Ok(StepOutcome::Stay);
-        }
-
-        Ok(StepOutcome::Done)
     }
 }
 
@@ -344,16 +299,13 @@ mod tests {
         let limits = PackLimits::native_default();
         for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
             let (empty, _) = empty_pack(format);
-            let mut framer = PackStreamFramer::new(format, limits);
             assert_eq!(
-                framer.feed(&empty).unwrap(),
+                PackStreamFramer::new(format, limits).feed(&empty).unwrap(),
                 PackFeedStatus::Done {
                     consumed: empty.len()
                 }
             );
 
-            // Multi-object pack with trailing extra bytes, fed 1 byte at a
-            // time.
             let (pack, _) = write_pack_from_objects(
                 format,
                 &[
@@ -366,6 +318,7 @@ mod tests {
 
             let mut framer = PackStreamFramer::new(format, limits);
             let mut total_consumed = 0usize;
+
             for byte in with_trailing.chunks(1) {
                 match framer.feed(byte).unwrap() {
                     PackFeedStatus::NeedMore => total_consumed += 1,
@@ -375,13 +328,16 @@ mod tests {
                     }
                 }
             }
+
             assert_eq!(total_consumed, pack.len());
         }
     }
 
     #[test]
     fn pack_stream_framer_rejects_zlib_bomb_size_mismatch_varint_overflow_and_caps() {
-        let default_limits = PackLimits::native_default();
+        type LimitCase = (Vec<u8>, PackLimits, fn(&PackLimitExceeded) -> bool);
+
+        let default = PackLimits::native_default();
         let tight = PackLimits {
             max_object_bytes: 4096,
             max_total_inflated_bytes: 8192,
@@ -389,76 +345,32 @@ mod tests {
             max_pack_bytes: 1024,
             max_delta_depth: 50,
         };
+        let entry = |kind: u8, size: u64, tail: &[u8]| {
+            let mut buf = begin_pack(1, 64);
+            encode_entry_header(kind, size, &mut buf);
+            buf.extend_from_slice(tail);
 
-        // 1. Zlib bomb: header claims 64 bytes, compressed stream inflates to 1
-        //    MiB.
-        let mut bomb = begin_pack(1, 1024);
-        encode_entry_header(3, 64, &mut bomb);
-        bomb.extend_from_slice(&zlib_compress(&vec![0u8; 1024 * 1024]));
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(framer.feed(&bomb), Err(GitError::Pack(_))));
+            buf
+        };
 
-        // 2. Declared size exceeding `max_object_bytes` rejected immediately at
-        //    header.
-        let mut oversized_hdr = begin_pack(1, 32);
-        encode_entry_header(3, 8192, &mut oversized_hdr);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, tight);
-        assert!(matches!(
-            framer.feed(&oversized_hdr),
-            Err(GitError::LimitExceeded(
-                PackLimitExceeded::ObjectBytes { .. }
-            ))
-        ));
-
-        // 3. Under-inflated entry (declared 100 bytes, actual 5 bytes) rejected
-        //    on StreamEnd.
-        let mut under = begin_pack(1, 64);
-        encode_entry_header(3, 100, &mut under);
-        under.extend_from_slice(&zlib_compress(b"hello"));
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(framer.feed(&under), Err(GitError::Pack(_))));
-
-        // 4. EntryHeader size varint overflow (10 continuation bytes).
         let mut bad_size_varint = begin_pack(1, 32);
         bad_size_varint.push(0x80 | (3 << 4) | 0x0f);
         bad_size_varint.extend_from_slice(&[0xff; 10]);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(
-            framer.feed(&bad_size_varint),
-            Err(GitError::Pack(_))
-        ));
 
-        // 5. OFS_DELTA zero back-offset and varint overflow.
-        let mut zero_ofs = begin_pack(1, 32);
-        encode_entry_header(6, 4, &mut zero_ofs);
-        zero_ofs.push(0x00);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(framer.feed(&zero_ofs), Err(GitError::Pack(_))));
+        for payload in [
+            entry(3, 64, &zlib_compress(&vec![0u8; 1024 * 1024])),
+            entry(3, 100, &zlib_compress(b"hello")),
+            bad_size_varint,
+            entry(6, 4, &[0x00]),
+            entry(6, 4, &[0xff; 10]),
+            entry(6, 4, &[0x80; 11]),
+        ] {
+            assert!(matches!(
+                PackStreamFramer::new(ObjectFormat::Sha1, default).feed(&payload),
+                Err(GitError::Pack(_))
+            ));
+        }
 
-        let mut overflow_ofs = begin_pack(1, 32);
-        encode_entry_header(6, 4, &mut overflow_ofs);
-        overflow_ofs.extend_from_slice(&[0xff; 10]);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(framer.feed(&overflow_ofs), Err(GitError::Pack(_))));
-
-        let mut zero_cont_ofs = begin_pack(1, 32);
-        encode_entry_header(6, 4, &mut zero_cont_ofs);
-        zero_cont_ofs.extend_from_slice(&[0x80; 11]);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, default_limits);
-        assert!(matches!(
-            framer.feed(&zero_cont_ofs),
-            Err(GitError::Pack(_))
-        ));
-
-        // 6. Object count exceeding `max_objects` rejected at header.
-        let too_many_objs = begin_pack(3, 12);
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, tight);
-        assert!(matches!(
-            framer.feed(&too_many_objs),
-            Err(GitError::LimitExceeded(PackLimitExceeded::Objects { .. }))
-        ));
-
-        // 7. Cumulative inflated bytes exceeding `max_total_inflated_bytes`.
         let (two_blob_pack, _) = write_pack_from_objects(
             ObjectFormat::Sha1,
             &[
@@ -466,30 +378,38 @@ mod tests {
                 (ObjectKind::Blob, &[b'b'; 600]),
             ],
         );
-        let tight_inflated = PackLimits {
-            max_object_bytes: 1000,
-            max_total_inflated_bytes: 1000,
-            max_objects: 10,
-            max_pack_bytes: 100_000,
-            max_delta_depth: 50,
-        };
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, tight_inflated);
-        assert!(matches!(
-            framer.feed(&two_blob_pack),
-            Err(GitError::LimitExceeded(
-                PackLimitExceeded::TotalInflatedBytes { .. }
-            ))
-        ));
 
-        // 8. Total compressed pack bytes exceeding `max_pack_bytes`.
-        let tight_pack = PackLimits {
-            max_pack_bytes: 20,
-            ..default_limits
-        };
-        let mut framer = PackStreamFramer::new(ObjectFormat::Sha1, tight_pack);
-        assert!(matches!(
-            framer.feed(&two_blob_pack),
-            Err(GitError::LimitExceeded(PackLimitExceeded::PackBytes { .. }))
-        ));
+        let limit_cases: &[LimitCase] = &[
+            (entry(3, 8192, &[]), tight, |e| {
+                matches!(e, PackLimitExceeded::ObjectBytes { .. })
+            }),
+            (begin_pack(3, 12), tight, |e| {
+                matches!(e, PackLimitExceeded::Objects { .. })
+            }),
+            (
+                two_blob_pack.to_vec(),
+                PackLimits {
+                    max_object_bytes: 1000,
+                    max_total_inflated_bytes: 1000,
+                    ..default
+                },
+                |e| matches!(e, PackLimitExceeded::TotalInflatedBytes { .. }),
+            ),
+            (
+                two_blob_pack.to_vec(),
+                PackLimits {
+                    max_pack_bytes: 20,
+                    ..default
+                },
+                |e| matches!(e, PackLimitExceeded::PackBytes { .. }),
+            ),
+        ];
+
+        for (payload, limits, check) in limit_cases {
+            let err = PackStreamFramer::new(ObjectFormat::Sha1, *limits)
+                .feed(payload)
+                .unwrap_err();
+            assert!(matches!(err, GitError::LimitExceeded(ref e) if check(e)));
+        }
     }
 }

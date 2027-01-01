@@ -12,6 +12,13 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid, RefName};
 
 use crate::error::GitError;
 
+fn fsck_err(oid: Oid, message: impl Into<String>) -> GitError {
+    GitError::Fsck {
+        oid,
+        message: message.into(),
+    }
+}
+
 /// Runs strict ingress `git fsck` checks on a decoded Git object.
 pub fn fsck_object(
     oid: Oid,
@@ -45,32 +52,6 @@ fn parse_canonical_tree_mode(mode: &[u8]) -> Option<TreeEntryMode> {
     }
 }
 
-/// Git's exact `base_name_compare` tree sorting order (trees sort as if
-/// suffixed with `'/'`).
-fn cmp_tree_entries(a_name: &[u8], a_is_tree: bool, b_name: &[u8], b_is_tree: bool) -> Ordering {
-    let min_len = a_name.len().min(b_name.len());
-    match a_name[..min_len].cmp(&b_name[..min_len]) {
-        Ordering::Equal => {
-            let a_next = if a_name.len() > min_len {
-                a_name[min_len]
-            } else if a_is_tree {
-                b'/'
-            } else {
-                0
-            };
-            let b_next = if b_name.len() > min_len {
-                b_name[min_len]
-            } else if b_is_tree {
-                b'/'
-            } else {
-                0
-            };
-            a_next.cmp(&b_next)
-        }
-        other => other,
-    }
-}
-
 const fn is_hfs_ignorable(ch: char) -> bool {
     matches!(
         ch,
@@ -101,6 +82,7 @@ fn normalize_fs_name(raw: &[u8]) -> String {
 
     let before_stream = cleaned.split(':').next().unwrap_or(&cleaned);
     let trimmed = before_stream.trim_end_matches(['.', ' ']);
+
     trimmed.to_owned()
 }
 
@@ -113,9 +95,11 @@ fn is_ntfs_shortname(name: &str, short_prefix: &str, min_prefix_len: usize) -> b
     if right.is_empty() || !right.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
+
     if left == short_prefix {
         return true;
     }
+
     // Windows NTFS 8.3 shortnames can embed a 4-hex-digit hash after the
     // leading characters (e.g. `gi7eba~1` for `.git`).
     if left.len() >= min_prefix_len + 4 && left.starts_with(&short_prefix[..min_prefix_len]) {
@@ -126,6 +110,7 @@ fn is_ntfs_shortname(name: &str, short_prefix: &str, min_prefix_len: usize) -> b
             return short_prefix[min_prefix_len..].starts_with(prefix_rest);
         }
     }
+
     false
 }
 
@@ -136,6 +121,7 @@ fn is_forbidden_dotgit_name(raw: &[u8]) -> bool {
 
 fn is_forbidden_git_symlink_name(raw: &[u8]) -> bool {
     let norm = normalize_fs_name(raw);
+
     matches!(
         norm.as_str(),
         ".gitmodules" | ".gitignore" | ".gitattributes" | ".mailmap"
@@ -153,99 +139,90 @@ fn fsck_tree(oid: Oid, data: &[u8], format: ObjectFormat) -> Result<(), GitError
 
     while pos < data.len() {
         let rest = &data[pos..];
-        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
-            return Err(GitError::Fsck {
-                oid,
-                message: "malformed tree entry: missing space after mode".into(),
-            });
-        };
+        let sp = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| fsck_err(oid, "malformed tree entry: missing space after mode"))?;
         let mode_bytes = &rest[..sp];
-        let Some(mode) = parse_canonical_tree_mode(mode_bytes) else {
-            return Err(GitError::Fsck {
+        let mode = parse_canonical_tree_mode(mode_bytes).ok_or_else(|| {
+            fsck_err(
                 oid,
-                message: format!(
+                format!(
                     "invalid or non-canonical tree entry mode {:?}",
                     String::from_utf8_lossy(mode_bytes)
                 ),
-            });
-        };
+            )
+        })?;
 
         let after_mode = &rest[sp + 1..];
-        let Some(nul) = after_mode.iter().position(|&b| b == 0) else {
-            return Err(GitError::Fsck {
-                oid,
-                message: "malformed tree entry: missing NUL after filename".into(),
-            });
-        };
+        let nul = after_mode
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| fsck_err(oid, "malformed tree entry: missing NUL after filename"))?;
         let name = &after_mode[..nul];
         let oid_start = pos + sp + 1 + nul + 1;
         let oid_end = oid_start + hash_len;
-        let Some(oid_bytes) = data.get(oid_start..oid_end) else {
-            return Err(GitError::Fsck {
-                oid,
-                message: "truncated tree entry OID".into(),
-            });
-        };
-        let entry_oid = Oid::from_bytes(oid_bytes).map_err(|e| GitError::Fsck {
-            oid,
-            message: format!("invalid tree entry OID: {e}"),
-        })?;
+        let oid_bytes = data
+            .get(oid_start..oid_end)
+            .ok_or_else(|| fsck_err(oid, "truncated tree entry OID"))?;
+        let entry_oid = Oid::from_bytes(oid_bytes)
+            .map_err(|e| fsck_err(oid, format!("invalid tree entry OID: {e}")))?;
+
         if entry_oid.is_null() {
-            return Err(GitError::Fsck {
-                oid,
-                message: "tree entry contains null OID".into(),
-            });
+            return Err(fsck_err(oid, "tree entry contains null OID"));
+        }
+        if name.is_empty() {
+            return Err(fsck_err(oid, "tree entry has empty filename"));
         }
 
-        if name.is_empty() {
-            return Err(GitError::Fsck {
-                oid,
-                message: "tree entry has empty filename".into(),
-            });
-        }
         if name == b"." || name == b".." || name.contains(&b'/') {
-            return Err(GitError::Fsck {
+            return Err(fsck_err(
                 oid,
-                message: format!(
+                format!(
                     "unsafe tree entry filename {:?}",
                     String::from_utf8_lossy(name)
                 ),
-            });
+            ));
         }
+
         if is_forbidden_dotgit_name(name) {
-            return Err(GitError::Fsck {
+            return Err(fsck_err(
                 oid,
-                message: format!(
+                format!(
                     "forbidden .git tree entry {:?}",
                     String::from_utf8_lossy(name)
                 ),
-            });
+            ));
         }
+
         if mode == TreeEntryMode::Symlink && is_forbidden_git_symlink_name(name) {
-            return Err(GitError::Fsck {
+            return Err(fsck_err(
                 oid,
-                message: format!(
+                format!(
                     "forbidden git special symlink {:?}",
                     String::from_utf8_lossy(name)
                 ),
-            });
+            ));
         }
 
         let is_tree = mode == TreeEntryMode::Tree;
         if !seen_names.insert(name) {
-            return Err(GitError::Fsck {
+            return Err(fsck_err(
                 oid,
-                message: format!("duplicate tree entry {:?}", String::from_utf8_lossy(name)),
-            });
+                format!("duplicate tree entry {:?}", String::from_utf8_lossy(name)),
+            ));
         }
+
         if let Some((prev_name, prev_is_tree)) = prev
-            && cmp_tree_entries(prev_name, prev_is_tree, name, is_tree) != Ordering::Less
+            && gix_object::tree::name_order(prev_name, prev_is_tree, name, is_tree)
+                != Ordering::Less
         {
-            return Err(GitError::Fsck {
+            return Err(fsck_err(
                 oid,
-                message: "tree entries are not sorted in canonical Git order".into(),
-            });
+                "tree entries are not sorted in canonical Git order",
+            ));
         }
+
         prev = Some((name, is_tree));
         pos = oid_end;
     }
@@ -267,86 +244,128 @@ fn parse_strict_hex_oid(
     raw: &[u8],
     format: ObjectFormat,
 ) -> Result<Oid, GitError> {
-    let expected_hex_len = format.hash_len() * 2;
-    if raw.len() != expected_hex_len
+    if raw.len() != format.hash_len() * 2
         || !raw
             .iter()
             .all(|&b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("invalid {field} OID in header"),
-        });
+        return Err(fsck_err(owner, format!("invalid {field} OID in header")));
     }
+
     let hex = std::str::from_utf8(raw).expect("validated ASCII lowercase hex");
-    let parsed = Oid::from_hex(hex).map_err(|e| GitError::Fsck {
-        oid: owner,
-        message: format!("invalid {field} OID in header: {e}"),
-    })?;
+    let parsed = Oid::from_hex(hex)
+        .map_err(|e| fsck_err(owner, format!("invalid {field} OID in header: {e}")))?;
     if parsed.format() != format || parsed.is_null() {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("invalid or null {field} OID in header"),
-        });
+        return Err(fsck_err(
+            owner,
+            format!("invalid or null {field} OID in header"),
+        ));
     }
+
     Ok(parsed)
 }
 
 fn validate_ident(owner: Oid, field: &str, ident: &[u8]) -> Result<(), GitError> {
-    let Some(lt) = ident.iter().position(|&b| b == b'<') else {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("missing '<' in {field} identity"),
-        });
-    };
-    let Some(gt_rel) = ident[lt + 1..].iter().position(|&b| b == b'>') else {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("missing '>' in {field} identity"),
-        });
-    };
+    let lt = ident
+        .iter()
+        .position(|&b| b == b'<')
+        .ok_or_else(|| fsck_err(owner, format!("missing '<' in {field} identity")))?;
+    let gt_rel = ident[lt + 1..]
+        .iter()
+        .position(|&b| b == b'>')
+        .ok_or_else(|| fsck_err(owner, format!("missing '>' in {field} identity")))?;
     let gt = lt + 1 + gt_rel;
 
-    let name = &ident[..lt];
-    let email = &ident[lt + 1..gt];
-    if name.iter().any(|&b| b == b'>' || b == b'\n' || b == 0)
-        || email.iter().any(|&b| b == b'<' || b == b'\n' || b == 0)
+    let (name, email) = (&ident[..lt], &ident[lt + 1..gt]);
+    if name.iter().any(|&b| matches!(b, b'>' | b'\n' | 0))
+        || email.iter().any(|&b| matches!(b, b'<' | b'\n' | 0))
     {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("malformed name or email in {field} identity"),
-        });
+        return Err(fsck_err(
+            owner,
+            format!("malformed name or email in {field} identity"),
+        ));
     }
 
-    let rest = ident.get(gt + 1..).unwrap_or_default();
-    let Some(after_space) = rest.strip_prefix(b" ") else {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("missing space after email in {field} identity"),
-        });
-    };
-    let Some(tz_sp) = after_space.iter().position(|&b| b == b' ') else {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("missing timezone in {field} identity"),
-        });
-    };
-    let ts = &after_space[..tz_sp];
-    let tz = &after_space[tz_sp + 1..];
+    let after_space = ident
+        .get(gt + 1..)
+        .unwrap_or_default()
+        .strip_prefix(b" ")
+        .ok_or_else(|| {
+            fsck_err(
+                owner,
+                format!("missing space after email in {field} identity"),
+            )
+        })?;
+    let tz_sp = after_space
+        .iter()
+        .position(|&b| b == b' ')
+        .ok_or_else(|| fsck_err(owner, format!("missing timezone in {field} identity")))?;
+    let (ts, tz) = (&after_space[..tz_sp], &after_space[tz_sp + 1..]);
 
     if ts.is_empty() || !ts.iter().all(u8::is_ascii_digit) || (ts.len() > 1 && ts[0] == b'0') {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("invalid timestamp in {field} identity"),
-        });
+        return Err(fsck_err(
+            owner,
+            format!("invalid timestamp in {field} identity"),
+        ));
     }
+
     if tz.len() != 5 || !matches!(tz[0], b'+' | b'-') || !tz[1..].iter().all(u8::is_ascii_digit) {
-        return Err(GitError::Fsck {
-            oid: owner,
-            message: format!("invalid timezone in {field} identity"),
-        });
+        return Err(fsck_err(
+            owner,
+            format!("invalid timezone in {field} identity"),
+        ));
     }
+
     Ok(())
+}
+
+/// Shared NUL/continuation header scanner for commit and tag objects.
+/// `on_line` returns `Ok(true)` when the line started an extra header that
+/// permits leading-space continuation lines.
+fn walk_headers(
+    oid: Oid,
+    data: &[u8],
+    kind_label: &str,
+    mut on_line: impl FnMut(&[u8]) -> Result<bool, GitError>,
+) -> Result<(), GitError> {
+    let headers = split_headers(data);
+    if headers.contains(&0) {
+        return Err(fsck_err(oid, format!("NUL byte in {kind_label} header")));
+    }
+
+    let mut in_extra = false;
+    for line in headers.split(|&b| b == b'\n') {
+        if line.starts_with(b" ") {
+            if !in_extra {
+                return Err(fsck_err(
+                    oid,
+                    format!("unexpected header continuation line in {kind_label}"),
+                ));
+            }
+            continue;
+        }
+        in_extra = on_line(line)?;
+    }
+
+    Ok(())
+}
+
+fn validate_extra_header(
+    oid: Oid,
+    line: &[u8],
+    forbidden_prefixes: &[&[u8]],
+    dup_msg: &str,
+    malformed_msg: &str,
+) -> Result<bool, GitError> {
+    if forbidden_prefixes.iter().any(|p| line.starts_with(p)) {
+        return Err(fsck_err(oid, dup_msg));
+    }
+
+    if !line.contains(&b' ') {
+        return Err(fsck_err(oid, malformed_msg));
+    }
+
+    Ok(true)
 }
 
 fn fsck_commit(oid: Oid, data: &[u8], format: ObjectFormat) -> Result<(), GitError> {
@@ -358,90 +377,55 @@ fn fsck_commit(oid: Oid, data: &[u8], format: ObjectFormat) -> Result<(), GitErr
         Extra,
     }
 
-    let headers = split_headers(data);
-    if headers.contains(&0) {
-        return Err(GitError::Fsck {
-            oid,
-            message: "NUL byte in commit header".into(),
-        });
-    }
-
     let mut stage = Stage::Tree;
-    let mut in_extra_header = false;
+    walk_headers(oid, data, "commit", |line| match stage {
+        Stage::Tree => {
+            let val = line
+                .strip_prefix(b"tree ")
+                .ok_or_else(|| fsck_err(oid, "commit must start with tree header"))?;
+            parse_strict_hex_oid(oid, "tree", val, format)?;
+            stage = Stage::Parents;
 
-    for line in headers.split(|&b| b == b'\n') {
-        if line.starts_with(b" ") {
-            if !in_extra_header {
-                return Err(GitError::Fsck {
-                    oid,
-                    message: "unexpected header continuation line in commit".into(),
-                });
-            }
-            continue;
+            Ok(false)
         }
-        in_extra_header = false;
 
-        match stage {
-            Stage::Tree => {
-                let Some(val) = line.strip_prefix(b"tree ") else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "commit must start with tree header".into(),
-                    });
-                };
-                parse_strict_hex_oid(oid, "tree", val, format)?;
-                stage = Stage::Parents;
+        Stage::Parents => {
+            if let Some(val) = line.strip_prefix(b"parent ") {
+                parse_strict_hex_oid(oid, "parent", val, format)?;
+            } else if let Some(val) = line.strip_prefix(b"author ") {
+                validate_ident(oid, "author", val)?;
+                stage = Stage::Committer;
+            } else {
+                return Err(fsck_err(oid, "expected parent or author header in commit"));
             }
-            Stage::Parents => {
-                if let Some(val) = line.strip_prefix(b"parent ") {
-                    parse_strict_hex_oid(oid, "parent", val, format)?;
-                } else if let Some(val) = line.strip_prefix(b"author ") {
-                    validate_ident(oid, "author", val)?;
-                    stage = Stage::Committer;
-                } else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "expected parent or author header in commit".into(),
-                    });
-                }
-            }
-            Stage::Committer => {
-                let Some(val) = line.strip_prefix(b"committer ") else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "expected committer header immediately after author".into(),
-                    });
-                };
-                validate_ident(oid, "committer", val)?;
-                stage = Stage::Extra;
-            }
-            Stage::Extra => {
-                if line.starts_with(b"tree ")
-                    || line.starts_with(b"parent ")
-                    || line.starts_with(b"author ")
-                    || line.starts_with(b"committer ")
-                {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "duplicate or out-of-order core header in commit".into(),
-                    });
-                }
-                if !line.contains(&b' ') {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "malformed extra commit header".into(),
-                    });
-                }
-                in_extra_header = true;
-            }
+
+            Ok(false)
         }
-    }
+
+        Stage::Committer => {
+            let val = line.strip_prefix(b"committer ").ok_or_else(|| {
+                fsck_err(oid, "expected committer header immediately after author")
+            })?;
+            validate_ident(oid, "committer", val)?;
+            stage = Stage::Extra;
+
+            Ok(false)
+        }
+
+        Stage::Extra => validate_extra_header(
+            oid,
+            line,
+            &[b"tree ", b"parent ", b"author ", b"committer "],
+            "duplicate or out-of-order core header in commit",
+            "malformed extra commit header",
+        ),
+    })?;
 
     if stage != Stage::Extra {
-        return Err(GitError::Fsck {
+        return Err(fsck_err(
             oid,
-            message: "incomplete commit header (missing tree, author, or committer)".into(),
-        });
+            "incomplete commit header (missing tree, author, or committer)",
+        ));
     }
 
     Ok(())
@@ -457,125 +441,69 @@ fn fsck_tag(oid: Oid, data: &[u8], format: ObjectFormat) -> Result<(), GitError>
         Extra,
     }
 
-    let headers = split_headers(data);
-    if headers.contains(&0) {
-        return Err(GitError::Fsck {
-            oid,
-            message: "NUL byte in tag header".into(),
-        });
-    }
-
     let mut stage = Stage::Object;
-    let mut in_extra_header = false;
+    walk_headers(oid, data, "tag", |line| match stage {
+        Stage::Object => {
+            let val = line
+                .strip_prefix(b"object ")
+                .ok_or_else(|| fsck_err(oid, "tag must start with object header"))?;
+            parse_strict_hex_oid(oid, "object", val, format)?;
+            stage = Stage::Type;
 
-    for line in headers.split(|&b| b == b'\n') {
-        if line.starts_with(b" ") {
-            if !in_extra_header {
-                return Err(GitError::Fsck {
-                    oid,
-                    message: "unexpected header continuation line in tag".into(),
-                });
-            }
-            continue;
+            Ok(false)
         }
-        in_extra_header = false;
 
-        match stage {
-            Stage::Object => {
-                let Some(val) = line.strip_prefix(b"object ") else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "tag must start with object header".into(),
-                    });
-                };
-                parse_strict_hex_oid(oid, "object", val, format)?;
-                stage = Stage::Type;
+        Stage::Type => {
+            let val = line
+                .strip_prefix(b"type ")
+                .ok_or_else(|| fsck_err(oid, "expected type header in tag"))?;
+            if !matches!(val, b"commit" | b"tree" | b"blob" | b"tag") {
+                return Err(fsck_err(oid, "invalid target type in tag header"));
             }
-            Stage::Type => {
-                let Some(val) = line.strip_prefix(b"type ") else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "expected type header in tag".into(),
-                    });
-                };
-                if !matches!(val, b"commit" | b"tree" | b"blob" | b"tag") {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "invalid target type in tag header".into(),
-                    });
-                }
-                stage = Stage::Tag;
-            }
-            Stage::Tag => {
-                let Some(val) = line.strip_prefix(b"tag ") else {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "expected tag name header in tag".into(),
-                    });
-                };
-                let tag_name = std::str::from_utf8(val).map_err(|_| GitError::Fsck {
-                    oid,
-                    message: "non-UTF-8 tag name in tag header".into(),
-                })?;
-                if tag_name.is_empty() || RefName::new(format!("refs/tags/{tag_name}")).is_err() {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: format!("invalid tag name {tag_name:?} in tag header"),
-                    });
-                }
-                stage = Stage::TaggerOrExtra;
-            }
-            Stage::TaggerOrExtra => {
-                if let Some(val) = line.strip_prefix(b"tagger ") {
-                    validate_ident(oid, "tagger", val)?;
-                    stage = Stage::Extra;
-                } else {
-                    if line.starts_with(b"object ")
-                        || line.starts_with(b"type ")
-                        || line.starts_with(b"tag ")
-                    {
-                        return Err(GitError::Fsck {
-                            oid,
-                            message: "duplicate core header in tag".into(),
-                        });
-                    }
-                    if !line.contains(&b' ') {
-                        return Err(GitError::Fsck {
-                            oid,
-                            message: "malformed extra tag header".into(),
-                        });
-                    }
-                    stage = Stage::Extra;
-                    in_extra_header = true;
-                }
-            }
-            Stage::Extra => {
-                if line.starts_with(b"object ")
-                    || line.starts_with(b"type ")
-                    || line.starts_with(b"tag ")
-                    || line.starts_with(b"tagger ")
-                {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "duplicate core header in tag".into(),
-                    });
-                }
-                if !line.contains(&b' ') {
-                    return Err(GitError::Fsck {
-                        oid,
-                        message: "malformed extra tag header".into(),
-                    });
-                }
-                in_extra_header = true;
-            }
+
+            stage = Stage::Tag;
+
+            Ok(false)
         }
-    }
+
+        Stage::Tag => {
+            let val = line
+                .strip_prefix(b"tag ")
+                .ok_or_else(|| fsck_err(oid, "expected tag name header in tag"))?;
+            let tag_name = std::str::from_utf8(val)
+                .map_err(|_| fsck_err(oid, "non-UTF-8 tag name in tag header"))?;
+            if tag_name.is_empty() || RefName::new(format!("refs/tags/{tag_name}")).is_err() {
+                return Err(fsck_err(
+                    oid,
+                    format!("invalid tag name {tag_name:?} in tag header"),
+                ));
+            }
+
+            stage = Stage::TaggerOrExtra;
+
+            Ok(false)
+        }
+
+        Stage::TaggerOrExtra if line.starts_with(b"tagger ") => {
+            validate_ident(oid, "tagger", &line[b"tagger ".len()..])?;
+            stage = Stage::Extra;
+            Ok(false)
+        }
+
+        Stage::TaggerOrExtra | Stage::Extra => {
+            stage = Stage::Extra;
+            validate_extra_header(
+                oid,
+                line,
+                &[b"object ", b"type ", b"tag ", b"tagger "],
+                "duplicate core header in tag",
+                "malformed extra tag header",
+            )
+        }
+    })?;
 
     if matches!(stage, Stage::Object | Stage::Type | Stage::Tag) {
-        return Err(GitError::Fsck {
-            oid,
-            message: "incomplete tag header".into(),
-        });
+        return Err(fsck_err(oid, "incomplete tag header"));
     }
 
     Ok(())
@@ -589,68 +517,67 @@ mod tests {
         Oid::from_bytes(&[byte; 20]).unwrap()
     }
 
-    fn tree_entry(mode: &[u8], name: &[u8], oid: Oid) -> Vec<u8> {
+    fn tree_bytes(entries: &[(&[u8], &[u8], u8)]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(mode);
-        out.push(b' ');
-        out.extend_from_slice(name);
-        out.push(0);
-        out.extend_from_slice(oid.as_bytes());
+        for &(mode, name, id) in entries {
+            out.extend_from_slice(mode);
+            out.push(b' ');
+            out.extend_from_slice(name);
+            out.push(0);
+            out.extend_from_slice(sha1_oid(id).as_bytes());
+        }
+
         out
     }
 
     #[test]
-    fn tree_accepts_canonical_sorted_entries_including_tree_slash_ordering() {
+    fn tree_accepts_canonical_sorted_and_rejects_bad_mode_order_and_dups() {
+        type RawTreeEntry<'a> = (&'a [u8], &'a [u8], u8);
+
         let oid = sha1_oid(0x11);
-        let mut raw = Vec::new();
+
         // Git order: "foo-bar" (45) < "foo.txt" (46) < "foo/" (47) < "foo_bar"
         // (95)
-        raw.extend(tree_entry(b"100644", b"foo-bar", sha1_oid(1)));
-        raw.extend(tree_entry(b"100644", b"foo.txt", sha1_oid(2)));
-        raw.extend(tree_entry(b"40000", b"foo", sha1_oid(3)));
-        raw.extend(tree_entry(b"100755", b"foo_bar", sha1_oid(4)));
-        raw.extend(tree_entry(b"120000", b"link", sha1_oid(5)));
-        raw.extend(tree_entry(b"160000", b"submod", sha1_oid(6)));
+        let ok = tree_bytes(&[
+            (b"100644", b"foo-bar", 1),
+            (b"100644", b"foo.txt", 2),
+            (b"40000", b"foo", 3),
+            (b"100755", b"foo_bar", 4),
+            (b"120000", b"link", 5),
+            (b"160000", b"submod", 6),
+        ]);
+        assert!(fsck_object(oid, ObjectKind::Tree, &ok, ObjectFormat::Sha1).is_ok());
 
-        assert!(fsck_object(oid, ObjectKind::Tree, &raw, ObjectFormat::Sha1).is_ok());
-    }
+        let bad_cases: &[&[RawTreeEntry<'_>]] = &[
+            &[(b"040000", b"dir", 1)],
+            &[(b"100644", b"b.txt", 1), (b"100644", b"a.txt", 2)],
+            // Non-adjacent duplicate: "foo" (blob) < "foo-bar" (blob) < "foo/"
+            // (tree)
+            &[
+                (b"100644", b"foo", 1),
+                (b"100644", b"foo-bar", 2),
+                (b"40000", b"foo", 3),
+            ],
+        ];
 
-    #[test]
-    fn tree_rejects_zero_padded_mode_unsorted_and_non_adjacent_duplicate() {
-        let oid = sha1_oid(0x22);
-
-        let zero_padded = tree_entry(b"040000", b"dir", sha1_oid(1));
-        assert!(matches!(
-            fsck_object(oid, ObjectKind::Tree, &zero_padded, ObjectFormat::Sha1),
-            Err(GitError::Fsck { .. })
-        ));
-
-        let mut unsorted = Vec::new();
-        unsorted.extend(tree_entry(b"100644", b"b.txt", sha1_oid(1)));
-        unsorted.extend(tree_entry(b"100644", b"a.txt", sha1_oid(2)));
-        assert!(matches!(
-            fsck_object(oid, ObjectKind::Tree, &unsorted, ObjectFormat::Sha1),
-            Err(GitError::Fsck { .. })
-        ));
-
-        // Non-adjacent duplicate: "foo" (blob) < "foo-bar" (blob) < "foo/"
-        // (tree)
-        let mut non_adj_dup = Vec::new();
-        non_adj_dup.extend(tree_entry(b"100644", b"foo", sha1_oid(1)));
-        non_adj_dup.extend(tree_entry(b"100644", b"foo-bar", sha1_oid(2)));
-        non_adj_dup.extend(tree_entry(b"40000", b"foo", sha1_oid(3)));
-        assert!(matches!(
-            fsck_object(oid, ObjectKind::Tree, &non_adj_dup, ObjectFormat::Sha1),
-            Err(GitError::Fsck { .. })
-        ));
+        for entries in bad_cases {
+            let raw = tree_bytes(entries);
+            assert!(matches!(
+                fsck_object(oid, ObjectKind::Tree, &raw, ObjectFormat::Sha1),
+                Err(GitError::Fsck { .. })
+            ));
+        }
     }
 
     #[test]
     fn tree_rejects_dotgit_and_gitmodules_symlink_variants() {
         let oid = sha1_oid(0x33);
 
-        for forbidden in [
-            b".git".as_slice(),
+        let ok = tree_bytes(&[(b"100644", b".gitmodules", 1)]);
+        assert!(fsck_object(oid, ObjectKind::Tree, &ok, ObjectFormat::Sha1).is_ok());
+
+        let forbidden_dirs: &[&[u8]] = &[
+            b".git",
             b".GIT",
             b".git.",
             b".git ",
@@ -661,95 +588,73 @@ mod tests {
             b"..",
             b".",
             b"a/b",
-        ] {
-            let entry = tree_entry(b"40000", forbidden, sha1_oid(1));
-            assert!(
-                matches!(
-                    fsck_object(oid, ObjectKind::Tree, &entry, ObjectFormat::Sha1),
-                    Err(GitError::Fsck { .. })
-                ),
-                "expected rejection for {:?}",
-                String::from_utf8_lossy(forbidden)
-            );
-        }
+        ];
 
-        // Regular .gitmodules file is fine, symlink is rejected.
-        let ok_gitmodules = tree_entry(b"100644", b".gitmodules", sha1_oid(1));
-        assert!(fsck_object(oid, ObjectKind::Tree, &ok_gitmodules, ObjectFormat::Sha1).is_ok());
-
-        for sym in [
-            b".gitmodules".as_slice(),
+        let forbidden_syms: &[&[u8]] = &[
+            b".gitmodules",
             b".GitModules.",
             ".git\u{FEFF}modules".as_bytes(),
             b"gitmod~1",
             b".gitignore",
             b".gitattributes",
             b".mailmap",
+        ];
+
+        for (mode, names) in [
+            (b"40000".as_slice(), forbidden_dirs),
+            (b"120000".as_slice(), forbidden_syms),
         ] {
-            let bad = tree_entry(b"120000", sym, sha1_oid(1));
-            assert!(
-                matches!(
-                    fsck_object(oid, ObjectKind::Tree, &bad, ObjectFormat::Sha1),
-                    Err(GitError::Fsck { .. })
-                ),
-                "expected symlink rejection for {:?}",
-                String::from_utf8_lossy(sym)
-            );
+            for &name in names {
+                let raw = tree_bytes(&[(mode, name, 1)]);
+                assert!(
+                    matches!(
+                        fsck_object(oid, ObjectKind::Tree, &raw, ObjectFormat::Sha1),
+                        Err(GitError::Fsck { .. })
+                    ),
+                    "expected rejection for {:?}",
+                    String::from_utf8_lossy(name)
+                );
+            }
         }
     }
 
     #[test]
     fn commit_and_tag_fsck_enforce_headers_and_idents() {
         let oid = sha1_oid(0x44);
-        let tree_hex = sha1_oid(1).to_hex();
-        let valid_commit = format!(
-            "tree {tree_hex}\nauthor Alice <alice@example.com> 1700000000 +0000\ncommitter Alice <alice@example.com> 1700000000 +0800\ngpgsig -----BEGIN SSH SIGNATURE-----\n abc\n -----END SSH SIGNATURE-----\n\nhello\n"
-        );
-        assert!(
-            fsck_object(
-                oid,
+        let hex = sha1_oid(1).to_hex();
+
+        let cases = [
+            (
                 ObjectKind::Commit,
-                valid_commit.as_bytes(),
-                ObjectFormat::Sha1
-            )
-            .is_ok()
-        );
-
-        let bad_tz = format!(
-            "tree {tree_hex}\nauthor Alice <alice@example.com> 1700000000 +00\ncommitter Alice <alice@example.com> 1700000000 +0000\n\nhi\n"
-        );
-        assert!(matches!(
-            fsck_object(
-                oid,
+                format!(
+                    "tree {hex}\nauthor Alice <alice@example.com> 1700000000 +0000\ncommitter Alice <alice@example.com> 1700000000 +0800\ngpgsig -----BEGIN SSH SIGNATURE-----\n abc\n -----END SSH SIGNATURE-----\n\nhello\n"
+                ),
+                true,
+            ),
+            (
                 ObjectKind::Commit,
-                bad_tz.as_bytes(),
-                ObjectFormat::Sha1
+                format!(
+                    "tree {hex}\nauthor Alice <alice@example.com> 1700000000 +00\ncommitter Alice <alice@example.com> 1700000000 +0000\n\nhi\n"
+                ),
+                false,
             ),
-            Err(GitError::Fsck { .. })
-        ));
-
-        let valid_tag = format!(
-            "object {tree_hex}\ntype commit\ntag v1.0.0\ntagger Alice <alice@example.com> 1700000000 +0000\n\nrelease\n"
-        );
-        assert!(
-            fsck_object(
-                oid,
+            (
                 ObjectKind::Tag,
-                valid_tag.as_bytes(),
-                ObjectFormat::Sha1
-            )
-            .is_ok()
-        );
-
-        let bad_tag_name = format!("object {tree_hex}\ntype commit\ntag ../evil\n\nmsg\n");
-        assert!(matches!(
-            fsck_object(
-                oid,
-                ObjectKind::Tag,
-                bad_tag_name.as_bytes(),
-                ObjectFormat::Sha1
+                format!(
+                    "object {hex}\ntype commit\ntag v1.0.0\ntagger Alice <alice@example.com> 1700000000 +0000\n\nrelease\n"
+                ),
+                true,
             ),
-            Err(GitError::Fsck { .. })
-        ));
+            (
+                ObjectKind::Tag,
+                format!("object {hex}\ntype commit\ntag ../evil\n\nmsg\n"),
+                false,
+            ),
+        ];
+
+        for (kind, payload, expect_ok) in cases {
+            let res = fsck_object(oid, kind, payload.as_bytes(), ObjectFormat::Sha1);
+            assert_eq!(res.is_ok(), expect_ok, "{payload:?} -> {res:?}");
+        }
     }
 }

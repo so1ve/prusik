@@ -1,18 +1,15 @@
 use std::cmp::{max, min};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
-use prusik_ports::PortError;
 use prusik_types::{Oid, RepoPath};
 
 use crate::GitReadEngine;
-use crate::cache::{
-    BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache, dedup_oids, validate_blob_batch,
-};
-use crate::error::ReadsError;
+use crate::cache::{BudgetTracker, CommitLite, HistoryCache, PendingCommitQueue, dedup_oids};
+use crate::error::{ReadsError, require_non_empty};
 use crate::http_util::fold_subject;
-use crate::wire::{BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut, GetBlameParams};
+use crate::wire::{BlameAuthorOut, BlameCommitOut, BlameOut, BlameRunOut};
 
 #[derive(Debug, Clone, Copy)]
 struct Span {
@@ -86,44 +83,13 @@ struct BlamePath<'a> {
     file_name: &'a str,
 }
 
-struct BlameStep {
-    commit: Oid,
-    spans: Vec<Span>,
-}
+type BlameQueue = PendingCommitQueue<Vec<Span>>;
 
-#[derive(Default)]
-struct BlameQueue {
-    pending: HashMap<Oid, Vec<Span>>,
-    queue: CommitTimeQueue,
-}
-
-impl BlameQueue {
-    fn push(&mut self, commit: Oid, committer_time: i64, spans: Vec<Span>) {
-        if spans.is_empty() {
-            return;
-        }
-        if let Some(existing) = self.pending.get_mut(&commit) {
-            existing.extend(spans);
-        } else {
-            self.queue.push(commit, committer_time);
-            self.pending.insert(commit, spans);
-        }
-    }
-
-    fn pop(&mut self) -> Option<BlameStep> {
-        while let Some(commit) = self.queue.pop() {
-            if let Some(spans) = self.pending.remove(&commit)
-                && !spans.is_empty()
-            {
-                return Some(BlameStep { commit, spans });
-            }
-        }
-
-        None
-    }
-
-    fn iter_commits(&self) -> impl Iterator<Item = Oid> + '_ {
-        self.queue.iter_oids()
+fn push_blame_spans(queue: &mut BlameQueue, commit: Oid, committer_time: i64, spans: Vec<Span>) {
+    if !spans.is_empty() {
+        queue.push_or_merge(commit, committer_time, spans, |existing, more| {
+            existing.extend(more);
+        });
     }
 }
 
@@ -152,12 +118,13 @@ impl BlameTraceCtx {
         if spans.is_empty() {
             return;
         }
+
         match origin {
             Origin::SamePath {
                 commit,
                 committer_time,
                 ..
-            } => queue.push(*commit, *committer_time, spans),
+            } => push_blame_spans(queue, *commit, *committer_time, spans),
             Origin::Renamed { commit, path, .. } => {
                 self.renamed
                     .entry(path.clone())
@@ -176,9 +143,11 @@ fn kept_lines(parent: &[u8], suspect: &[u8]) -> Vec<Kept> {
     let input = InternedInput::new(parent, suspect);
     let mut diff = Diff::compute(Algorithm::Myers, &input);
     diff.postprocess_lines(&input);
+
     let mut kept = Vec::new();
     let mut parent_at = 0u32;
     let mut suspect_at = 0u32;
+
     for hunk in diff.hunks() {
         if hunk.after.start > suspect_at {
             kept.push(Kept {
@@ -187,9 +156,11 @@ fn kept_lines(parent: &[u8], suspect: &[u8]) -> Vec<Kept> {
                 lines: hunk.after.start - suspect_at,
             });
         }
+
         parent_at = hunk.before.end;
         suspect_at = hunk.after.end;
     }
+
     let after_len = input.after.len() as u32;
     if after_len > suspect_at {
         kept.push(Kept {
@@ -216,6 +187,7 @@ fn carve(span: Span, kept: &[Kept]) -> (Vec<Span>, Vec<Span>) {
         if cursor < low {
             rest.push(span.slice(cursor, low));
         }
+
         passed.push(Span {
             source: segment.in_parent(low),
             blamed: span.blamed + (low - start),
@@ -223,6 +195,7 @@ fn carve(span: Span, kept: &[Kept]) -> (Vec<Span>, Vec<Span>) {
         });
         cursor = high;
     }
+
     if cursor < end {
         rest.push(span.slice(cursor, end));
     }
@@ -251,6 +224,7 @@ fn count_lines(blob: &[u8]) -> u32 {
 
 fn coalesce(mut attributed: Vec<Attributed>) -> Vec<BlameRunOut> {
     attributed.sort_by_key(|piece| piece.blamed);
+
     let mut merged: Vec<Attributed> = Vec::new();
     for piece in attributed {
         if let Some(last) = merged.last_mut()
@@ -261,6 +235,7 @@ fn coalesce(mut attributed: Vec<Attributed>) -> Vec<BlameRunOut> {
             last.lines += piece.lines;
             continue;
         }
+
         merged.push(piece);
     }
 
@@ -282,19 +257,12 @@ impl GitReadEngine {
     /// [`ReadsError::BlameTooLarge`]), `max_blame_runs` (default 50,000 ->
     /// [`ReadsError::BlameTooLarge`]), and step/clock
     /// budgets ([`ReadsError::BlameTimeout`]).
-    pub async fn get_blame(&self, params: GetBlameParams) -> Result<BlameOut, ReadsError> {
-        if params.refspec.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing ref parameter".to_string(),
-            ));
-        }
-        if params.path.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing path parameter".to_string(),
-            ));
-        }
-        let target = self.resolve_commit(Some(&params.refspec)).await?;
-        let file_path = RepoPath::new(&params.path).map_err(|_| ReadsError::FileNotFound)?;
+    pub async fn get_blame(&self, refspec: &str, path: &str) -> Result<BlameOut, ReadsError> {
+        require_non_empty(refspec, "ref")?;
+        require_non_empty(path, "path")?;
+
+        let target = self.resolve_commit(Some(refspec)).await?;
+        let file_path = RepoPath::new(path).map_err(|_| ReadsError::FileNotFound)?;
 
         let budget = BudgetTracker::new(
             self.clock.clone(),
@@ -316,6 +284,7 @@ impl GitReadEngine {
             .await
             .map_err(|err| err.map_domain_miss(|| ReadsError::FileNotFound))?;
         let line_total = count_lines(&initial_bytes);
+
         if line_total == 0 {
             return Ok(BlameOut {
                 commit: target,
@@ -324,15 +293,8 @@ impl GitReadEngine {
             });
         }
 
-        let prefetch_limit = self
-            .budgets
-            .max_blame_steps
-            .min(self.budgets.max_object_cache_entries);
-        let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit);
-        cache
-            .prefetch_commits(self, &[target], &[], prefetch_limit)
-            .await?;
+        let cache =
+            HistoryCache::for_walk(self, target, None, self.budgets.max_blame_steps).await?;
 
         let mut ctx = BlameTraceCtx {
             initial_oid: entry.oid,
@@ -361,6 +323,7 @@ impl GitReadEngine {
         }
 
         let runs = coalesce(ctx.attributed);
+
         if runs.len() > self.budgets.max_blame_runs {
             return Err(ReadsError::BlameTooLarge(format!(
                 "blame produced {} runs exceeding limit {}",
@@ -373,12 +336,7 @@ impl GitReadEngine {
             return Err(ReadsError::BlameTimeout);
         }
 
-        let unique_commits: Vec<Oid> = runs
-            .iter()
-            .map(|run| run.commit)
-            .collect::<BTreeSet<Oid>>()
-            .into_iter()
-            .collect();
+        let unique_commits = dedup_oids(runs.iter().map(|run| run.commit));
         let loaded = self.load_commits_batch(&unique_commits).await?;
         let commits = loaded
             .into_iter()
@@ -400,28 +358,6 @@ impl GitReadEngine {
         })
     }
 
-    async fn read_blame_blobs_batch(
-        &self,
-        oids: &[Oid],
-    ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
-        if oids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let unique = dedup_oids(oids);
-        let raw = match self
-            .objects
-            .read_batch(&unique, self.budgets.max_blame_bytes)
-            .await
-        {
-            Ok(map) => map,
-            Err(PortError::TooLarge { limit }) => return Err(blame_too_large(limit)),
-            Err(err) => return Err(ReadsError::Port(err)),
-        };
-
-        validate_blob_batch(&unique, &raw)
-            .map_err(|err| err.map_domain_miss(|| ReadsError::FileNotFound))
-    }
-
     async fn file_blob_at(
         &self,
         cache: &mut HistoryCache,
@@ -431,7 +367,8 @@ impl GitReadEngine {
         let Some(dir_oid) = cache.resolve_dir(self, root_tree).await? else {
             return Ok(None);
         };
-        let tree = cache.load_tree(self, dir_oid).await?;
+
+        let tree = cache.trees.load(self, dir_oid).await?;
 
         Ok(tree
             .find_entry(file_name)
@@ -450,7 +387,8 @@ impl GitReadEngine {
         let Some(dir_oid) = cache.resolve_dir(self, parent_root).await? else {
             return Ok(None);
         };
-        let tree = cache.load_tree(self, dir_oid).await?;
+
+        let tree = cache.trees.load(self, dir_oid).await?;
         for entry in &tree.entries {
             if entry.oid == suspect_oid
                 && entry.name != exclude_name
@@ -460,6 +398,7 @@ impl GitReadEngine {
                     Some(d) => format!("{}/{}", d.as_str(), entry.name),
                     None => entry.name.clone(),
                 };
+
                 if let Ok(path) = RepoPath::new(full) {
                     return Ok(Some(path));
                 }
@@ -480,13 +419,15 @@ impl GitReadEngine {
             file_name: path.file_name(),
         };
         ctx.cache.set_dir(target_path.dir.clone());
+
         let mut queue = self.seed_blame_queue(starts, &mut ctx.cache).await?;
 
-        while let Some(step) = queue.pop() {
+        while let Some((commit, spans)) = queue.pop() {
             if !ctx.budget.tick() {
                 return Err(ReadsError::BlameTimeout);
             }
-            self.blame_commit_step(&target_path, step, &mut queue, ctx)
+
+            self.blame_commit_step(&target_path, commit, spans, &mut queue, ctx)
                 .await?;
         }
 
@@ -502,15 +443,17 @@ impl GitReadEngine {
         cache.ensure_commits(self, &start_commits).await?;
 
         let mut queue = BlameQueue::default();
+
         for (commit, spans) in starts {
             if spans.is_empty() {
                 continue;
             }
-            if let Some(existing) = queue.pending.get_mut(&commit) {
+
+            if let Some(existing) = queue.get_mut(&commit) {
                 existing.extend(spans);
             } else {
                 let lite = cache.commit_lite(self, commit).await?;
-                queue.push(commit, lite.committer_time, spans);
+                push_blame_spans(&mut queue, commit, lite.committer_time, spans);
             }
         }
 
@@ -520,7 +463,8 @@ impl GitReadEngine {
     async fn blame_commit_step(
         &self,
         target_path: &BlamePath<'_>,
-        step: BlameStep,
+        commit: Oid,
+        spans: Vec<Span>,
         queue: &mut BlameQueue,
         ctx: &mut BlameTraceCtx,
     ) -> Result<(), ReadsError> {
@@ -528,16 +472,17 @@ impl GitReadEngine {
             .cache
             .prepare_commit_step(
                 self,
-                step.commit,
-                queue.iter_commits(),
+                commit,
+                queue.iter_oids(),
                 ctx.budget.remaining_steps(),
             )
             .await?;
+
         let Some(suspect_blob) = self
             .file_blob_at(&mut ctx.cache, lite.tree, target_path.file_name)
             .await?
         else {
-            ctx.attribute(step.commit, step.spans);
+            ctx.attribute(commit, spans);
             return Ok(());
         };
 
@@ -546,7 +491,7 @@ impl GitReadEngine {
             .try_first_parent_treesame(&mut ctx.cache, &lite)
             .await?
         {
-            queue.push(first_parent, committer_time, step.spans);
+            push_blame_spans(queue, first_parent, committer_time, spans);
             return Ok(());
         }
 
@@ -557,16 +502,16 @@ impl GitReadEngine {
         // If any parent has the exact same blob OID, pass all spans directly
         // to it.
         if let Some(whole) = origins.iter().find(|o| o.blob() == suspect_blob) {
-            ctx.pass_to_origin(queue, whole, step.spans);
+            ctx.pass_to_origin(queue, whole, spans);
             return Ok(());
         }
 
         if origins.is_empty() {
-            ctx.attribute(step.commit, step.spans);
+            ctx.attribute(commit, spans);
             return Ok(());
         }
 
-        self.diff_and_carve_origins(step, suspect_blob, &origins, queue, ctx)
+        self.diff_and_carve_origins(commit, spans, suspect_blob, &origins, queue, ctx)
             .await
     }
 
@@ -578,6 +523,7 @@ impl GitReadEngine {
         let Some(&first_parent) = lite.parents.first() else {
             return Ok(None);
         };
+
         let parent_lite = cache.commit_lite(self, first_parent).await?;
         let same = parent_lite.tree == lite.tree
             || cache.resolve_dir(self, parent_lite.tree).await?
@@ -595,6 +541,7 @@ impl GitReadEngine {
     ) -> Result<Vec<Origin>, ReadsError> {
         let dir = target_path.dir.as_ref();
         let mut origins = Vec::with_capacity(lite.parents.len());
+
         for &parent_oid in &lite.parents {
             let parent_lite = cache.commit_lite(self, parent_oid).await?;
             if let Some(blob) = self
@@ -634,18 +581,17 @@ impl GitReadEngine {
         initial_oid: Oid,
         initial_bytes: &Bytes,
     ) -> Result<(Bytes, Vec<Bytes>), ReadsError> {
-        let mut to_read = Vec::with_capacity(origins.len() + 1);
-        if suspect_blob != initial_oid {
-            to_read.push(suspect_blob);
-        }
-        for origin in origins {
-            let blob_oid = origin.blob();
-            if blob_oid != initial_oid {
-                to_read.push(blob_oid);
-            }
-        }
+        let step_blobs = self
+            .read_blobs_batch(
+                std::iter::once(suspect_blob)
+                    .chain(origins.iter().map(Origin::blob))
+                    .filter(|&oid| oid != initial_oid),
+                self.budgets.max_blame_bytes,
+                blame_too_large,
+            )
+            .await
+            .map_err(|err| err.map_domain_miss(|| ReadsError::FileNotFound))?;
 
-        let step_blobs = self.read_blame_blobs_batch(&to_read).await?;
         let resolve = |oid: Oid| -> Result<Bytes, ReadsError> {
             if oid == initial_oid {
                 Ok(initial_bytes.clone())
@@ -668,7 +614,8 @@ impl GitReadEngine {
 
     async fn diff_and_carve_origins(
         &self,
-        step: BlameStep,
+        commit: Oid,
+        spans: Vec<Span>,
         suspect_blob: Oid,
         origins: &[Origin],
         queue: &mut BlameQueue,
@@ -681,7 +628,7 @@ impl GitReadEngine {
         let (suspect_bytes, parent_blobs) = self
             .load_blame_step_blobs(suspect_blob, origins, ctx.initial_oid, &ctx.initial_bytes)
             .await?;
-        let mut remaining = step.spans;
+        let mut remaining = spans;
         let mut seen_blobs: Vec<Oid> = Vec::new();
 
         for (origin, parent_bytes) in origins.iter().zip(&parent_blobs) {
@@ -691,6 +638,7 @@ impl GitReadEngine {
             if seen_blobs.contains(&origin.blob()) {
                 continue;
             }
+
             seen_blobs.push(origin.blob());
             if ctx.budget.is_timed_out() {
                 return Err(ReadsError::BlameTimeout);
@@ -699,12 +647,13 @@ impl GitReadEngine {
             let kept = kept_lines(parent_bytes, &suspect_bytes);
             let (passed, rest) = carve_all(remaining, &kept);
             remaining = rest;
+
             if !passed.is_empty() {
                 ctx.pass_to_origin(queue, origin, passed);
             }
         }
 
-        ctx.attribute(step.commit, remaining);
+        ctx.attribute(commit, remaining);
 
         Ok(())
     }

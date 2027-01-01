@@ -8,7 +8,7 @@ use crate::GitReadEngine;
 use crate::cache::{BudgetTracker, dedup_oids, next_bounded_batch};
 use crate::error::ReadsError;
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, TreeEntry};
-use crate::wire::{LanguageOut, LanguagesOut, ListLanguagesParams};
+use crate::wire::{LanguageOut, LanguagesOut};
 
 const SAMPLE_READ_LIMIT: usize = 16 * 1024;
 const CONTENT_SIZE_LIMIT: u64 = 256 * 1024;
@@ -150,13 +150,16 @@ fn is_vendor_dir(path: &str) -> bool {
         if contains_ascii_ci(VENDOR_DIRS, seg) {
             return true;
         }
+
         if let Some(p) = prev
             && is_vendor_dir_pair(p, seg)
         {
             return true;
         }
+
         prev = Some(seg);
     }
+
     false
 }
 
@@ -165,6 +168,7 @@ fn is_doc_dir(path: &str) -> bool {
     let Some(first) = segments.next() else {
         return false;
     };
+
     contains_ascii_ci(DOC_TOP_DIRS, first)
         || contains_ascii_ci(DOC_ANY_DIRS, first)
         || segments.any(|seg| contains_ascii_ci(DOC_ANY_DIRS, seg))
@@ -178,12 +182,14 @@ fn is_skipped_path(path: &str) -> bool {
     if is_dotfile_name(base) {
         return true;
     }
+
     if DOC_BASENAME_PREFIXES
         .iter()
         .any(|prefix| has_dot_prefix_ascii_ci(base, prefix))
     {
         return true;
     }
+
     if contains_ascii_ci(GENERATED_FILENAMES, base)
         || GENERATED_SUFFIXES
             .iter()
@@ -191,6 +197,7 @@ fn is_skipped_path(path: &str) -> bool {
     {
         return true;
     }
+
     parent.is_some_and(|dir| is_doc_dir(dir) || is_vendor_dir(dir))
 }
 
@@ -212,6 +219,7 @@ fn fallback_language(path: &str) -> Option<CountedLanguage> {
     } else {
         return None;
     };
+
     Some(CountedLanguage { name, color: None })
 }
 
@@ -260,6 +268,7 @@ fn classify_candidates(candidates: &[Language]) -> PathClassification {
     if !groups.all(|group| group == first) {
         return PathClassification::NeedsSample;
     }
+
     match first {
         Some(counted) => PathClassification::Unambiguous(counted),
         None => PathClassification::Ignore,
@@ -293,6 +302,7 @@ fn classify_path(path: &str) -> PathClassification {
         if let Some(counted) = fallback_language(stripped) {
             return PathClassification::Unambiguous(counted);
         }
+
         return PathClassification::Ignore;
     }
 
@@ -317,9 +327,6 @@ fn record_language_stat(
     });
     slot.size = slot.size.saturating_add(size);
     slot.file_count += 1;
-    if slot.color.is_none() {
-        slot.color = counted.color;
-    }
 }
 
 fn tally_language(
@@ -332,6 +339,7 @@ fn tally_language(
     if head.contains(&0) {
         return;
     }
+
     let counted = match Language::pick(path, head, SAMPLE_READ_LIMIT) {
         Some(lang) => counted_language(lang),
         None => fallback_language(strip_suffix_extensions(path)),
@@ -361,13 +369,10 @@ impl GitReadEngine {
     /// Bounded by `max_language_files` and `language_timeout_micros`; if the
     /// budget is exhausted, returns the partial tally gathered so far rather
     /// than failing.
-    pub async fn list_languages(
-        &self,
-        params: ListLanguagesParams,
-    ) -> Result<LanguagesOut, ReadsError> {
+    pub async fn list_languages(&self, refspec: Option<&str>) -> Result<LanguagesOut, ReadsError> {
         self.objects.prefer_whole_pack_cache();
 
-        let commit_oid = self.resolve_commit(params.refspec.as_deref()).await?;
+        let commit_oid = self.resolve_commit(refspec).await?;
         let root_tree = self.commit_tree(commit_oid).await?;
 
         let mut scan = LanguageScan {
@@ -392,6 +397,7 @@ impl GitReadEngine {
                 self.scan_language_tree_chunk(tree_chunk, &mut next_level, &mut scan)
                     .await?;
             }
+
             level = next_level;
             depth += 1;
         }
@@ -402,16 +408,10 @@ impl GitReadEngine {
         }
 
         let total_size: u64 = scan.stats.values().map(|stat| stat.size).sum();
-        let total_files: usize = scan
-            .stats
-            .values()
-            .filter(|stat| stat.size > 0)
-            .map(|stat| stat.file_count)
-            .sum();
+        let total_files: usize = scan.stats.values().map(|stat| stat.file_count).sum();
         let mut languages: Vec<LanguageOut> = scan
             .stats
             .into_iter()
-            .filter(|(_, stat)| stat.size > 0)
             .map(|(name, stat)| LanguageOut {
                 name: name.to_string(),
                 size: stat.size,
@@ -423,7 +423,7 @@ impl GitReadEngine {
         languages.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
 
         Ok(LanguagesOut {
-            refspec: params.refspec.unwrap_or_default(),
+            refspec: refspec.unwrap_or_default().to_owned(),
             languages,
             total_size: (total_size > 0).then_some(total_size),
             total_files: (total_size > 0).then_some(total_files as i64),
@@ -478,6 +478,7 @@ impl GitReadEngine {
                     if is_skipped_path(&path) {
                         continue;
                     }
+
                     let known_language = match classify_path(&path) {
                         PathClassification::Unambiguous(counted) => Some(counted),
                         PathClassification::NeedsSample => None,
@@ -486,6 +487,7 @@ impl GitReadEngine {
                     if !scan.budget.tick() {
                         break;
                     }
+
                     scan.pending_files.push(PendingLanguageFile {
                         path,
                         oid: entry.oid,
@@ -512,17 +514,17 @@ impl GitReadEngine {
             return Ok(());
         }
 
-        let unique_oids = dedup_oids(&batch.iter().map(|item| item.oid).collect::<Vec<_>>());
+        let unique_oids = dedup_oids(batch.iter().map(|item| item.oid));
         let headers = self.objects.headers(&unique_oids).await?;
 
         let sample_oids = dedup_oids(
-            &batch
+            batch
                 .iter()
                 .filter(|item| item.known_language.is_none())
-                .map(|item| item.oid)
-                .collect::<Vec<_>>(),
+                .map(|item| item.oid),
         );
         let mut to_read: Vec<(Oid, u64)> = Vec::new();
+
         for oid in sample_oids {
             if let Some(&(ObjectKind::Blob, size)) = headers.get(&oid)
                 && size > 0

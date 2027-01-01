@@ -126,6 +126,7 @@ pub fn parse_v2_request(
                     "unsupported bundle-uri argument: {line}"
                 )));
             }
+
             Ok(UploadPackRequest::V2BundleUri(BundleUriRequest {
                 object_format,
             }))
@@ -192,12 +193,7 @@ fn parse_v2_fetch_args(
             want_refs.push(ref_name.to_owned());
         } else if line == "wait-for-done" {
             wait_for_done = true;
-        } else if line == "ofs-delta" {
-            pack_options.ofs_delta = true;
-        } else if line == "thin-pack" {
-            pack_options.thin_pack = true;
-        } else if line == "include-tag" {
-            pack_options.include_tag = true;
+        } else if pack_options.try_apply_token(line) {
         } else if line == "no-progress" {
             no_progress = true;
         } else if line == "sideband-all" {
@@ -312,16 +308,19 @@ pub fn format_ls_refs_response(
         if !visible || !matches_prefixes(name.as_str(), &req.ref_prefixes) {
             continue;
         }
+
         let mut line = format!("{oid} {name}");
         if req.peel
             && let Some(&peeled_oid) = peeled.get(name)
         {
             let _ = write!(line, " peeled:{peeled_oid}");
         }
+
         pkt::write_line_truncated(&mut out, &line);
     }
 
     pkt::write_flush(&mut out);
+
     out
 }
 
@@ -337,7 +336,9 @@ pub fn format_v2_fetch_acks_only(common_haves: &[Oid], sideband_all: bool) -> Ve
             write_v2_section_line(&mut out, sideband_all, &format!("ACK {oid}"));
         }
     }
+
     pkt::write_flush(&mut out);
+
     out
 }
 
@@ -359,6 +360,7 @@ pub fn format_v2_fetch_response(opts: &V2FetchResponseOpts<'_>, pack_bytes: &[u8
         for oid in opts.shallow {
             write_v2_section_line(&mut out, opts.sideband_all, &format!("shallow {oid}"));
         }
+
         for oid in opts.unshallow {
             write_v2_section_line(&mut out, opts.sideband_all, &format!("unshallow {oid}"));
         }
@@ -379,6 +381,7 @@ pub fn format_v2_fetch_response(opts: &V2FetchResponseOpts<'_>, pack_bytes: &[u8
     }
     pkt::write_band_chunks(&mut out, SidebandChannel::Data, pack_bytes);
     pkt::write_flush(&mut out);
+
     out
 }
 
@@ -388,6 +391,7 @@ pub fn format_v2_error(message: &str) -> Vec<u8> {
     let clean = sanitize_truncated(message, pkt::MAX_PKT_DATA - "ERR \n".len());
     pkt::write_line_truncated(&mut out, &format!("ERR {clean}"));
     pkt::write_flush(&mut out);
+
     out
 }
 
@@ -403,6 +407,7 @@ pub fn format_object_info_response(
     if req.object_type {
         pkt::write_line_truncated(&mut out, "type");
     }
+
     for &(oid, kind, size) in entries {
         let mut line = oid.to_hex();
         if req.size {
@@ -413,7 +418,9 @@ pub fn format_object_info_response(
         }
         pkt::write_line_truncated(&mut out, &line);
     }
+
     pkt::write_flush(&mut out);
+
     out
 }
 
@@ -434,18 +441,21 @@ pub fn format_bundle_uri_response(entries: &[BundleUriEntry]) -> Vec<u8> {
             );
         }
     }
+
     pkt::write_flush(&mut out);
+
     out
 }
 
 fn write_v2_section_line(out: &mut Vec<u8>, sideband_all: bool, line: &str) {
     let body = line.strip_suffix('\n').unwrap_or(line);
+
     if sideband_all {
         let truncated = pkt::truncate_utf8(body, pkt::MAX_SIDEBAND_DATA - 1);
-        let mut buf = Vec::with_capacity(truncated.len() + 1);
-        buf.extend_from_slice(truncated.as_bytes());
-        buf.push(b'\n');
-        pkt::write_band_chunks(out, SidebandChannel::Data, &buf);
+        pkt::push_hex_len(out, truncated.len() + 6);
+        out.push(SidebandChannel::Data.as_byte());
+        out.extend_from_slice(truncated.as_bytes());
+        out.push(b'\n');
     } else {
         pkt::write_line_truncated(out, body);
     }

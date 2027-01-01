@@ -11,7 +11,6 @@ use crate::commit_cache::CommitCache;
 use crate::emit::{EmitPackOptions, emit_pack_from_locations};
 use crate::error::GitError;
 use crate::object::{iter_tree_children, parse_tag_header};
-use crate::pack_format::empty_pack;
 use crate::reader::PackObjectReader;
 
 /// Default minimum number of active L0 packs required to trigger compaction.
@@ -106,6 +105,7 @@ impl CompactedPack {
             None
         };
         let clean = self.clean && inline_bytes.is_none();
+
         PackMeta {
             pack_id: self.pack_id.clone(),
             level: 1,
@@ -122,6 +122,7 @@ impl CompactedPack {
     /// carrying inline object locations.
     pub fn into_plan(self, now: UnixSeconds, inline_threshold_bytes: u64) -> CompactionPlan {
         let new_pack = self.to_pack_meta(now, inline_threshold_bytes);
+
         CompactionPlan {
             new_pack,
             objects: CompactionIndex::Inline {
@@ -152,12 +153,14 @@ impl CompactedPack {
 pub fn should_compact(packs: &[PackMeta], policy: &CompactionPolicy) -> bool {
     let mut l0_count = 0usize;
     let mut l0_bytes = 0u64;
+
     for pack in packs {
         if pack.state == PackState::Active && pack.level == 0 {
             l0_count += 1;
             l0_bytes = l0_bytes.saturating_add(pack.byte_size);
         }
     }
+
     l0_count > 0 && (l0_count >= policy.min_l0_packs || l0_bytes >= policy.max_l0_bytes)
 }
 
@@ -201,23 +204,6 @@ pub async fn compact_packs(
     let total_objects = reachable.emit_order.len();
     limits.check_objects(total_objects)?;
 
-    if total_objects == 0 {
-        let (pack_bytes, _) = empty_pack(format);
-        let byte_size = pack_bytes.len() as u64;
-        limits.check_pack_bytes(byte_size)?;
-
-        return Ok(CompactedPack {
-            pack_id: new_pack_id.to_string(),
-            pack_bytes,
-            objects: Vec::new(),
-            object_count: 0,
-            byte_size,
-            pruned_objects: active_pack_objects,
-            retire_pack_ids,
-            clean: false,
-        });
-    }
-
     let emitted = emit_pack_from_locations(
         reader,
         &reachable.emit_order,
@@ -229,6 +215,7 @@ pub async fn compact_packs(
         },
     )
     .await?;
+
     let byte_size = emitted.pack_bytes.len() as u64;
     limits.check_pack_bytes(byte_size)?;
 
@@ -247,6 +234,19 @@ pub async fn compact_packs(
     })
 }
 
+/// Walks every object reachable from all repository refs (including reserved
+/// namespaces such as `refs/tngl/keep/*`) plus `extra_roots`, returning their
+/// indexed [`PackLocation`]s.
+pub async fn collect_reachable_objects(
+    reader: &PackObjectReader,
+    extra_roots: &[Oid],
+) -> Result<HashMap<Oid, PackLocation>, GitError> {
+    Ok(ReachabilityWalker::new(reader.format())
+        .walk(reader, extra_roots)
+        .await?
+        .locations)
+}
+
 async fn collect_active_packs(
     reader: &PackObjectReader,
     new_pack_id: &str,
@@ -259,11 +259,13 @@ async fn collect_active_packs(
         if pack.state != PackState::Active {
             continue;
         }
+
         if pack.pack_id == new_pack_id {
             return Err(GitError::Pack(format!(
                 "compaction pack_id {new_pack_id:?} collides with an active pack"
             )));
         }
+
         active_pack_objects = active_pack_objects.saturating_add(pack.object_count);
         retire_pack_ids.push(pack.pack_id);
     }
@@ -339,6 +341,7 @@ impl ReachabilityWalker {
         // clones.
         let total = self.commits.len() + self.tags.len() + self.trees.len() + self.blobs.len();
         let mut emit_order = Vec::with_capacity(total);
+
         emit_order.extend(self.commits);
         emit_order.extend(self.tags);
         emit_order.extend(self.trees);
@@ -369,12 +372,14 @@ impl ReachabilityWalker {
             if oid.is_null() {
                 continue;
             }
+
             if oid.format() != self.format {
                 return Err(GitError::UnsupportedObjectFormat {
                     expected: self.format,
                     actual: oid.format(),
                 });
             }
+
             if self.visited.insert(oid) {
                 frontier.push(oid);
             }
@@ -392,10 +397,12 @@ impl ReachabilityWalker {
 
         for chunk in frontier.chunks(LOOKUP_BATCH_SIZE) {
             let found = reader.lookup_locations(chunk).await?;
+
             for (&oid, maybe_loc) in chunk.iter().zip(found) {
                 let Some(loc) = maybe_loc else {
                     return Err(GitError::MissingObject(oid));
                 };
+
                 if let Some(&expected) = self.expected_kinds.get(&oid)
                     && loc.kind != expected
                 {
@@ -423,6 +430,7 @@ impl ReachabilityWalker {
                         self.blobs.push(oid);
                     }
                 }
+
                 self.locations.insert(oid, loc);
             }
         }
@@ -442,6 +450,7 @@ impl ReachabilityWalker {
         if commits.is_empty() {
             return Ok(());
         }
+
         self.commit_cache.load_batch(reader, &commits).await?;
         for commit_oid in commits {
             let row = self
@@ -466,19 +475,8 @@ impl ReachabilityWalker {
             return Ok(());
         }
 
-        let fetched = reader.read_batch(&tags).await?;
-        for tag_oid in tags {
-            let Some((kind, bytes)) = fetched.get(&tag_oid) else {
-                return Err(GitError::MissingObject(tag_oid));
-            };
-            if *kind != ObjectKind::Tag {
-                return Err(GitError::ObjectTypeMismatch {
-                    oid: tag_oid,
-                    expected: ObjectKind::Tag,
-                    actual: *kind,
-                });
-            }
-            let (target, target_kind) = parse_tag_header(tag_oid, bytes, self.format)?;
+        for (tag_oid, bytes) in reader.read_typed_batch(&tags, ObjectKind::Tag).await? {
+            let (target, target_kind) = parse_tag_header(tag_oid, &bytes, self.format)?;
             self.enqueue_child(target, target_kind, next_frontier)?;
         }
 
@@ -497,19 +495,8 @@ impl ReachabilityWalker {
             return Ok(());
         }
 
-        let fetched = reader.read_batch(&trees).await?;
-        for tree_oid in trees {
-            let Some((kind, bytes)) = fetched.get(&tree_oid) else {
-                return Err(GitError::MissingObject(tree_oid));
-            };
-            if *kind != ObjectKind::Tree {
-                return Err(GitError::ObjectTypeMismatch {
-                    oid: tree_oid,
-                    expected: ObjectKind::Tree,
-                    actual: *kind,
-                });
-            }
-            for child in iter_tree_children(tree_oid, bytes, self.format) {
+        for (tree_oid, bytes) in reader.read_typed_batch(&trees, ObjectKind::Tree).await? {
+            for child in iter_tree_children(tree_oid, &bytes, self.format) {
                 let (child_oid, child_kind) = child?;
                 self.enqueue_child(child_oid, child_kind, next_frontier)?;
             }
@@ -543,6 +530,7 @@ impl ReachabilityWalker {
                 actual: oid.format(),
             });
         }
+
         if let Some(loc) = self.locations.get(&oid) {
             if loc.kind != expected {
                 return Err(GitError::ObjectTypeMismatch {
@@ -554,6 +542,7 @@ impl ReachabilityWalker {
 
             return Ok(());
         }
+
         if let Some(&prev_expected) = self.expected_kinds.get(&oid)
             && prev_expected != expected
         {
@@ -563,6 +552,7 @@ impl ReachabilityWalker {
                 actual: prev_expected,
             });
         }
+
         self.expected_kinds.insert(oid, expected);
         if self.visited.insert(oid) {
             next_frontier.push(oid);

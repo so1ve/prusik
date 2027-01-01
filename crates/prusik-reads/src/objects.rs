@@ -6,8 +6,10 @@ use crate::error::ReadsError;
 
 /// Maximum tree nesting depth accepted during traversal.
 pub const MAX_TREE_DEPTH: usize = 1024;
+
 /// Maximum annotated tag dereference chain length.
 pub const MAX_TAG_DEPTH: usize = 32;
+
 /// Number of leading bytes inspected for NUL to detect binary content (matches
 /// Git).
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -84,6 +86,7 @@ impl EntryKind {
 impl From<gix_object::tree::EntryKind> for EntryKind {
     fn from(kind: gix_object::tree::EntryKind) -> Self {
         use gix_object::tree::EntryKind as Source;
+
         match kind {
             Source::Tree => Self::Tree,
             Source::Blob => Self::Blob,
@@ -131,30 +134,6 @@ pub struct ParsedTag {
     pub raw_signature: Option<RawGitSignature>,
 }
 
-/// Result of peeling an object (following zero or more annotated tags).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Peeled {
-    Commit(Oid),
-    Tree(Oid),
-    Blob(Oid),
-}
-
-impl Peeled {
-    pub const fn oid(self) -> Oid {
-        match self {
-            Self::Commit(oid) | Self::Tree(oid) | Self::Blob(oid) => oid,
-        }
-    }
-
-    pub const fn kind(self) -> ObjectKind {
-        match self {
-            Self::Commit(_) => ObjectKind::Commit,
-            Self::Tree(_) => ObjectKind::Tree,
-            Self::Blob(_) => ObjectKind::Blob,
-        }
-    }
-}
-
 /// Submodule entry parsed from `.gitmodules`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submodule {
@@ -200,42 +179,41 @@ fn parse_identity(signature: SignatureRef<'_>) -> Result<Identity, ReadsError> {
 /// signature header and its continuation lines removed).
 pub fn extract_commit_signature(raw: &[u8]) -> Option<RawGitSignature> {
     let mut pos = 0usize;
+
     while pos < raw.len() {
-        let line_end = match raw[pos..].iter().position(|&b| b == b'\n') {
-            Some(rel) => pos + rel + 1,
-            None => raw.len(),
-        };
+        let line_end = raw[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(raw.len());
         let line = &raw[pos..line_end];
         let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
         if trimmed.is_empty() {
-            // Reached end of commit headers.
             break;
         }
 
-        let first_value = trimmed
+        if let Some(first) = trimmed
             .strip_prefix(b"gpgsig ")
-            .or_else(|| trimmed.strip_prefix(b"gpgsig-sha256 "));
-        if let Some(first) = first_value {
-            let sig_start = pos;
-            let mut armor_bytes = Vec::new();
-            armor_bytes.extend_from_slice(first);
-
+            .or_else(|| trimmed.strip_prefix(b"gpgsig-sha256 "))
+        {
+            let mut armor_bytes = first.to_vec();
             let mut scan = line_end;
-            while scan < raw.len() && raw[scan] == b' ' {
-                let cont_end = match raw[scan..].iter().position(|&b| b == b'\n') {
-                    Some(rel) => scan + rel + 1,
-                    None => raw.len(),
-                };
+
+            while raw.get(scan) == Some(&b' ') {
+                let cont_end = raw[scan..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|rel| scan + rel + 1)
+                    .unwrap_or(raw.len());
                 armor_bytes.push(b'\n');
                 let cont = &raw[scan + 1..cont_end];
                 armor_bytes.extend_from_slice(cont.strip_suffix(b"\n").unwrap_or(cont));
                 scan = cont_end;
             }
-            let sig_end = scan;
 
-            let mut signed_payload = Vec::with_capacity(raw.len() - (sig_end - sig_start));
-            signed_payload.extend_from_slice(&raw[..sig_start]);
-            signed_payload.extend_from_slice(&raw[sig_end..]);
+            let mut signed_payload = Vec::with_capacity(raw.len() - (scan - pos));
+            signed_payload.extend_from_slice(&raw[..pos]);
+            signed_payload.extend_from_slice(&raw[scan..]);
 
             return Some(RawGitSignature {
                 armor: String::from_utf8_lossy(&armor_bytes).into_owned(),
@@ -253,56 +231,52 @@ pub fn extract_commit_signature(raw: &[u8]) -> Option<RawGitSignature> {
 /// tag object, returning the raw signature + signed payload and the message
 /// text with the signature block stripped.
 pub fn extract_tag_signature(raw: &[u8]) -> Option<(RawGitSignature, String)> {
-    const SSH_BEGIN: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
-    const SSH_END: &[u8] = b"-----END SSH SIGNATURE-----";
-    const PGP_BEGIN: &[u8] = b"-----BEGIN PGP SIGNATURE-----";
-    const PGP_END: &[u8] = b"-----END PGP SIGNATURE-----";
+    const MARKERS: [(&[u8], &[u8]); 2] = [
+        (
+            b"-----BEGIN SSH SIGNATURE-----",
+            b"-----END SSH SIGNATURE-----",
+        ),
+        (
+            b"-----BEGIN PGP SIGNATURE-----",
+            b"-----END PGP SIGNATURE-----",
+        ),
+    ];
 
-    let body_start = raw
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|idx| idx + 2)?;
+    let body_start = raw.windows(2).position(|w| w == b"\n\n")? + 2;
     let trimmed_end = raw
         .iter()
         .rposition(|&b| !matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
         .map(|i| i + 1)
         .unwrap_or(0);
-    let trimmed_raw = &raw[..trimmed_end];
-    let begin_marker = if trimmed_raw.ends_with(SSH_END) {
-        SSH_BEGIN
-    } else if trimmed_raw.ends_with(PGP_END) {
-        PGP_BEGIN
-    } else {
-        return None;
-    };
+    let begin = MARKERS
+        .iter()
+        .find_map(|&(b, e)| raw[..trimmed_end].ends_with(e).then_some(b))?;
 
     // Pick the last matching signature header on a line boundary inside the tag
     // body (mirrors Git's `parse_signature` behavior).
-    let mut last_match: Option<usize> = None;
+    let mut sig_pos = None;
     let mut pos = body_start;
+
     while pos < raw.len() {
         let rest = &raw[pos..];
-        if rest.starts_with(begin_marker)
-            && matches!(rest.get(begin_marker.len()).copied(), Some(b'\n' | b'\r'))
-        {
-            last_match = Some(pos);
+        if rest.starts_with(begin) && matches!(rest.get(begin.len()), Some(b'\n' | b'\r')) {
+            sig_pos = Some(pos);
         }
-        match rest.iter().position(|&b| b == b'\n') {
-            Some(rel) => pos += rel + 1,
-            None => break,
-        }
+
+        let Some(rel) = rest.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        pos += rel + 1;
     }
 
-    let sig_pos = last_match?;
-    let signed_payload = raw[..sig_pos].to_vec();
-    let armor = String::from_utf8_lossy(&raw[sig_pos..]).into_owned();
-    let clean_message = String::from_utf8_lossy(&raw[body_start..sig_pos]).into_owned();
+    let sig_pos = sig_pos?;
+
     Some((
         RawGitSignature {
-            armor,
-            signed_payload,
+            armor: String::from_utf8_lossy(&raw[sig_pos..]).into_owned(),
+            signed_payload: raw[..sig_pos].to_vec(),
         },
-        clean_message,
+        String::from_utf8_lossy(&raw[body_start..sig_pos]).into_owned(),
     ))
 }
 
@@ -368,6 +342,7 @@ pub fn parse_tag(format: ObjectFormat, data: &[u8]) -> Result<ParsedTag, ReadsEr
 fn strip_config_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut escaped = false;
+
     for (idx, ch) in line.char_indices() {
         if escaped {
             escaped = false;
@@ -387,6 +362,7 @@ fn strip_config_comment(line: &str) -> &str {
 fn unquote_config_value(raw: &str) -> String {
     let mut out = String::new();
     let mut escaped = false;
+
     for ch in raw.trim().chars() {
         if escaped {
             out.push(match ch {
@@ -421,6 +397,7 @@ pub fn parse_gitmodules(content: &str) -> Vec<Submodule> {
         let path = partial.path.and_then(|raw| RepoPath::new(raw).ok())?;
         let url = partial.url?;
         let branch = partial.branch.and_then(|raw| BranchName::new(raw).ok());
+
         Some(Submodule {
             name: partial.name,
             path,
@@ -431,30 +408,28 @@ pub fn parse_gitmodules(content: &str) -> Vec<Submodule> {
 
     let mut sections = Vec::new();
     let mut current: Option<Partial> = None;
+    let mut flush = |current: &mut Option<Partial>| {
+        if let Some(sub) = current.take().and_then(finish) {
+            sections.push(sub);
+        }
+    };
 
     for raw_line in content.lines() {
         let line = strip_config_comment(raw_line).trim();
-        if let Some(rest) = line.strip_prefix("[submodule \"")
-            && let Some(name) = rest.strip_suffix("\"]")
+        if let Some(name) = line
+            .strip_prefix("[submodule \"")
+            .and_then(|rest| rest.strip_suffix("\"]"))
         {
-            if let Some(prev) = current.take().and_then(finish) {
-                sections.push(prev);
-            }
+            flush(&mut current);
             current = Some(Partial {
                 name: name.to_string(),
                 path: None,
                 url: None,
                 branch: None,
             });
-            continue;
-        }
-        if line.starts_with('[') {
-            if let Some(prev) = current.take().and_then(finish) {
-                sections.push(prev);
-            }
-            continue;
-        }
-        if let Some(partial) = current.as_mut()
+        } else if line.starts_with('[') {
+            flush(&mut current);
+        } else if let Some(partial) = current.as_mut()
             && let Some((key, value)) = line.split_once('=')
         {
             let value = unquote_config_value(value);
@@ -467,9 +442,7 @@ pub fn parse_gitmodules(content: &str) -> Vec<Submodule> {
         }
     }
 
-    if let Some(last) = current.and_then(finish) {
-        sections.push(last);
-    }
+    flush(&mut current);
 
     sections
 }

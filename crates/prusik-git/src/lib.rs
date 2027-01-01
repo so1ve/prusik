@@ -26,12 +26,12 @@ pub use builder::{BuiltPack, PackBuildRequest, build_pack};
 pub use bundle::{bundle_object_key, encode_git_bundle};
 pub use compact::{
     CompactedPack, CompactionPolicy, DEFAULT_INLINE_PACK_THRESHOLD_BYTES, DEFAULT_MAX_L0_BYTES,
-    DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS, compact_packs, should_compact,
+    DEFAULT_MIN_L0_PACKS, DEFAULT_RETIRE_GRACE_SECS, collect_reachable_objects, compact_packs,
+    should_compact,
 };
 pub use error::GitError;
 pub use filter::FetchFilter;
-pub use fsck::fsck_object;
-pub use object::{ParsedTreeEntry, extract_commit_row, parse_tag_target, parse_tree_entries};
+pub use object::parse_tag_target;
 pub use pack::{IngestedPack, ingest_pack};
 pub use pack_stream::{PackFeedStatus, PackStreamFramer};
 pub use pkt::{

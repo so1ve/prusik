@@ -4,13 +4,12 @@ use prusik_ports::ObjectData;
 use prusik_types::{BranchName, ObjectKind, Oid, RefName, TagName, UnixSeconds};
 
 use crate::cache::{MAX_METADATA_OBJECT_BYTES, dedup_oids};
-use crate::error::ReadsError;
+use crate::error::{ReadsError, require_non_empty};
 use crate::http_util::{clamp_limit, next_offset_cursor, parse_offset_cursor};
 use crate::objects::{Commit, MAX_TAG_DEPTH, ParsedTag, parse_commit, parse_tag};
 use crate::wire::{
-    AnnotationOut, BranchInfoOut, BranchOut, DefaultBranchOut, GetBranchParams, GetTagParams,
-    ListBranchesOut, ListBranchesParams, ListRefsOut, ListRefsParams, ListTagsOut, ListTagsParams,
-    RefWireOut, SignatureOut, TagInfoOut,
+    AnnotationOut, BranchInfoOut, BranchOut, DefaultBranchOut, ListBranchesOut, ListRefsOut,
+    ListTagsOut, PageParams, RefWireOut, SignatureOut, TagInfoOut,
 };
 use crate::{DEFAULT_PAGE, GitReadEngine, MAX_PAGE};
 
@@ -89,8 +88,7 @@ struct AnnotatedTagSlot {
     target: Oid,
     raw_message: String,
     annotation: AnnotationOut,
-    cur_oid: Oid,
-    expected_kind: ObjectKind,
+    next_hop: Option<(Oid, ObjectKind)>,
     peeled: Option<(Oid, String, SignatureOut)>,
 }
 
@@ -101,27 +99,24 @@ impl AnnotatedTagSlot {
             message: tag.message.trim_end().to_owned(),
             signature: None,
         };
-        let peeled = (!is_peelable_tag_target(tag.target_kind))
-            .then(|| (target, tag.message.clone(), SignatureOut::zero()));
+        let next_hop =
+            is_peelable_tag_target(tag.target_kind).then_some((tag.target, tag.target_kind));
+
         Self {
             name,
             target,
             raw_message: tag.message.clone(),
             annotation,
-            cur_oid: tag.target,
-            expected_kind: tag.target_kind,
-            peeled,
+            next_hop,
+            peeled: None,
         }
-    }
-
-    fn fallback_unpeelable(&mut self) {
-        self.peeled = Some((self.target, self.raw_message.clone(), SignatureOut::zero()));
     }
 
     fn into_wire(self) -> TagInfoOut {
         let (oid, message, author) = self
             .peeled
             .unwrap_or_else(|| (self.target, self.raw_message, SignatureOut::zero()));
+
         TagInfoOut {
             name: self.name,
             oid,
@@ -156,25 +151,28 @@ impl TagBatchPeeler {
             parsed,
             raw: HashMap::new(),
         };
+
         peeler.prefetch_initial(engine, &items).await?;
         let mut slots = peeler.build_slots(items)?;
         peeler.peel_annotated_slots(engine, &mut slots).await?;
 
-        // Batch-verify signatures on any annotated tags in this page.
-        let mut ann_indices = Vec::new();
-        let mut ann_tags = Vec::new();
-        for (idx, slot) in slots.iter().enumerate() {
-            if let TagSlot::Annotated(ann) = slot
-                && let Some(ParsedRefTarget::Tag(tag)) = peeler.parsed.get(&ann.target)
-                && tag.raw_signature.is_some()
-            {
-                ann_indices.push(idx);
-                ann_tags.push(tag);
-            }
-        }
+        let (ann_indices, ann_tags): (Vec<usize>, Vec<&ParsedTag>) = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| match slot {
+                TagSlot::Annotated(ann) => match peeler.parsed.get(&ann.target) {
+                    Some(ParsedRefTarget::Tag(tag)) => Some((idx, tag)),
+                    _ => None,
+                },
+                TagSlot::Resolved(_) => None,
+            })
+            .unzip();
+
         if !ann_tags.is_empty() {
-            let verified = engine.verify_tag_signatures(&ann_tags).await;
-            for (idx, sig) in ann_indices.into_iter().zip(verified) {
+            for (idx, sig) in ann_indices
+                .into_iter()
+                .zip(engine.verify_tag_signatures(&ann_tags).await)
+            {
                 if let Some(TagSlot::Annotated(ann)) = slots.get_mut(idx) {
                     ann.annotation.signature = sig;
                 }
@@ -198,22 +196,23 @@ impl TagBatchPeeler {
         engine: &GitReadEngine,
         items: &[(TagName, Oid)],
     ) -> Result<(), ReadsError> {
-        let mut needed = Vec::new();
-        for &(_, target) in items {
-            match self.parsed.get(&target) {
-                Some(ParsedRefTarget::Tag(tag)) => {
-                    if is_peelable_tag_target(tag.target_kind)
-                        && !self.parsed.contains_key(&tag.target)
-                    {
-                        needed.push(tag.target);
-                    }
-                }
-                Some(_) => {}
-                None => needed.push(target),
-            }
-        }
-        if !needed.is_empty() {
-            let unique = dedup_oids(&needed);
+        let unique =
+            dedup_oids(
+                items
+                    .iter()
+                    .filter_map(|&(_, target)| match self.parsed.get(&target) {
+                        Some(ParsedRefTarget::Tag(tag))
+                            if is_peelable_tag_target(tag.target_kind)
+                                && !self.parsed.contains_key(&tag.target) =>
+                        {
+                            Some(tag.target)
+                        }
+                        Some(_) => None,
+                        None => Some(target),
+                    }),
+            );
+
+        if !unique.is_empty() {
             self.raw = engine
                 .objects
                 .read_batch(&unique, MAX_METADATA_OBJECT_BYTES)
@@ -223,24 +222,37 @@ impl TagBatchPeeler {
         Ok(())
     }
 
-    fn ensure_parsed_target(&mut self, target: Oid) -> Result<&ParsedRefTarget, ReadsError> {
-        if !self.parsed.contains_key(&target) {
-            let Some((kind, bytes)) = self.raw.remove(&target) else {
-                return Err(ReadsError::ObjectNotFound(target));
-            };
-            let parsed = ParsedRefTarget::parse(target, kind, &bytes)?;
-            self.parsed.insert(target, parsed);
+    fn promote_raw(
+        &mut self,
+        oid: Oid,
+        expected_kind: Option<ObjectKind>,
+    ) -> Result<bool, ReadsError> {
+        if self.parsed.contains_key(&oid) {
+            return Ok(true);
+        }
+
+        let Some((kind, bytes)) = self.raw.remove(&oid) else {
+            return Ok(false);
+        };
+        if expected_kind.is_some_and(|exp| kind != exp) {
+            return Ok(false);
         }
 
         self.parsed
-            .get(&target)
-            .ok_or(ReadsError::ObjectNotFound(target))
+            .insert(oid, ParsedRefTarget::parse(oid, kind, &bytes)?);
+
+        Ok(true)
     }
 
     fn build_slots(&mut self, items: Vec<(TagName, Oid)>) -> Result<Vec<TagSlot>, ReadsError> {
         let mut slots = Vec::with_capacity(items.len());
+
         for (name, target) in items {
-            let slot = match self.ensure_parsed_target(target)? {
+            if !self.promote_raw(target, None)? {
+                return Err(ReadsError::ObjectNotFound(target));
+            }
+
+            let slot = match &self.parsed[&target] {
                 ParsedRefTarget::Tag(tag) => {
                     TagSlot::Annotated(AnnotatedTagSlot::from_tag(name, target, tag))
                 }
@@ -259,6 +271,7 @@ impl TagBatchPeeler {
                     annotation: None,
                 }),
             };
+
             slots.push(slot);
         }
 
@@ -273,23 +286,24 @@ impl TagBatchPeeler {
         for _ in 0..MAX_TAG_DEPTH {
             let mut missing_oids = Vec::new();
             let mut any_pending = false;
+
             for slot in slots.iter() {
                 if let TagSlot::Annotated(ann) = slot
-                    && ann.peeled.is_none()
+                    && let Some((hop_oid, _)) = ann.next_hop
                 {
                     any_pending = true;
-                    if !self.parsed.contains_key(&ann.cur_oid)
-                        && !self.raw.contains_key(&ann.cur_oid)
-                    {
-                        missing_oids.push(ann.cur_oid);
+                    if !self.parsed.contains_key(&hop_oid) && !self.raw.contains_key(&hop_oid) {
+                        missing_oids.push(hop_oid);
                     }
                 }
             }
+
             if !any_pending {
                 break;
             }
+
             if !missing_oids.is_empty() {
-                let needed = dedup_oids(&missing_oids);
+                let needed = dedup_oids(missing_oids);
                 let more = engine
                     .objects
                     .read_batch(&needed, MAX_METADATA_OBJECT_BYTES)
@@ -299,47 +313,31 @@ impl TagBatchPeeler {
 
             for slot in slots.iter_mut() {
                 if let TagSlot::Annotated(ann) = slot
-                    && ann.peeled.is_none()
+                    && let Some((hop_oid, expected_kind)) = ann.next_hop
                 {
-                    self.advance_annotated(ann)?;
+                    if !self.promote_raw(hop_oid, Some(expected_kind))? {
+                        ann.next_hop = None;
+                        continue;
+                    }
+
+                    match (self.parsed.get(&hop_oid), expected_kind) {
+                        (Some(ParsedRefTarget::Commit(commit)), ObjectKind::Commit) => {
+                            ann.peeled = Some((
+                                commit.id,
+                                commit.message.clone(),
+                                SignatureOut::of(&commit.author),
+                            ));
+                            ann.next_hop = None;
+                        }
+                        (Some(ParsedRefTarget::Tag(inner)), ObjectKind::Tag)
+                            if is_peelable_tag_target(inner.target_kind) =>
+                        {
+                            ann.next_hop = Some((inner.target, inner.target_kind));
+                        }
+                        _ => ann.next_hop = None,
+                    }
                 }
             }
-        }
-
-        Ok(())
-    }
-
-    fn advance_annotated(&mut self, ann: &mut AnnotatedTagSlot) -> Result<(), ReadsError> {
-        let oid = ann.cur_oid;
-        if !self.parsed.contains_key(&oid) {
-            let Some((kind, bytes)) = self.raw.get(&oid) else {
-                ann.fallback_unpeelable();
-                return Ok(());
-            };
-            if *kind != ann.expected_kind {
-                ann.fallback_unpeelable();
-                return Ok(());
-            }
-            let parsed = ParsedRefTarget::parse(oid, *kind, bytes)?;
-            self.parsed.insert(oid, parsed);
-            self.raw.remove(&oid);
-        }
-
-        match (self.parsed.get(&oid), ann.expected_kind) {
-            (Some(ParsedRefTarget::Commit(commit)), ObjectKind::Commit) => {
-                ann.peeled = Some((
-                    commit.id,
-                    commit.message.clone(),
-                    SignatureOut::of(&commit.author),
-                ));
-            }
-            (Some(ParsedRefTarget::Tag(inner)), ObjectKind::Tag)
-                if is_peelable_tag_target(inner.target_kind) =>
-            {
-                ann.cur_oid = inner.target;
-                ann.expected_kind = inner.target_kind;
-            }
-            _ => ann.fallback_unpeelable(),
         }
 
         Ok(())
@@ -347,10 +345,34 @@ impl TagBatchPeeler {
 }
 
 impl GitReadEngine {
+    async fn load_ref_targets(
+        &self,
+        oids: &[Oid],
+        out: &mut HashMap<Oid, ParsedRefTarget>,
+    ) -> Result<(), ReadsError> {
+        if oids.is_empty() {
+            return Ok(());
+        }
+
+        let loaded = self
+            .objects
+            .read_batch(oids, MAX_METADATA_OBJECT_BYTES)
+            .await?;
+
+        for &oid in oids {
+            let Some((kind, bytes)) = loaded.get(&oid) else {
+                return Err(ReadsError::ObjectNotFound(oid));
+            };
+            out.insert(oid, ParsedRefTarget::parse(oid, *kind, bytes)?);
+        }
+
+        Ok(())
+    }
+
     /// Lists public Git references (`refs/heads/*`, `refs/tags/*`) sorted
     /// lexicographically with offset cursor pagination and `defaultBranch`
     /// metadata.
-    pub async fn list_refs(&self, params: ListRefsParams) -> Result<ListRefsOut, ReadsError> {
+    pub async fn list_refs(&self, params: PageParams) -> Result<ListRefsOut, ReadsError> {
         let limit = clamp_limit(params.limit, LIST_REFS_DEFAULT, LIST_REFS_MAX);
         let offset = parse_offset_cursor(params.cursor.as_deref())?;
         let snapshot = self.load_refs().await?;
@@ -406,7 +428,7 @@ impl GitReadEngine {
             });
         }
 
-        let targets = dedup_oids(&refs.iter().map(|(_, oid)| *oid).collect::<Vec<_>>());
+        let targets = dedup_oids(refs.iter().map(|(_, oid)| *oid));
         let mut timestamps: HashMap<Oid, UnixSeconds> = self
             .meta
             .prefetch_commit_graph(&self.repo, &targets, &targets, targets.len())
@@ -420,19 +442,11 @@ impl GitReadEngine {
             .filter(|oid| !timestamps.contains_key(oid))
             .collect();
         let mut parsed_targets = HashMap::with_capacity(missing_targets.len());
-        if !missing_targets.is_empty() {
-            let loaded = self
-                .objects
-                .read_batch(&missing_targets, MAX_METADATA_OBJECT_BYTES)
-                .await?;
-            for oid in missing_targets {
-                let Some((kind, bytes)) = loaded.get(&oid) else {
-                    return Err(ReadsError::ObjectNotFound(oid));
-                };
-                let parsed = ParsedRefTarget::parse(oid, *kind, bytes)?;
-                timestamps.insert(oid, parsed.created_at());
-                parsed_targets.insert(oid, parsed);
-            }
+        self.load_ref_targets(&missing_targets, &mut parsed_targets)
+            .await?;
+
+        for (&oid, parsed) in &parsed_targets {
+            timestamps.insert(oid, parsed.created_at());
         }
 
         let mut ranked: Vec<(UnixSeconds, N, Oid)> = refs
@@ -442,9 +456,11 @@ impl GitReadEngine {
                     .get(&target)
                     .copied()
                     .unwrap_or(UnixSeconds::new(0));
+
                 (created_at, name, target)
             })
             .collect();
+
         ranked.sort_by(|(t_a, name_a, _), (t_b, name_b, _)| {
             t_b.cmp(t_a).then_with(|| name_a.cmp(name_b))
         });
@@ -467,10 +483,7 @@ impl GitReadEngine {
 
     /// Lists all branches (`refs/heads/*`) sorted by commit time descending,
     /// then branch name ascending, with pagination and `defaultBranch`.
-    pub async fn list_branches(
-        &self,
-        params: ListBranchesParams,
-    ) -> Result<ListBranchesOut, ReadsError> {
+    pub async fn list_branches(&self, params: PageParams) -> Result<ListBranchesOut, ReadsError> {
         let limit = clamp_limit(params.limit, DEFAULT_PAGE, MAX_PAGE);
         let offset = parse_offset_cursor(params.cursor.as_deref())?;
         let snapshot = self.load_refs().await?;
@@ -486,29 +499,17 @@ impl GitReadEngine {
             .await?;
 
         let page_needed = dedup_oids(
-            &ranked
+            ranked
                 .entries
                 .iter()
                 .map(|(_, oid)| *oid)
-                .filter(|oid| !ranked.parsed_targets.contains_key(oid))
-                .collect::<Vec<_>>(),
+                .filter(|oid| !ranked.parsed_targets.contains_key(oid)),
         );
-        if !page_needed.is_empty() {
-            let loaded = self
-                .objects
-                .read_batch(&page_needed, MAX_METADATA_OBJECT_BYTES)
-                .await?;
-            for oid in page_needed {
-                let Some((kind, bytes)) = loaded.get(&oid) else {
-                    return Err(ReadsError::ObjectNotFound(oid));
-                };
-                ranked
-                    .parsed_targets
-                    .insert(oid, ParsedRefTarget::parse(oid, *kind, bytes)?);
-            }
-        }
+        self.load_ref_targets(&page_needed, &mut ranked.parsed_targets)
+            .await?;
 
         let mut branches = Vec::with_capacity(ranked.entries.len());
+
         for (name, target) in ranked.entries {
             let Some(parsed) = ranked.parsed_targets.get(&target) else {
                 return Err(ReadsError::ObjectNotFound(target));
@@ -525,20 +526,19 @@ impl GitReadEngine {
     }
 
     /// Returns metadata and total reachable commit count for a single branch.
-    pub async fn get_branch(&self, params: GetBranchParams) -> Result<BranchOut, ReadsError> {
-        if params.name.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing name parameter".to_string(),
-            ));
-        }
-        let branch = BranchName::new(&params.name)
-            .map_err(|err| ReadsError::InvalidRequest(err.to_string()))?;
+    pub async fn get_branch(&self, name: &str) -> Result<BranchOut, ReadsError> {
+        require_non_empty(name, "name")?;
+
+        let branch =
+            BranchName::new(name).map_err(|err| ReadsError::InvalidRequest(err.to_string()))?;
+
         let snapshot = self.load_refs().await?;
         let target = snapshot
             .refs
             .get(&branch.head_ref())
             .copied()
             .ok_or(ReadsError::BranchNotFound)?;
+
         let tip = self
             .peel_to_commit(target)
             .await
@@ -560,7 +560,7 @@ impl GitReadEngine {
 
     /// Lists all tags (`refs/tags/*`) sorted by creation time descending, then
     /// tag name ascending.
-    pub async fn list_tags(&self, params: ListTagsParams) -> Result<ListTagsOut, ReadsError> {
+    pub async fn list_tags(&self, params: PageParams) -> Result<ListTagsOut, ReadsError> {
         let limit = clamp_limit(params.limit, DEFAULT_PAGE, MAX_PAGE);
         let offset = parse_offset_cursor(params.cursor.as_deref())?;
         let snapshot = self.load_refs().await?;
@@ -583,13 +583,10 @@ impl GitReadEngine {
 
     /// Returns metadata for a single tag (accepting either `v1.0.0` or
     /// `refs/tags/v1.0.0`).
-    pub async fn get_tag(&self, params: GetTagParams) -> Result<TagInfoOut, ReadsError> {
-        if params.tag.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing tag parameter".to_string(),
-            ));
-        }
-        let short = params.tag.strip_prefix("refs/tags/").unwrap_or(&params.tag);
+    pub async fn get_tag(&self, tag: &str) -> Result<TagInfoOut, ReadsError> {
+        require_non_empty(tag, "tag")?;
+
+        let short = tag.strip_prefix("refs/tags/").unwrap_or(tag);
         let tag_name =
             TagName::new(short).map_err(|err| ReadsError::InvalidRequest(err.to_string()))?;
         let snapshot = self.load_refs().await?;

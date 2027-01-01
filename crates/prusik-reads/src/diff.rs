@@ -4,16 +4,15 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use gix_imara_diff::{Algorithm, Diff, InternedInput};
-use prusik_ports::PortError;
+use prusik_ports::{ObjectHeader, PortError};
 use prusik_types::{ObjectFormat, Oid, RepoPath};
 
 use crate::GitReadEngine;
-use crate::cache::{TreeCache, dedup_oids, validate_blob_batch, validate_blob_sizes};
-use crate::error::ReadsError;
+use crate::cache::{TreeCache, dedup_oids, validate_blob_batch, validate_blob_size};
+use crate::error::{ReadsError, require_non_empty};
 use crate::objects::{EntryKind, MAX_TREE_DEPTH, Tree, TreeEntry, is_binary};
 use crate::wire::{
-    ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, GetDiffParams,
-    LinePairOut,
+    ByteChangesOut, DiffHunkOut, DiffOut, DiffSrcOut, DiffStatOut, FileDiffOut, LinePairOut,
 };
 
 const UNIFIED_CONTEXT_LINES: u32 = 3;
@@ -68,6 +67,7 @@ impl TextHunkBuilder {
         };
 
         let mut active = false;
+
         for change in diff.hunks() {
             if active && change.before.start - builder.lhs > 2 * UNIFIED_CONTEXT_LINES {
                 builder.flush();
@@ -79,10 +79,12 @@ impl TextHunkBuilder {
                 builder.rhs = change.after.start - lead_ctx;
                 active = true;
             }
+
             builder.push_context(change.before.start - builder.lhs);
             builder.push_deletes(change.before.end - change.before.start);
             builder.push_adds(change.after.end - change.after.start);
         }
+
         if active {
             builder.flush();
         }
@@ -109,6 +111,7 @@ impl TextHunkBuilder {
     fn push_deletes(&mut self, count: u32) {
         self.novel_lhs.reserve(count as usize);
         self.lines.reserve(count as usize);
+
         for _ in 0..count {
             self.novel_lhs.push(self.lhs);
             self.lines.push(LinePairOut {
@@ -117,12 +120,14 @@ impl TextHunkBuilder {
             });
             self.lhs += 1;
         }
+
         self.deletions += i64::from(count);
     }
 
     fn push_adds(&mut self, count: u32) {
         self.novel_rhs.reserve(count as usize);
         self.lines.reserve(count as usize);
+
         for _ in 0..count {
             self.novel_rhs.push(self.rhs);
             self.lines.push(LinePairOut {
@@ -131,6 +136,7 @@ impl TextHunkBuilder {
             });
             self.rhs += 1;
         }
+
         self.insertions += i64::from(count);
     }
 
@@ -138,6 +144,7 @@ impl TextHunkBuilder {
         if self.lines.is_empty() {
             return;
         }
+
         let trail = (self.lhs + UNIFIED_CONTEXT_LINES).min(self.before_total) - self.lhs;
         self.push_context(trail);
         self.hunks.push(DiffHunkOut {
@@ -206,6 +213,28 @@ impl DiffAccumulator {
         }
     }
 
+    fn push_binary(
+        &mut self,
+        changed: &ChangedFile,
+        null: Oid,
+        old_size: u64,
+        new_size: u64,
+        has_byte_changes: bool,
+    ) {
+        let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, true);
+
+        self.diffs.push(FileDiffOut {
+            lhs_src,
+            rhs_src,
+            hunks: Vec::new(),
+            has_byte_changes: has_byte_changes.then_some(ByteChangesOut {
+                lhs: old_size,
+                rhs: new_size,
+            }),
+            has_syntactic_changes: false,
+        });
+    }
+
     fn push_from_blobs(
         &mut self,
         changed: &ChangedFile,
@@ -220,22 +249,12 @@ impl DiffAccumulator {
         let (new_size, new_content) = side_content_from_map(changed.new, blobs)?;
 
         if is_binary(&old_content) || is_binary(&new_content) {
-            let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, true);
-            let has_byte_changes = (!same_oid).then_some(ByteChangesOut {
-                lhs: old_size,
-                rhs: new_size,
-            });
-            self.diffs.push(FileDiffOut {
-                lhs_src,
-                rhs_src,
-                hunks: Vec::new(),
-                has_byte_changes,
-                has_syntactic_changes: false,
-            });
+            self.push_binary(changed, null, old_size, new_size, !same_oid);
         } else {
             let text = TextHunkBuilder::compute(&old_content, &new_content, Algorithm::Histogram);
             self.insertions += text.insertions;
             self.deletions += text.deletions;
+
             let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, false);
             self.diffs.push(FileDiffOut {
                 lhs_src,
@@ -249,22 +268,9 @@ impl DiffAccumulator {
         Ok(())
     }
 
-    fn push_oversized(&mut self, changed: &ChangedFile, null: Oid, old_size: u64, new_size: u64) {
-        let (lhs_src, rhs_src) = build_diff_srcs(changed, null, old_size, new_size, true);
-        self.diffs.push(FileDiffOut {
-            lhs_src,
-            rhs_src,
-            hunks: Vec::new(),
-            has_byte_changes: Some(ByteChangesOut {
-                lhs: old_size,
-                rhs: new_size,
-            }),
-            has_syntactic_changes: false,
-        });
-    }
-
     fn finish(self) -> DiffOut {
         let files_changed = self.diffs.len() as i64;
+
         DiffOut {
             stats: Some(DiffStatOut {
                 insertions: self.insertions,
@@ -309,24 +315,11 @@ fn build_diff_srcs(
     (lhs_src, rhs_src)
 }
 
-fn git_tree_entry_cmp(a: &TreeEntry, b: &TreeEntry) -> Ordering {
-    let ab = a.name.as_bytes();
-    let bb = b.name.as_bytes();
-    let common = ab.len().min(bb.len());
-    match ab[..common].cmp(&bb[..common]) {
-        Ordering::Equal => {
-            let next_a = ab
-                .get(common)
-                .copied()
-                .or_else(|| a.kind.is_tree().then_some(b'/'));
-            let next_b = bb
-                .get(common)
-                .copied()
-                .or_else(|| b.kind.is_tree().then_some(b'/'));
-            next_a.cmp(&next_b)
-        }
-        other => other,
-    }
+fn is_same_or_under(path: &str, base: &str) -> bool {
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_filters(paths: &[String]) -> Vec<String> {
@@ -339,30 +332,14 @@ fn normalize_filters(paths: &[String]) -> Vec<String> {
 }
 
 fn path_matches_filters(path: &str, filters: &[String]) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    filters.iter().any(|filter| {
-        path == filter
-            || path
-                .strip_prefix(filter.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    filters.is_empty() || filters.iter().any(|f| is_same_or_under(path, f))
 }
 
 fn dir_may_match_filters(dir: &str, filters: &[String]) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    filters.iter().any(|filter| {
-        dir == filter
-            || dir
-                .strip_prefix(filter.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-            || filter
-                .strip_prefix(dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    filters.is_empty()
+        || filters
+            .iter()
+            .any(|f| is_same_or_under(dir, f) || is_same_or_under(f, dir))
 }
 
 fn join_path(prefix: &str, name: &str) -> String {
@@ -373,12 +350,12 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn side_size_from_map(side: Side, sizes: &HashMap<Oid, u64>) -> Result<u64, ReadsError> {
+fn side_size_from_headers(
+    side: Side,
+    headers: &HashMap<Oid, ObjectHeader>,
+) -> Result<u64, ReadsError> {
     match side.blob_oid() {
-        Some(oid) => sizes
-            .get(&oid)
-            .copied()
-            .ok_or(ReadsError::ObjectNotFound(oid)),
+        Some(oid) => validate_blob_size(headers, oid),
         None => Ok(0),
     }
 }
@@ -399,6 +376,7 @@ fn side_content_from_map<'a>(
         } => Ok((0, Cow::Owned(subproject_line(oid)))),
         Side::Present { oid, .. } => {
             let bytes = blobs.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))?;
+
             Ok((bytes.len() as u64, Cow::Borrowed(bytes.as_ref())))
         }
     }
@@ -435,6 +413,7 @@ impl<'a> DiffTreeBatch<'a> {
         if !dir_may_match_filters(&path, self.filters) {
             return;
         }
+
         if self.depth < MAX_TREE_DEPTH {
             if let Some(oid) = old_tree {
                 self.child_trees.push(oid);
@@ -443,6 +422,7 @@ impl<'a> DiffTreeBatch<'a> {
                 self.child_trees.push(oid);
             }
         }
+
         self.items.push(DiffWorkItem::Subtree {
             prefix: path,
             old_tree,
@@ -455,6 +435,7 @@ impl<'a> DiffTreeBatch<'a> {
         if !path_matches_filters(&path, self.filters) {
             return;
         }
+
         if let Ok(repo_path) = RepoPath::new(path) {
             self.items.push(DiffWorkItem::File(ChangedFile {
                 status,
@@ -479,7 +460,12 @@ fn diff_tree_pair<'a>(
 
     while i < old.entries.len() || j < new.entries.len() {
         let cmp = match (old.entries.get(i), new.entries.get(j)) {
-            (Some(a), Some(b)) => git_tree_entry_cmp(a, b),
+            (Some(a), Some(b)) => gix_object::tree::name_order(
+                a.name.as_bytes(),
+                a.kind.is_tree(),
+                b.name.as_bytes(),
+                b.kind.is_tree(),
+            ),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => break,
@@ -496,6 +482,7 @@ fn diff_tree_pair<'a>(
                 }
 
                 let path = join_path(prefix, &a.name);
+
                 if a.kind.is_tree() && b.kind.is_tree() {
                     batch.push_subtree(path, Some(a.oid), Some(b.oid));
                 } else {
@@ -507,22 +494,26 @@ fn diff_tree_pair<'a>(
                     );
                 }
             }
+
             Ordering::Less => {
                 let a = &old.entries[i];
                 i += 1;
 
                 let path = join_path(prefix, &a.name);
+
                 if a.kind.is_tree() {
                     batch.push_subtree(path, Some(a.oid), None);
                 } else {
                     batch.push_file(PatchStatus::Deleted, path, Side::present(a), Side::Absent);
                 }
             }
+
             Ordering::Greater => {
                 let b = &new.entries[j];
                 j += 1;
 
                 let path = join_path(prefix, &b.name);
+
                 if b.kind.is_tree() {
                     batch.push_subtree(path, None, Some(b.oid));
                 } else {
@@ -538,28 +529,22 @@ fn diff_tree_pair<'a>(
 impl GitReadEngine {
     /// Computes structured Tangled 1.0 diff between `base` and `head` revisions
     /// (`org.tangled.git.getDiff`).
-    pub async fn get_diff(&self, params: GetDiffParams) -> Result<DiffOut, ReadsError> {
-        if params.base.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing base parameter".to_string(),
-            ));
-        }
-        if params.head.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing head parameter".to_string(),
-            ));
-        }
+    pub async fn get_diff(
+        &self,
+        base: &str,
+        head: &str,
+        paths: &[String],
+    ) -> Result<DiffOut, ReadsError> {
+        require_non_empty(base, "base")?;
+        require_non_empty(head, "head")?;
+
         let snapshot = self.load_refs().await?;
-        let base = self
-            .resolve_commit_with_refs(Some(&params.base), &snapshot)
-            .await?;
-        let head = self
-            .resolve_commit_with_refs(Some(&params.head), &snapshot)
-            .await?;
+        let base = self.resolve_commit_with_refs(Some(base), &snapshot).await?;
+        let head = self.resolve_commit_with_refs(Some(head), &snapshot).await?;
         let old_tree = self.commit_tree(base).await?;
         let new_tree = self.commit_tree(head).await?;
 
-        self.diff_trees(old_tree, new_tree, head.format(), &params.paths)
+        self.diff_trees(old_tree, new_tree, head.format(), paths)
             .await
     }
 
@@ -595,11 +580,10 @@ impl GitReadEngine {
         acc: &mut DiffAccumulator,
     ) -> Result<(), ReadsError> {
         let blob_oids = dedup_oids(
-            &chunk
+            chunk
                 .iter()
                 .flat_map(|c| [c.old.blob_oid(), c.new.blob_oid()])
-                .flatten()
-                .collect::<Vec<_>>(),
+                .flatten(),
         );
 
         if blob_oids.is_empty() {
@@ -607,12 +591,14 @@ impl GitReadEngine {
             for change in chunk {
                 acc.push_from_blobs(change, null, &empty)?;
             }
+
             return Ok(());
         }
 
         match self.objects.read_batch(&blob_oids, cap).await {
             Ok(raw) => {
                 let blobs = validate_blob_batch(&blob_oids, &raw)?;
+
                 for change in chunk {
                     acc.push_from_blobs(change, null, &blobs)?;
                 }
@@ -648,13 +634,14 @@ impl GitReadEngine {
         }
 
         let headers = self.objects.headers(blob_oids).await?;
-        let sizes = validate_blob_sizes(blob_oids, &headers)?;
 
         let mut classified = Vec::with_capacity(chunk.len());
         let mut small_oids = Vec::new();
+
         for change in chunk {
-            let old_size = side_size_from_map(change.old, &sizes)?;
-            let new_size = side_size_from_map(change.new, &sizes)?;
+            let old_size = side_size_from_headers(change.old, &headers)?;
+            let new_size = side_size_from_headers(change.new, &headers)?;
+
             if old_size > cap || new_size > cap {
                 classified.push(SizedChange::Oversized {
                     change,
@@ -662,23 +649,20 @@ impl GitReadEngine {
                     new_size,
                 });
             } else {
-                if let Some(oid) = change.old.blob_oid() {
-                    small_oids.push(oid);
-                }
-                if let Some(oid) = change.new.blob_oid() {
-                    small_oids.push(oid);
-                }
+                small_oids.extend(
+                    [change.old.blob_oid(), change.new.blob_oid()]
+                        .into_iter()
+                        .flatten(),
+                );
                 classified.push(SizedChange::InBudget(change));
             }
         }
 
-        let small_oids = dedup_oids(&small_oids);
-        let blobs = if small_oids.is_empty() {
-            HashMap::new()
-        } else {
-            let raw = self.objects.read_batch(&small_oids, cap).await?;
-            validate_blob_batch(&small_oids, &raw)?
-        };
+        let blobs = self
+            .read_blobs_batch(small_oids, cap, |limit| {
+                ReadsError::Port(PortError::TooLarge { limit })
+            })
+            .await?;
 
         for item in classified {
             match item {
@@ -686,7 +670,7 @@ impl GitReadEngine {
                     change,
                     old_size,
                     new_size,
-                } => acc.push_oversized(change, null, old_size, new_size),
+                } => acc.push_binary(change, null, old_size, new_size, true),
                 SizedChange::InBudget(change) => {
                     acc.push_from_blobs(change, null, &blobs)?;
                 }
@@ -694,19 +678,6 @@ impl GitReadEngine {
         }
 
         Ok(())
-    }
-
-    async fn load_tree_or_empty(
-        &self,
-        oid: Option<Oid>,
-        cache: &TreeCache,
-    ) -> Result<Tree, ReadsError> {
-        match oid {
-            Some(oid) => cache.get_or_load_cloned(self, oid).await,
-            None => Ok(Tree {
-                entries: Vec::new(),
-            }),
-        }
     }
 
     async fn collect_tree_changes(
@@ -753,13 +724,24 @@ impl GitReadEngine {
                 continue;
             }
 
-            let old = self.load_tree_or_empty(old_tree, &tree_cache).await?;
-            let new = self.load_tree_or_empty(new_tree, &tree_cache).await?;
+            let old = match old_tree {
+                Some(oid) => tree_cache.get_or_load_cloned(self, oid).await?,
+                None => Tree {
+                    entries: Vec::new(),
+                },
+            };
+            let new = match new_tree {
+                Some(oid) => tree_cache.get_or_load_cloned(self, oid).await?,
+                None => Tree {
+                    entries: Vec::new(),
+                },
+            };
             let batch = diff_tree_pair(&prefix, &old, &new, depth, filters);
 
             if !batch.child_trees.is_empty() {
                 tree_cache.preload(self, &batch.child_trees, None).await?;
             }
+
             stack.extend(batch.items.into_iter().rev());
         }
 

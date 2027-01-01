@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::io::Write;
 
 use bytes::Bytes;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use prusik_ports::PackLocation;
-use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits};
+use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimitExceeded, PackLimits};
 
+use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
-use crate::hash::PackHasher;
+use crate::hash::try_hash_bytes;
 
 pub const PACK_MAGIC: &[u8; 4] = b"PACK";
 pub const PACK_VERSION: u32 = 2;
@@ -30,14 +32,17 @@ pub fn parse_pack_header(hdr: &[u8; PACK_HEADER_LEN], limits: PackLimits) -> Res
     if &hdr[..4] != PACK_MAGIC {
         return Err(GitError::Pack("missing PACK magic header".into()));
     }
+
     let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     if version != PACK_VERSION {
         return Err(GitError::Pack(format!(
             "unsupported packfile version {version} (expected {PACK_VERSION})"
         )));
     }
+
     let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     limits.check_objects(count as usize)?;
+
     Ok(count)
 }
 
@@ -72,6 +77,7 @@ impl EntryHeaderDecoder {
                     "invalid pack entry type code {type_code}"
                 )));
             }
+
             self.type_code = type_code;
             self.size = u64::from(byte & 0x0f);
             self.shift = 4;
@@ -81,6 +87,7 @@ impl EntryHeaderDecoder {
             if self.shift >= 64 || (self.shift > 57 && (bits >> (64 - self.shift)) != 0) {
                 return Err(GitError::Pack("pack entry size varint overflow".into()));
             }
+
             self.size |= bits << self.shift;
             self.shift += 7;
         }
@@ -127,6 +134,7 @@ impl OfsDeltaDecoder {
         if byte & 0x80 != 0 {
             return Ok(None);
         }
+
         if self.back_offset == 0 {
             return Err(GitError::Pack("OFS_DELTA offset cannot be zero".into()));
         }
@@ -138,9 +146,11 @@ impl OfsDeltaDecoder {
 /// Allocates a PACK v2 output buffer initialized with the 12-byte header.
 pub fn begin_pack(count: u32, estimated_capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(estimated_capacity);
+
     out.extend_from_slice(PACK_MAGIC);
     out.extend_from_slice(&PACK_VERSION.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
+
     out
 }
 
@@ -157,10 +167,9 @@ pub fn estimate_pack_capacity<'a>(
 /// Appends the trailing SHA-1 / SHA-256 pack checksum to `out`, returning
 /// `(pack_bytes, checksum)`.
 pub fn finish_pack(format: ObjectFormat, mut out: Vec<u8>) -> Result<(Bytes, Oid), GitError> {
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&out);
-    let checksum = hasher.try_finalize()?;
+    let checksum = try_hash_bytes(format, &out)?;
     out.extend_from_slice(checksum.as_bytes());
+
     Ok((Bytes::from(out), checksum))
 }
 
@@ -175,9 +184,11 @@ pub fn empty_pack(format: ObjectFormat) -> (Bytes, Oid) {
 /// positive `back_offset`).
 pub fn encode_ofs_delta_offset(mut back_offset: u64, out: &mut Vec<u8>) {
     debug_assert!(back_offset > 0, "OFS_DELTA back_offset must be positive");
+
     let mut bytes = [0u8; 10];
     let mut idx = bytes.len() - 1;
     bytes[idx] = (back_offset & 0x7f) as u8;
+
     while {
         back_offset >>= 7;
         back_offset > 0
@@ -186,6 +197,7 @@ pub fn encode_ofs_delta_offset(mut back_offset: u64, out: &mut Vec<u8>) {
         idx -= 1;
         bytes[idx] = 0x80 | ((back_offset & 0x7f) as u8);
     }
+
     out.extend_from_slice(&bytes[idx..]);
 }
 
@@ -198,6 +210,7 @@ pub fn encode_entry_header(type_code: u8, mut size: u64, out: &mut Vec<u8>) {
         first |= 0x80;
     }
     out.push(first);
+
     while size != 0 {
         let mut next = (size & 0x7f) as u8;
         size >>= 7;
@@ -218,6 +231,7 @@ pub fn decode_entry_header(
 ) -> Result<(RawEntryKind, u64, usize), GitError> {
     let mut pos = 0usize;
     let mut header = EntryHeaderDecoder::new();
+
     let (type_code, size) = loop {
         let &byte = input.get(pos).ok_or_else(|| {
             GitError::Pack(if pos == 0 {
@@ -226,6 +240,7 @@ pub fn decode_entry_header(
                 "truncated pack entry size varint".into()
             })
         })?;
+
         pos += 1;
         if let Some(done) = header.push_byte(byte)? {
             break done;
@@ -233,10 +248,7 @@ pub fn decode_entry_header(
     };
 
     let kind = match type_code {
-        1 => RawEntryKind::Base(ObjectKind::Commit),
-        2 => RawEntryKind::Base(ObjectKind::Tree),
-        3 => RawEntryKind::Base(ObjectKind::Blob),
-        4 => RawEntryKind::Base(ObjectKind::Tag),
+        1..=4 => RawEntryKind::Base(ObjectKind::from_u8(type_code).unwrap()),
         6 => {
             let mut ofs = OfsDeltaDecoder::new();
             let back_offset = loop {
@@ -248,8 +260,10 @@ pub fn decode_entry_header(
                     break offset;
                 }
             };
+
             RawEntryKind::OfsDelta { back_offset }
         }
+
         7 => {
             let hash_len = format.hash_len();
             let base_bytes = pos
@@ -259,8 +273,10 @@ pub fn decode_entry_header(
             pos += hash_len;
             let base_oid = Oid::from_bytes(base_bytes)
                 .map_err(|e| GitError::Pack(format!("invalid REF_DELTA base OID: {e}")))?;
+
             RawEntryKind::RefDelta { base_oid }
         }
+
         other => unreachable!("EntryHeaderDecoder validated type code {other}"),
     };
 
@@ -274,6 +290,7 @@ pub fn validate_delta_base(loc: &PackLocation, entry_kind: RawEntryKind) -> Resu
         oid: Some(loc.oid),
         message: "on-disk delta entry contradicts metadata delta_base=None".into(),
     })?;
+
     match entry_kind {
         RawEntryKind::OfsDelta { back_offset } => {
             loc.pack_offset
@@ -327,11 +344,13 @@ pub fn inflate_bounded(
             .map_err(|e| GitError::Pack(format!("zlib inflate error: {e}")))?;
         let consumed = (decompress.total_in() - before_in) as usize;
         let produced = (decompress.total_out() - before_out) as usize;
+
         in_pos += consumed;
 
         if produced > 0 {
             let new_obj_len = (out.len() as u64).saturating_add(produced as u64);
             let new_total = total_inflated.saturating_add(produced as u64);
+
             // Enforce decompression bomb limits BEFORE extending the output
             // buffer.
             limits.check_object_bytes(new_obj_len)?;
@@ -341,6 +360,7 @@ pub fn inflate_bounded(
                     "inflated entry exceeded declared header size {expected_size}"
                 )));
             }
+
             *total_inflated = new_total;
             out.extend_from_slice(&scratch[..produced]);
         }
@@ -369,6 +389,7 @@ pub fn inflate_bounded(
 /// into `out`.
 pub fn compress_entry(kind: ObjectKind, data: &[u8], out: &mut Vec<u8>) -> Result<(), GitError> {
     encode_entry_header(kind.as_u8(), data.len() as u64, out);
+
     let mut encoder = ZlibEncoder::new(out, Compression::default());
     encoder
         .write_all(data)
@@ -376,5 +397,129 @@ pub fn compress_entry(kind: ObjectKind, data: &[u8], out: &mut Vec<u8>) -> Resul
     encoder
         .finish()
         .map_err(|e| GitError::Pack(format!("zlib deflate finish error: {e}")))?;
+
     Ok(())
+}
+
+/// Backward-unwinding raw PACK v2 delta-chain resolver shared by
+/// [`crate::reader::PackObjectReader`] and
+/// [`crate::emit::emit_pack_from_locations`].
+///
+/// Unwinds metadata headers onto a lightweight stack and inflates/applies one
+/// delta buffer at a time during forward reconstruction, enforcing
+/// [`PackLimits`] and caching resolved intermediate bases in memory.
+pub struct RawDeltaResolver<'a> {
+    locations: &'a HashMap<Oid, PackLocation>,
+    raw_slices: &'a HashMap<Oid, Bytes>,
+    resolved: HashMap<Oid, (ObjectKind, Bytes)>,
+    format: ObjectFormat,
+    limits: PackLimits,
+    max_hops: usize,
+    total_inflated: u64,
+}
+
+impl<'a> RawDeltaResolver<'a> {
+    pub fn new(
+        locations: &'a HashMap<Oid, PackLocation>,
+        raw_slices: &'a HashMap<Oid, Bytes>,
+        seeded: HashMap<Oid, (ObjectKind, Bytes)>,
+        format: ObjectFormat,
+        limits: PackLimits,
+        max_hops: usize,
+    ) -> Self {
+        Self {
+            locations,
+            raw_slices,
+            resolved: seeded,
+            format,
+            limits,
+            max_hops,
+            total_inflated: 0,
+        }
+    }
+
+    pub fn resolve(
+        &mut self,
+        target: Oid,
+        extra_known: Option<&HashMap<Oid, (ObjectKind, Bytes)>>,
+    ) -> Result<(ObjectKind, Bytes), GitError> {
+        let mut delta_stack: Vec<(Oid, usize, u64)> = Vec::new();
+        let mut cur = target;
+
+        let mut current = loop {
+            if let Some(obj) = extra_known
+                .and_then(|m| m.get(&cur))
+                .or_else(|| self.resolved.get(&cur))
+            {
+                break obj.clone();
+            }
+
+            let raw = self.raw_slices.get(&cur).ok_or_else(|| {
+                if cur == target {
+                    GitError::MissingObject(cur)
+                } else {
+                    GitError::MissingDeltaBase(cur)
+                }
+            })?;
+
+            let (entry_kind, declared_size, hdr_len) = decode_entry_header(raw, self.format)?;
+            if let RawEntryKind::Base(kind) = entry_kind {
+                let (data, _) = inflate_bounded(
+                    &raw[hdr_len..],
+                    declared_size,
+                    self.limits,
+                    &mut self.total_inflated,
+                )?;
+
+                let obj = (kind, Bytes::from(data));
+                self.resolved.insert(cur, obj.clone());
+                break obj;
+            }
+
+            let loc = self
+                .locations
+                .get(&cur)
+                .ok_or(GitError::MissingObject(cur))?;
+            let base_oid = validate_delta_base(loc, entry_kind)?;
+            if !self.locations.contains_key(&base_oid)
+                && !self.resolved.contains_key(&base_oid)
+                && !extra_known.is_some_and(|m| m.contains_key(&base_oid))
+            {
+                return Err(GitError::MissingDeltaBase(base_oid));
+            }
+
+            delta_stack.push((cur, hdr_len, declared_size));
+            if delta_stack.len() > self.max_hops {
+                return Err(GitError::LimitExceeded(PackLimitExceeded::DeltaDepth {
+                    actual: delta_stack.len(),
+                    limit: self.limits.max_delta_depth,
+                }));
+            }
+
+            if delta_stack.iter().any(|&(o, ..)| o == base_oid) {
+                return Err(GitError::Pack(format!(
+                    "failed to resolve delta chain for object {target}"
+                )));
+            }
+
+            cur = base_oid;
+        };
+
+        while let Some((oid, hdr_len, declared_size)) = delta_stack.pop() {
+            let raw = &self.raw_slices[&oid];
+            let (delta, _) = inflate_bounded(
+                &raw[hdr_len..],
+                declared_size,
+                self.limits,
+                &mut self.total_inflated,
+            )?;
+
+            let data =
+                apply_delta_bounded(&current.1, &delta, self.limits, &mut self.total_inflated)?;
+            current = (current.0, Bytes::from(data));
+            self.resolved.insert(oid, current.clone());
+        }
+
+        Ok(current)
+    }
 }

@@ -4,17 +4,15 @@ use prusik_types::{ObjectKind, Oid, RepoPath};
 
 use crate::GitReadEngine;
 use crate::cache::{
-    BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache, MAX_METADATA_OBJECT_BYTES, dedup_oids,
+    BudgetTracker, CommitLite, HistoryCache, MAX_METADATA_OBJECT_BYTES, PendingCommitQueue,
+    dedup_oids,
 };
-use crate::error::ReadsError;
+use crate::error::{ReadsError, require_non_empty};
 use crate::http_util::content_etag;
 use crate::objects::{
     Commit, EntryKind, MAX_TREE_DEPTH, PathEntry, Submodule, parse_commit, parse_gitmodules,
 };
-use crate::wire::{
-    BlobData, CommitOut, EntryOut, GetBlobParams, GetEntryParams, SubmoduleOut, TreeEntryOut,
-    TreeOut, TreeParams,
-};
+use crate::wire::{BlobData, CommitOut, EntryOut, SubmoduleOut, TreeEntryOut, TreeOut};
 
 /// Tree entry paired with its resolved blob byte size (`0` for subtrees and
 /// submodules).
@@ -30,26 +28,24 @@ struct SizedEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EntryBitSet {
     words: Vec<u64>,
-    len: usize,
 }
 
 impl EntryBitSet {
     fn all(len: usize) -> Self {
-        let word_count = len.div_ceil(64);
-        let mut words = vec![u64::MAX; word_count];
+        let mut words = vec![u64::MAX; len.div_ceil(64)];
         let rem = len % 64;
         if rem != 0
             && let Some(last) = words.last_mut()
         {
             *last = (1u64 << rem) - 1;
         }
-        Self { words, len }
+
+        Self { words }
     }
 
     fn none(len: usize) -> Self {
         Self {
             words: vec![0; len.div_ceil(64)],
-            len,
         }
     }
 
@@ -67,6 +63,12 @@ impl EntryBitSet {
         }
     }
 
+    fn intersect_with(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a &= b;
+        }
+    }
+
     fn difference_with(&mut self, other: &Self) {
         for (a, &b) in self.words.iter_mut().zip(&other.words) {
             *a &= !b;
@@ -79,22 +81,23 @@ impl EntryBitSet {
             *out = *slot & m;
             *slot &= !m;
         }
-        Self {
-            words: taken,
-            len: self.len,
-        }
+
+        Self { words: taken }
     }
 
     fn ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(wi, &word)| {
             let base = wi * 64;
             let mut w = word;
+
             std::iter::from_fn(move || {
                 if w == 0 {
                     return None;
                 }
+
                 let tz = w.trailing_zeros() as usize;
                 w &= w - 1;
+
                 Some(base + tz)
             })
         })
@@ -106,8 +109,7 @@ struct LastCommitWalk<'a> {
     budget: BudgetTracker,
     cache: HistoryCache,
     remaining: EntryBitSet,
-    pending: HashMap<Oid, EntryBitSet>,
-    queue: CommitTimeQueue,
+    queue: PendingCommitQueue<EntryBitSet>,
     attributed: HashMap<String, Oid>,
 }
 
@@ -127,31 +129,29 @@ impl<'a> LastCommitWalk<'a> {
             engine.budgets.tree_last_commit_timeout_micros,
             engine.budgets.max_tree_last_commit_steps,
         );
-        let prefetch_limit = engine
-            .budgets
-            .max_tree_last_commit_steps
-            .min(engine.budgets.max_object_cache_entries);
-        let mut cache = HistoryCache::new(engine.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit)
-            .with_dir(dir.cloned());
-        cache
-            .prefetch_commits(engine, &[start], &[], prefetch_limit)
-            .await?;
+        let mut cache = HistoryCache::for_walk(
+            engine,
+            start,
+            dir.cloned(),
+            engine.budgets.max_tree_last_commit_steps,
+        )
+        .await?;
 
         let remaining = EntryBitSet::all(tracked.len());
-        let mut pending = HashMap::new();
-        let mut queue = CommitTimeQueue::default();
-
+        let mut queue = PendingCommitQueue::default();
         let start_lite = cache.commit_lite(engine, start).await?;
-        queue.push(start, start_lite.committer_time);
-        pending.insert(start, remaining.clone());
+        queue.push_or_merge(
+            start,
+            start_lite.committer_time,
+            remaining.clone(),
+            |a, b| a.union_with(&b),
+        );
 
         Ok(Self {
             tracked,
             budget,
             cache,
             remaining,
-            pending,
             queue,
             attributed: HashMap::new(),
         })
@@ -159,16 +159,14 @@ impl<'a> LastCommitWalk<'a> {
 
     async fn run(mut self, engine: &GitReadEngine) -> Result<HashMap<String, Oid>, ReadsError> {
         while !self.remaining.is_empty() {
-            let Some(commit_oid) = self.queue.pop() else {
+            let Some((commit_oid, mut open)) = self.queue.pop() else {
                 break;
             };
             if !self.budget.tick() {
                 break;
             }
-            let Some(mut open) = self.pending.remove(&commit_oid) else {
-                continue;
-            };
-            open = open.split_off(&self.remaining);
+
+            open.intersect_with(&self.remaining);
             if open.is_empty() {
                 continue;
             }
@@ -206,7 +204,8 @@ impl<'a> LastCommitWalk<'a> {
         let Some(here_tree_oid) = here_dir else {
             return Ok(());
         };
-        let here_tree = self.cache.load_tree(engine, here_tree_oid).await?;
+
+        let here_tree = self.cache.trees.load(engine, here_tree_oid).await?;
         let mut found = EntryBitSet::none(self.tracked.len());
         for idx in open.ones() {
             if here_tree.find_entry(self.tracked[idx]).is_some() {
@@ -215,6 +214,7 @@ impl<'a> LastCommitWalk<'a> {
                     .insert(self.tracked[idx].to_string(), commit_oid);
             }
         }
+
         self.remaining.difference_with(&found);
 
         Ok(())
@@ -232,6 +232,7 @@ impl<'a> LastCommitWalk<'a> {
             if unresolved.is_empty() {
                 break;
             }
+
             let parent_lite = self.cache.commit_lite(engine, parent_oid).await?;
             let same = if parent_lite.tree == lite.tree {
                 unresolved.clone()
@@ -244,14 +245,13 @@ impl<'a> LastCommitWalk<'a> {
                         .await?
                 }
             };
+
             let passed = unresolved.split_off(&same);
             if !passed.is_empty() {
-                if let Some(existing) = self.pending.get_mut(&parent_oid) {
-                    existing.union_with(&passed);
-                } else {
-                    self.queue.push(parent_oid, parent_lite.committer_time);
-                    self.pending.insert(parent_oid, passed);
-                }
+                self.queue
+                    .push_or_merge(parent_oid, parent_lite.committer_time, passed, |a, b| {
+                        a.union_with(&b);
+                    });
             }
         }
 
@@ -273,22 +273,19 @@ impl<'a> LastCommitWalk<'a> {
         there_dir: Option<Oid>,
         unresolved: &EntryBitSet,
     ) -> Result<EntryBitSet, ReadsError> {
-        let mut to_load = Vec::with_capacity(2);
-        if let Some(oid) = here_dir {
-            to_load.push(oid);
-        }
-        if let Some(oid) = there_dir {
-            to_load.push(oid);
-        }
-        self.cache.ensure_trees(engine, &to_load).await?;
-        let here_tree = here_dir.and_then(|oid| self.cache.cached_tree(&oid));
-        let there_tree = there_dir.and_then(|oid| self.cache.cached_tree(&oid));
+        self.cache
+            .ensure_dir_pair(engine, here_dir, there_dir)
+            .await?;
+
+        let here_tree = here_dir.and_then(|oid| self.cache.trees.get(&oid));
+        let there_tree = there_dir.and_then(|oid| self.cache.trees.get(&oid));
+
         let mut same = EntryBitSet::none(self.tracked.len());
         for idx in unresolved.ones() {
             let name = self.tracked[idx];
-            let a = here_tree.and_then(|t| t.find_entry(name));
-            let b = there_tree.and_then(|t| t.find_entry(name));
-            if a == b {
+            if here_tree.and_then(|t| t.find_entry(name))
+                == there_tree.and_then(|t| t.find_entry(name))
+            {
                 same.insert(idx);
             }
         }
@@ -303,14 +300,15 @@ impl GitReadEngine {
     ///
     /// Enforces `max_blob_bytes` (default 25 MiB ->
     /// [`ReadsError::BlobTooLarge`]).
-    pub async fn get_blob(&self, params: GetBlobParams) -> Result<BlobData, ReadsError> {
-        if params.path.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing path parameter".to_string(),
-            ));
-        }
-        let commit = self.resolve_commit(params.refspec.as_deref()).await?;
-        let file_path = RepoPath::new(&params.path).map_err(|_| ReadsError::FileNotFound)?;
+    pub async fn get_blob(
+        &self,
+        refspec: Option<&str>,
+        path: &str,
+    ) -> Result<BlobData, ReadsError> {
+        require_non_empty(path, "path")?;
+
+        let commit = self.resolve_commit(refspec).await?;
+        let file_path = RepoPath::new(path).map_err(|_| ReadsError::FileNotFound)?;
         let entry = self
             .entry_at(commit, &file_path)
             .await?
@@ -331,14 +329,15 @@ impl GitReadEngine {
     /// Returns metadata for a single tree entry (`org.tangled.git.getEntry`),
     /// including `.gitmodules` submodule resolution and budgeted `lastCommit`
     /// attribution.
-    pub async fn get_entry(&self, params: GetEntryParams) -> Result<EntryOut, ReadsError> {
-        if params.path.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing path parameter".to_string(),
-            ));
-        }
-        let commit = self.resolve_commit(params.refspec.as_deref()).await?;
-        let file_path = RepoPath::new(&params.path).map_err(|_| ReadsError::EntryNotFound)?;
+    pub async fn get_entry(
+        &self,
+        refspec: Option<&str>,
+        path: &str,
+    ) -> Result<EntryOut, ReadsError> {
+        require_non_empty(path, "path")?;
+
+        let commit = self.resolve_commit(refspec).await?;
+        let file_path = RepoPath::new(path).map_err(|_| ReadsError::EntryNotFound)?;
         let dir = file_path.parent();
         let name = file_path.file_name().to_string();
 
@@ -402,9 +401,13 @@ impl GitReadEngine {
     /// Lists directory entries at `(ref, path)` with modes, blob sizes, and
     /// budgeted `lastCommit` attribution for each entry and for the directory
     /// itself (`org.tangled.git.getTree`).
-    pub async fn get_tree(&self, params: TreeParams) -> Result<TreeOut, ReadsError> {
-        let commit = self.resolve_commit(params.refspec.as_deref()).await?;
-        let dir_path = match params.path.as_deref() {
+    pub async fn get_tree(
+        &self,
+        refspec: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<TreeOut, ReadsError> {
+        let commit = self.resolve_commit(refspec).await?;
+        let dir_path = match path {
             None | Some("") => None,
             Some(raw) => Some(RepoPath::new(raw).map_err(|_| ReadsError::PathNotFound)?),
         };
@@ -421,7 +424,7 @@ impl GitReadEngine {
             Err(err) => return Err(err),
         };
 
-        let unique_cids = dedup_oids(&attributed.values().copied().collect::<Vec<_>>());
+        let unique_cids = dedup_oids(attributed.values().copied());
         let mut decoded_commits: HashMap<Oid, Commit> = HashMap::new();
         if !unique_cids.is_empty() {
             let raw_commits = self
@@ -442,6 +445,7 @@ impl GitReadEngine {
                     .get(&entry.name)
                     .and_then(|cid| decoded_commits.get(cid))
                     .map(CommitOut::of);
+
                 TreeEntryOut {
                     name: entry.name,
                     mode: entry.kind.mode_octal().to_string(),
@@ -469,15 +473,14 @@ impl GitReadEngine {
     /// Parses `.gitmodules` at `commit`, returning an empty list if absent or
     /// non-file.
     async fn submodules(&self, commit: Oid) -> Result<Vec<Submodule>, ReadsError> {
-        let Ok(gitmodules_path) = RepoPath::new(".gitmodules") else {
-            return Ok(Vec::new());
-        };
+        let gitmodules_path = RepoPath::new(".gitmodules").unwrap();
         let Some(entry) = self.entry_at(commit, &gitmodules_path).await? else {
             return Ok(Vec::new());
         };
         if !entry.kind.is_file() {
             return Ok(Vec::new());
         }
+
         let Some((ObjectKind::Blob, raw)) = self
             .objects
             .read(&entry.oid, MAX_METADATA_OBJECT_BYTES)
@@ -507,15 +510,18 @@ impl GitReadEngine {
         let mut current = root;
         let mut components = path.components().peekable();
         let mut depth = 0usize;
+
         while let Some(component) = components.next() {
             depth += 1;
             if depth > MAX_TREE_DEPTH {
                 return Err(ReadsError::DepthExceeded("tree nesting"));
             }
+
             let tree = self.load_tree(current).await?;
             let Some(entry) = tree.find_entry(component) else {
                 return Ok(None);
             };
+
             if components.peek().is_some() {
                 if !entry.kind.is_tree() {
                     return Ok(None);
@@ -545,6 +551,7 @@ impl GitReadEngine {
         } else {
             self.objects.headers(&blob_oids).await?
         };
+
         let out = tree
             .entries
             .into_iter()
@@ -557,6 +564,7 @@ impl GitReadEngine {
                 } else {
                     0
                 };
+
                 SizedEntry {
                     name: entry.name,
                     oid: entry.oid,
@@ -578,6 +586,7 @@ impl GitReadEngine {
             let root = self.commit_tree(commit).await?;
             return self.tree_entries(root).await.map(Some);
         };
+
         match self.entry_at(commit, dir).await? {
             None => Ok(None),
             Some(entry) => match entry.kind {

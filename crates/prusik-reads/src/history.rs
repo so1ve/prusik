@@ -5,7 +5,7 @@ use prusik_ports::CommitGraphQuery;
 use prusik_types::{Oid, RepoPath};
 
 use crate::cache::{BudgetTracker, CommitLite, CommitTimeQueue, HistoryCache};
-use crate::error::ReadsError;
+use crate::error::{ReadsError, require_non_empty};
 use crate::http_util::clamp_limit;
 use crate::objects::TreeEntry;
 use crate::wire::{ListCommitsOut, ListCommitsParams};
@@ -30,22 +30,16 @@ impl Bookmark {
     }
 
     fn parse(raw: &str) -> Result<Self, ReadsError> {
-        let mut parts = raw.splitn(3, '.');
-        let start = Oid::from_hex(parts.next().ok_or_else(stale_cursor_err)?)
-            .map_err(|_| stale_cursor_err())?;
-        let visits = parts
-            .next()
-            .ok_or_else(stale_cursor_err)?
-            .parse::<u64>()
-            .map_err(|_| stale_cursor_err())?;
-        let last = Oid::from_hex(parts.next().ok_or_else(stale_cursor_err)?)
-            .map_err(|_| stale_cursor_err())?;
+        (|| {
+            let mut parts = raw.splitn(3, '.');
 
-        Ok(Self {
-            start,
-            visits,
-            last,
-        })
+            Some(Self {
+                start: Oid::from_hex(parts.next()?).ok()?,
+                visits: parts.next()?.parse::<u64>().ok()?,
+                last: Oid::from_hex(parts.next()?).ok()?,
+            })
+        })()
+        .ok_or_else(stale_cursor_err)
     }
 }
 
@@ -75,16 +69,13 @@ impl<'a> PathLogWalker<'a> {
         resumed: Oid,
         path: &'a RepoPath,
     ) -> Result<Self, ReadsError> {
-        let prefetch_limit = engine
-            .budgets
-            .max_path_log_steps
-            .min(engine.budgets.max_object_cache_entries);
-        let mut cache = HistoryCache::new(engine.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit)
-            .with_dir(path.parent());
-        cache
-            .prefetch_commits(engine, &[resumed], &[], prefetch_limit)
-            .await?;
+        let mut cache = HistoryCache::for_walk(
+            engine,
+            resumed,
+            path.parent(),
+            engine.budgets.max_path_log_steps,
+        )
+        .await?;
 
         let resumed_lite = cache.commit_lite(engine, resumed).await?;
         let seen = HashSet::from([resumed]);
@@ -98,14 +89,6 @@ impl<'a> PathLogWalker<'a> {
             queue,
             bookmark: Bookmark::origin(resumed),
         })
-    }
-
-    fn pop(&mut self) -> Option<Oid> {
-        self.queue.pop()
-    }
-
-    fn is_queue_empty(&self) -> bool {
-        self.queue.is_empty()
     }
 
     /// Visits `commit_oid`, updates the bookmark, enqueues next parents under
@@ -140,7 +123,8 @@ impl<'a> PathLogWalker<'a> {
     fn cached_entry_in_dir(&self, dir_oid: Option<Oid>) -> Option<TreeEntry> {
         dir_oid.and_then(|oid| {
             self.cache
-                .cached_tree(&oid)
+                .trees
+                .get(&oid)
                 .and_then(|tree| tree.find_entry(self.entry_name))
                 .cloned()
         })
@@ -157,21 +141,16 @@ impl<'a> PathLogWalker<'a> {
         if parent_tree == lite_tree {
             return Ok(true);
         }
+
         let there_dir = self.cache.resolve_dir(engine, parent_tree).await?;
         if here_dir == there_dir {
             return Ok(true);
         }
 
-        let mut to_load = Vec::with_capacity(2);
-        if here_entry_loaded.is_none()
-            && let Some(oid) = here_dir
-        {
-            to_load.push(oid);
-        }
-        if let Some(oid) = there_dir {
-            to_load.push(oid);
-        }
-        self.cache.ensure_trees(engine, &to_load).await?;
+        let need_here = here_entry_loaded.is_none().then_some(here_dir).flatten();
+        self.cache
+            .ensure_dir_pair(engine, need_here, there_dir)
+            .await?;
 
         let here_entry =
             here_entry_loaded.get_or_insert_with(|| self.cached_entry_in_dir(here_dir));
@@ -196,11 +175,12 @@ impl<'a> PathLogWalker<'a> {
         if lite.parents.is_empty() {
             let present = match here_dir {
                 Some(tree_oid) => {
-                    let tree = self.cache.load_tree(engine, tree_oid).await?;
+                    let tree = self.cache.trees.load(engine, tree_oid).await?;
                     tree.find_entry(self.entry_name).is_some()
                 }
                 None => false,
             };
+
             return Ok(present);
         }
 
@@ -217,10 +197,12 @@ impl<'a> PathLogWalker<'a> {
                     &mut here_entry_loaded,
                 )
                 .await?;
+
             if is_same {
                 if self.seen.insert(parent_oid) {
                     self.queue.push(parent_oid, parent_lite.committer_time);
                 }
+
                 return Ok(false);
             }
         }
@@ -239,11 +221,8 @@ impl GitReadEngine {
         &self,
         params: ListCommitsParams,
     ) -> Result<ListCommitsOut, ReadsError> {
-        if params.refspec.is_empty() {
-            return Err(ReadsError::InvalidRequest(
-                "missing ref parameter".to_string(),
-            ));
-        }
+        require_non_empty(&params.refspec, "ref")?;
+
         let limit = clamp_limit(params.limit, DEFAULT_PAGE, MAX_PAGE);
         let start = self.resolve_commit(Some(&params.refspec)).await?;
 
@@ -256,6 +235,7 @@ impl GitReadEngine {
                 let Ok(repo_path) = RepoPath::new(raw_path) else {
                     return Ok(ListCommitsOut::default());
                 };
+
                 self.path_commit_log(start, &repo_path, limit, params.cursor.as_deref())
                     .await
             }
@@ -290,6 +270,7 @@ impl GitReadEngine {
                     .peel_to_commit(oid)
                     .await
                     .map_err(|err| err.map_domain_miss(stale_cursor_err))?;
+
                 Some(commit)
             }
         };
@@ -322,6 +303,7 @@ impl GitReadEngine {
                 .take(limit)
                 .map(|row| row.oid)
                 .collect();
+
             return self.materialize_commit_page(&page_oids, has_more).await;
         }
 
@@ -337,17 +319,11 @@ impl GitReadEngine {
         after: Option<Oid>,
     ) -> Result<ListCommitsOut, ReadsError> {
         let prefetch_limit = if after.is_none() {
-            limit
-                .saturating_add(1)
-                .clamp(64, self.budgets.max_object_cache_entries.max(64))
+            limit.saturating_add(1).max(64)
         } else {
-            self.budgets.max_object_cache_entries.clamp(64, 512)
+            512
         };
-        let mut cache = HistoryCache::new(self.budgets.max_object_cache_entries)
-            .with_prefetch_limit(prefetch_limit);
-        cache
-            .prefetch_commits(self, &[start], &[], prefetch_limit)
-            .await?;
+        let mut cache = HistoryCache::for_walk(self, start, None, prefetch_limit).await?;
 
         let mut seen: HashSet<Oid> = HashSet::new();
         let mut queue = CommitTimeQueue::default();
@@ -367,8 +343,10 @@ impl GitReadEngine {
                 .copied()
                 .filter(|parent| !seen.contains(parent))
                 .collect();
+
             if !unvisited_parents.is_empty() {
                 cache.ensure_commits(self, &unvisited_parents).await?;
+
                 for parent in unvisited_parents {
                     if seen.insert(parent) {
                         let parent_lite = cache.commit_lite(self, parent).await?;
@@ -427,12 +405,14 @@ impl GitReadEngine {
         // Fast-forward through already-visited commits to resume from exact
         // bookmark state.
         for _ in 0..from.visits {
-            let Some(commit_oid) = walker.pop() else {
+            let Some(commit_oid) = walker.queue.pop() else {
                 return Err(stale_cursor_err());
             };
+
             if !budget.tick() {
                 return Err(ReadsError::HistoryTimeout);
             }
+
             walker
                 .visit(self, commit_oid, budget.remaining_steps())
                 .await?;
@@ -445,21 +425,23 @@ impl GitReadEngine {
         let mut commit_oids: Vec<Oid> = Vec::with_capacity(limit);
         let mut next_bookmark: Option<Bookmark> = None;
 
-        while let Some(commit_oid) = walker.pop() {
+        while let Some(commit_oid) = walker.queue.pop() {
             if !budget.tick() {
                 if walker.bookmark == from {
                     return Err(ReadsError::HistoryTimeout);
                 }
+
                 next_bookmark = Some(walker.bookmark);
                 break;
             }
+
             if walker
                 .visit(self, commit_oid, budget.remaining_steps())
                 .await?
             {
                 commit_oids.push(commit_oid);
                 if commit_oids.len() >= limit {
-                    if !walker.is_queue_empty() {
+                    if !walker.queue.is_empty() {
                         next_bookmark = Some(walker.bookmark);
                     }
                     break;

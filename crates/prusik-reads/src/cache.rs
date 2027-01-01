@@ -13,10 +13,11 @@ use crate::objects::{Commit, ParsedTag, Tree, parse_commit, parse_tag, parse_tre
 pub const MAX_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 const TREE_PREFETCH_BATCH: usize = 64;
 
-pub fn dedup_oids(oids: &[Oid]) -> Vec<Oid> {
-    let mut unique = oids.to_vec();
+pub fn dedup_oids(oids: impl IntoIterator<Item = Oid>) -> Vec<Oid> {
+    let mut unique: Vec<Oid> = oids.into_iter().collect();
     unique.sort_unstable();
     unique.dedup();
+
     unique
 }
 
@@ -32,11 +33,13 @@ pub fn next_bounded_batch<T>(
     let mut count = 0usize;
     let mut bytes = 0u64;
     let mut end = 0usize;
+
     while end < items.len() {
         if let Some(size) = counted_size(&items[end]) {
             if count > 0 && (count >= max_count || bytes.saturating_add(size) > max_bytes) {
                 break;
             }
+
             count += 1;
             bytes = bytes.saturating_add(size);
         }
@@ -64,19 +67,8 @@ pub fn validate_blob_size(
 ) -> Result<u64, ReadsError> {
     let &(actual, size) = headers.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))?;
     expect_kind(oid, ObjectKind::Blob, actual)?;
+
     Ok(size)
-}
-
-pub fn validate_blob_sizes(
-    oids: &[Oid],
-    headers: &HashMap<Oid, ObjectHeader>,
-) -> Result<HashMap<Oid, u64>, ReadsError> {
-    let mut sizes = HashMap::with_capacity(oids.len());
-    for &oid in oids {
-        sizes.insert(oid, validate_blob_size(headers, oid)?);
-    }
-
-    Ok(sizes)
 }
 
 pub fn validate_blob_batch(
@@ -84,6 +76,7 @@ pub fn validate_blob_batch(
     raw: &HashMap<Oid, ObjectData>,
 ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
     let mut blobs = HashMap::with_capacity(oids.len());
+
     for &oid in oids {
         let (actual, bytes) = raw.get(&oid).ok_or(ReadsError::ObjectNotFound(oid))?;
         expect_kind(oid, ObjectKind::Blob, *actual)?;
@@ -113,6 +106,7 @@ impl BudgetTracker {
             (Some(clock), Some(timeout)) => Some(clock.now_unix_micros().saturating_add(timeout)),
             _ => None,
         };
+
         Self {
             clock,
             deadline_micros,
@@ -127,6 +121,7 @@ impl BudgetTracker {
         {
             return true;
         }
+
         false
     }
 
@@ -138,7 +133,9 @@ impl BudgetTracker {
         if self.is_exhausted() {
             return false;
         }
+
         self.steps += 1;
+
         true
     }
 
@@ -174,48 +171,140 @@ impl CommitTimeQueue {
     }
 }
 
-/// Bounded clear-on-overflow cache of parsed Git trees shared across archive,
-/// diff, and history walkers.
-#[derive(Default)]
-pub struct TreeCache {
-    entries: HashMap<Oid, Tree>,
+/// Priority queue pairing [`CommitTimeQueue`] with per-commit accumulated state
+/// (shared by tree `lastCommit` attribution and line blame).
+pub struct PendingCommitQueue<V> {
+    pending: HashMap<Oid, V>,
+    queue: CommitTimeQueue,
+}
+
+impl<V> Default for PendingCommitQueue<V> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            queue: CommitTimeQueue::default(),
+        }
+    }
+}
+
+impl<V> PendingCommitQueue<V> {
+    pub fn push_or_merge(
+        &mut self,
+        oid: Oid,
+        committer_time: i64,
+        value: V,
+        merge: impl FnOnce(&mut V, V),
+    ) {
+        if let Some(existing) = self.pending.get_mut(&oid) {
+            merge(existing, value);
+        } else {
+            self.queue.push(oid, committer_time);
+            self.pending.insert(oid, value);
+        }
+    }
+
+    pub fn get_mut(&mut self, oid: &Oid) -> Option<&mut V> {
+        self.pending.get_mut(oid)
+    }
+
+    pub fn pop(&mut self) -> Option<(Oid, V)> {
+        while let Some(oid) = self.queue.pop() {
+            if let Some(val) = self.pending.remove(&oid) {
+                return Some((oid, val));
+            }
+        }
+
+        None
+    }
+
+    pub fn iter_oids(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.queue.iter_oids()
+    }
+}
+
+/// Bounded clear-on-overflow `Oid`-keyed map shared by [`TreeCache`] and
+/// [`HistoryCache`].
+struct BoundedMap<V> {
+    entries: HashMap<Oid, V>,
     max_entries: usize,
 }
 
-impl TreeCache {
-    pub fn new(max_entries: usize) -> Self {
+impl<V> Default for BoundedMap<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: 64,
+        }
+    }
+}
+
+impl<V> BoundedMap<V> {
+    fn new(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
             max_entries: max_entries.max(64),
         }
     }
 
-    pub fn contains(&self, oid: &Oid) -> bool {
+    fn contains(&self, oid: &Oid) -> bool {
         self.entries.contains_key(oid)
+    }
+
+    fn get(&self, oid: &Oid) -> Option<&V> {
+        self.entries.get(oid)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn insert(&mut self, oid: Oid, value: V) {
+        if self.entries.len() >= self.max_entries {
+            self.entries.clear();
+        }
+        self.entries.insert(oid, value);
+    }
+
+    fn extend_bounded(&mut self, items: impl ExactSizeIterator<Item = (Oid, V)>) {
+        if items.len() == 0 {
+            return;
+        }
+
+        if self.entries.len().saturating_add(items.len()) > self.max_entries {
+            self.entries.clear();
+        }
+        self.entries.extend(items);
+    }
+
+    fn missing(&self, oids: &[Oid]) -> Vec<Oid> {
+        dedup_oids(
+            oids.iter()
+                .copied()
+                .filter(|oid| !self.entries.contains_key(oid)),
+        )
+    }
+}
+
+/// Bounded clear-on-overflow cache of parsed Git trees shared across archive,
+/// diff, and history walkers.
+#[derive(Default)]
+pub struct TreeCache {
+    entries: BoundedMap<Tree>,
+}
+
+impl TreeCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: BoundedMap::new(max_entries),
+        }
+    }
+
+    pub fn contains(&self, oid: &Oid) -> bool {
+        self.entries.contains(oid)
     }
 
     pub fn get(&self, oid: &Oid) -> Option<&Tree> {
         self.entries.get(oid)
-    }
-
-    pub fn insert_batch(&mut self, loaded: Vec<(Oid, Tree)>) {
-        if loaded.is_empty() {
-            return;
-        }
-        if self.entries.len().saturating_add(loaded.len()) > self.max_entries {
-            self.entries.clear();
-        }
-        self.entries.extend(loaded);
-    }
-
-    fn missing_oids(&self, oids: &[Oid]) -> Vec<Oid> {
-        dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|oid| !self.entries.contains_key(oid))
-                .collect::<Vec<_>>(),
-        )
     }
 
     /// Batch-loads any uncached tree OIDs into the cache (in chunks of
@@ -226,21 +315,15 @@ impl TreeCache {
         oids: &[Oid],
         batch_size: Option<usize>,
     ) -> Result<(), ReadsError> {
-        let missing = self.missing_oids(oids);
+        let missing = self.entries.missing(oids);
         if missing.is_empty() {
             return Ok(());
         }
-        match batch_size {
-            Some(size) => {
-                for chunk in missing.chunks(size) {
-                    let loaded = engine.load_trees_batch(chunk).await?;
-                    self.insert_batch(loaded);
-                }
-            }
-            None => {
-                let loaded = engine.load_trees_batch(&missing).await?;
-                self.insert_batch(loaded);
-            }
+
+        let step = batch_size.unwrap_or(missing.len());
+        for chunk in missing.chunks(step) {
+            let loaded = engine.load_trees_batch(chunk).await?;
+            self.entries.extend_bounded(loaded.into_iter());
         }
 
         Ok(())
@@ -250,13 +333,14 @@ impl TreeCache {
     /// ignoring transport or decode failures so unvisited trees never fail a
     /// traversal early.
     pub async fn preload_best_effort(&mut self, engine: &GitReadEngine, oids: &[Oid]) {
-        let missing = self.missing_oids(oids);
+        let missing = self.entries.missing(oids);
         if missing.is_empty() {
             return;
         }
 
         let mut to_read = Vec::with_capacity(missing.len());
         let mut parsed = Vec::with_capacity(missing.len());
+
         for oid in missing {
             if oid == oid.format().empty_tree() {
                 parsed.push((
@@ -285,7 +369,7 @@ impl TreeCache {
             }
         }
 
-        self.insert_batch(parsed);
+        self.entries.extend_bounded(parsed.into_iter());
     }
 
     /// Returns a cloned cached tree or loads it (short-circuiting empty trees).
@@ -299,6 +383,7 @@ impl TreeCache {
                 entries: Vec::new(),
             });
         }
+
         if let Some(tree) = self.entries.get(&oid) {
             return Ok(tree.clone());
         }
@@ -308,7 +393,7 @@ impl TreeCache {
 
     /// Ensures `oid` is present in the cache and returns a reference to it.
     pub async fn load(&mut self, engine: &GitReadEngine, oid: Oid) -> Result<&Tree, ReadsError> {
-        if !self.entries.contains_key(&oid) {
+        if !self.entries.contains(&oid) {
             self.preload(engine, &[oid], None).await?;
         }
 
@@ -327,10 +412,10 @@ pub struct CommitLite {
 
 #[derive(Default)]
 pub struct HistoryCache {
-    commits: HashMap<Oid, CommitLite>,
-    trees: TreeCache,
+    commits: BoundedMap<CommitLite>,
+    pub trees: TreeCache,
     dir: Option<RepoPath>,
-    dir_resolutions: HashMap<Oid, Option<Oid>>,
+    dir_resolutions: BoundedMap<Option<Oid>>,
     max_entries: usize,
     prefetch_limit: usize,
 }
@@ -338,24 +423,38 @@ pub struct HistoryCache {
 impl HistoryCache {
     pub fn new(max_entries: usize) -> Self {
         let max_entries = max_entries.max(64);
+
         Self {
-            commits: HashMap::new(),
+            commits: BoundedMap::new(max_entries),
             trees: TreeCache::new(max_entries),
             dir: None,
-            dir_resolutions: HashMap::new(),
+            dir_resolutions: BoundedMap::new(max_entries),
             max_entries,
             prefetch_limit: max_entries.min(512),
         }
     }
 
-    pub fn with_prefetch_limit(mut self, limit: usize) -> Self {
-        self.prefetch_limit = limit.clamp(1, self.max_entries);
-        self
-    }
+    /// Initializes a walk cache with engine limits and prefetches the commit
+    /// graph starting from `start`.
+    pub async fn for_walk(
+        engine: &GitReadEngine,
+        start: Oid,
+        dir: Option<RepoPath>,
+        prefetch_limit: usize,
+    ) -> Result<Self, ReadsError> {
+        let max_entries = engine.budgets.max_object_cache_entries.max(64);
+        let prefetch_limit = prefetch_limit.clamp(1, max_entries);
+        let mut cache = Self {
+            prefetch_limit,
+            dir,
+            ..Self::new(max_entries)
+        };
 
-    pub fn with_dir(mut self, dir: Option<RepoPath>) -> Self {
-        self.dir = dir;
-        self
+        cache
+            .prefetch_commits(engine, &[start], prefetch_limit)
+            .await?;
+
+        Ok(cache)
     }
 
     /// Updates the tracked directory for [`Self::resolve_dir`], invalidating
@@ -367,46 +466,28 @@ impl HistoryCache {
         }
     }
 
-    fn missing_commits(&self, oids: &[Oid]) -> Vec<Oid> {
-        dedup_oids(
-            &oids
-                .iter()
-                .copied()
-                .filter(|oid| !self.commits.contains_key(oid))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    fn insert_commits(&mut self, entries: impl ExactSizeIterator<Item = (Oid, CommitLite)>) {
-        if entries.len() == 0 {
-            return;
-        }
-        if self.commits.len().saturating_add(entries.len()) > self.max_entries {
-            self.commits.clear();
-        }
-        self.commits.extend(entries);
-    }
-
     pub async fn prefetch_commits(
         &mut self,
         engine: &GitReadEngine,
         starts: &[Oid],
-        stop_at: &[Oid],
         limit: usize,
     ) -> Result<(), ReadsError> {
         if starts.is_empty() || limit == 0 {
             return Ok(());
         }
-        let missing = self.missing_commits(starts);
+
+        let missing = self.commits.missing(starts);
         if missing.is_empty() {
             return Ok(());
         }
+
         let batch_limit = limit.min(self.max_entries);
         let rows = engine
             .meta
-            .prefetch_commit_graph(&engine.repo, &missing, stop_at, batch_limit)
+            .prefetch_commit_graph(&engine.repo, &missing, &[], batch_limit)
             .await?;
-        self.insert_commits(rows.into_iter().map(|row| {
+
+        self.commits.extend_bounded(rows.into_iter().map(|row| {
             (
                 row.oid,
                 CommitLite {
@@ -425,29 +506,32 @@ impl HistoryCache {
         engine: &GitReadEngine,
         oids: &[Oid],
     ) -> Result<(), ReadsError> {
-        let missing = self.missing_commits(oids);
+        let missing = self.commits.missing(oids);
         if missing.is_empty() {
             return Ok(());
         }
-        self.prefetch_commits(engine, &missing, &[], self.prefetch_limit)
+
+        self.prefetch_commits(engine, &missing, self.prefetch_limit)
             .await?;
 
         let still_missing: Vec<Oid> = missing
             .into_iter()
-            .filter(|oid| !self.commits.contains_key(oid))
+            .filter(|oid| !self.commits.contains(oid))
             .collect();
+
         if !still_missing.is_empty() {
             let loaded = engine.load_commits_batch(&still_missing).await?;
-            self.insert_commits(loaded.into_iter().map(|commit| {
-                (
-                    commit.id,
-                    CommitLite {
-                        tree: commit.tree,
-                        parents: commit.parents,
-                        committer_time: commit.committer.time.get(),
-                    },
-                )
-            }));
+            self.commits
+                .extend_bounded(loaded.into_iter().map(|commit| {
+                    (
+                        commit.id,
+                        CommitLite {
+                            tree: commit.tree,
+                            parents: commit.parents,
+                            committer_time: commit.committer.time.get(),
+                        },
+                    )
+                }));
         }
 
         Ok(())
@@ -461,6 +545,7 @@ impl HistoryCache {
         if let Some(cached) = self.commits.get(&oid) {
             return Ok(cached.clone());
         }
+
         self.ensure_commits(engine, &[oid]).await?;
 
         self.commits
@@ -480,6 +565,7 @@ impl HistoryCache {
     ) -> Result<CommitLite, ReadsError> {
         let lite = self.commit_lite(engine, commit_oid).await?;
         self.ensure_commits(engine, &lite.parents).await?;
+
         if self.needs_step_trees(&lite) {
             self.prefetch_frontier_trees(
                 engine,
@@ -493,24 +579,15 @@ impl HistoryCache {
         Ok(lite)
     }
 
-    pub async fn ensure_trees(
+    /// Batch-preloads up to two optional directory tree OIDs.
+    pub async fn ensure_dir_pair(
         &mut self,
         engine: &GitReadEngine,
-        oids: &[Oid],
+        a: Option<Oid>,
+        b: Option<Oid>,
     ) -> Result<(), ReadsError> {
-        self.trees.preload(engine, oids, None).await
-    }
-
-    pub fn cached_tree(&self, oid: &Oid) -> Option<&Tree> {
-        self.trees.get(oid)
-    }
-
-    pub async fn load_tree(
-        &mut self,
-        engine: &GitReadEngine,
-        oid: Oid,
-    ) -> Result<&Tree, ReadsError> {
-        self.trees.load(engine, oid).await
+        let oids: Vec<Oid> = [a, b].into_iter().flatten().collect();
+        self.trees.preload(engine, &oids, None).await
     }
 
     pub async fn resolve_dir(
@@ -524,14 +601,17 @@ impl HistoryCache {
         if let Some(&cached) = self.dir_resolutions.get(&root) {
             return Ok(cached);
         }
+
         let mut current = root;
         let mut resolved = Some(root);
+
         for component in dir.components() {
             let tree = self.trees.load(engine, current).await?;
             let next = tree
                 .find_entry(component)
                 .filter(|entry| entry.kind.is_tree())
                 .map(|entry| entry.oid);
+
             match next {
                 Some(subtree) => {
                     current = subtree;
@@ -543,9 +623,7 @@ impl HistoryCache {
                 }
             }
         }
-        if self.dir_resolutions.len() >= self.max_entries {
-            self.dir_resolutions.clear();
-        }
+
         self.dir_resolutions.insert(root, resolved);
 
         Ok(resolved)
@@ -596,6 +674,7 @@ impl HistoryCache {
 
         let mut heap: BinaryHeap<(i64, Oid)> = BinaryHeap::new();
         let mut visited: HashSet<Oid> = HashSet::new();
+
         for oid in std::iter::once(current).chain(queued) {
             if visited.insert(oid)
                 && let Some(lite) = self.commits.get(&oid)
@@ -615,10 +694,12 @@ impl HistoryCache {
             let Some(lite) = self.commits.get(&oid) else {
                 continue;
             };
+
             expanded += 1;
             if self.needs_dir_tree(lite.tree) && seen_trees.insert(lite.tree) {
                 root_trees.push(lite.tree);
             }
+
             for &parent in &lite.parents {
                 if let Some(parent_lite) = self.commits.get(&parent) {
                     if root_trees.len() < cache_safe_batch
@@ -627,6 +708,7 @@ impl HistoryCache {
                     {
                         root_trees.push(parent_lite.tree);
                     }
+
                     if visited.insert(parent) {
                         heap.push((parent_lite.committer_time, parent));
                     }
@@ -649,6 +731,7 @@ impl HistoryCache {
 
         let mut in_flight: Vec<(Oid, Oid)> = Vec::with_capacity(root_trees.len());
         let mut leaf_trees: Vec<Oid> = Vec::new();
+
         for &root in root_trees {
             match self.dir_resolutions.get(&root) {
                 Some(&Some(leaf)) => {
@@ -662,10 +745,12 @@ impl HistoryCache {
         }
 
         let mut newly_resolved: Vec<(Oid, Option<Oid>)> = Vec::with_capacity(in_flight.len());
+
         for component in dir.components() {
             if in_flight.is_empty() {
                 break;
             }
+
             let level_oids: Vec<Oid> = in_flight.iter().map(|&(_, cur)| cur).collect();
             self.trees.preload_best_effort(engine, &level_oids).await;
 
@@ -674,6 +759,7 @@ impl HistoryCache {
                 let Some(tree) = self.trees.get(&cur) else {
                     continue;
                 };
+
                 let next = tree
                     .find_entry(component)
                     .filter(|entry| entry.kind.is_tree())
@@ -683,6 +769,7 @@ impl HistoryCache {
                     None => newly_resolved.push((root, None)),
                 }
             }
+
             in_flight = next_in_flight;
         }
 
@@ -691,17 +778,8 @@ impl HistoryCache {
             leaf_trees.push(leaf);
         }
 
-        if !newly_resolved.is_empty() {
-            if self
-                .dir_resolutions
-                .len()
-                .saturating_add(newly_resolved.len())
-                > self.max_entries
-            {
-                self.dir_resolutions.clear();
-            }
-            self.dir_resolutions.extend(newly_resolved);
-        }
+        self.dir_resolutions
+            .extend_bounded(newly_resolved.into_iter());
 
         if !leaf_trees.is_empty() {
             self.trees.preload_best_effort(engine, &leaf_trees).await;
@@ -744,9 +822,11 @@ impl GitReadEngine {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
-        let unique = dedup_oids(oids);
+
+        let unique = dedup_oids(oids.iter().copied());
         let mut parsed = HashMap::with_capacity(unique.len());
         let mut to_read = Vec::with_capacity(unique.len());
+
         for oid in unique {
             if let Some(value) = short_circuit(oid) {
                 parsed.insert(oid, value);
@@ -760,6 +840,7 @@ impl GitReadEngine {
                 .objects
                 .read_batch(&to_read, MAX_METADATA_OBJECT_BYTES)
                 .await?;
+
             for oid in to_read {
                 let Some((kind, bytes)) = raw.remove(&oid) else {
                     return Err(ReadsError::ObjectNotFound(oid));
@@ -770,6 +851,7 @@ impl GitReadEngine {
         }
 
         let mut out = Vec::with_capacity(oids.len());
+
         if parsed.len() == oids.len() {
             for &oid in oids {
                 let Some(item) = parsed.remove(&oid) else {
@@ -800,12 +882,33 @@ impl GitReadEngine {
             Err(PortError::TooLarge { limit }) => return Err(on_too_large(limit)),
             Err(err) => return Err(ReadsError::Port(err)),
         };
+
         let Some((kind, bytes)) = obj else {
             return Err(ReadsError::ObjectNotFound(oid));
         };
         expect_kind(oid, ObjectKind::Blob, kind)?;
 
         Ok(bytes)
+    }
+
+    pub(crate) async fn read_blobs_batch(
+        &self,
+        oids: impl IntoIterator<Item = Oid>,
+        cap: u64,
+        on_too_large: impl FnOnce(u64) -> ReadsError,
+    ) -> Result<HashMap<Oid, Bytes>, ReadsError> {
+        let unique = dedup_oids(oids);
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let raw = match self.objects.read_batch(&unique, cap).await {
+            Ok(map) => map,
+            Err(PortError::TooLarge { limit }) => return Err(on_too_large(limit)),
+            Err(err) => return Err(ReadsError::Port(err)),
+        };
+
+        validate_blob_batch(&unique, &raw)
     }
 
     pub(crate) async fn load_commit(&self, oid: Oid) -> Result<Commit, ReadsError> {

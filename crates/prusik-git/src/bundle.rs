@@ -61,6 +61,7 @@ pub fn encode_git_bundle(
     let mut out = Vec::with_capacity(header.len() + pack_bytes.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(pack_bytes);
+
     Some(Bytes::from(out))
 }
 
@@ -72,53 +73,43 @@ mod tests {
 
     use super::*;
 
+    fn snapshot(entries: &[(&str, Oid)]) -> RefSnapshot {
+        RefSnapshot {
+            default_branch: BranchName::new("main").unwrap(),
+            refs: entries
+                .iter()
+                .map(|&(k, v)| (RefName::new(k).unwrap(), v))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
     #[test]
     fn encodes_v2_sha1_and_v3_sha256_bundles_hiding_reserved_refs() {
         let sha1 = Oid::from_bytes(&[0x11; 20]).unwrap();
         let keep = Oid::from_bytes(&[0x22; 20]).unwrap();
-        let mut refs = BTreeMap::new();
-        refs.insert(RefName::new("refs/heads/main").unwrap(), sha1);
-        refs.insert(RefName::new("refs/tngl/keep/p1").unwrap(), keep);
-        let snap = RefSnapshot {
-            default_branch: BranchName::new("main").unwrap(),
-            refs,
-        };
-
-        let bundle = encode_git_bundle(ObjectFormat::Sha1, &snap, b"PACK...").unwrap();
-        let expected = format!("# v2 git bundle\n{sha1} HEAD\n{sha1} refs/heads/main\n\nPACK...");
-        assert_eq!(bundle.as_ref(), expected.as_bytes());
+        let snap1 = snapshot(&[("refs/heads/main", sha1), ("refs/tngl/keep/p1", keep)]);
+        let expected1 = format!("# v2 git bundle\n{sha1} HEAD\n{sha1} refs/heads/main\n\nPACK...");
+        assert_eq!(
+            encode_git_bundle(ObjectFormat::Sha1, &snap1, b"PACK...")
+                .unwrap()
+                .as_ref(),
+            expected1.as_bytes()
+        );
 
         let sha256 = Oid::from_bytes(&[0x33; 32]).unwrap();
-        let mut refs256 = BTreeMap::new();
-        refs256.insert(RefName::new("refs/heads/main").unwrap(), sha256);
-        let snap256 = RefSnapshot {
-            default_branch: BranchName::new("main").unwrap(),
-            refs: refs256,
-        };
-        let bundle256 = encode_git_bundle(ObjectFormat::Sha256, &snap256, b"PACK256").unwrap();
+        let snap256 = snapshot(&[("refs/heads/main", sha256)]);
         let expected256 = format!(
             "# v3 git bundle\n@object-format=sha256\n{sha256} HEAD\n{sha256} refs/heads/main\n\nPACK256"
         );
-        assert_eq!(bundle256.as_ref(), expected256.as_bytes());
-    }
 
-    #[test]
-    fn returns_none_for_empty_refs_or_empty_pack() {
-        let empty = RefSnapshot {
-            default_branch: BranchName::new("main").unwrap(),
-            refs: BTreeMap::new(),
-        };
-        assert!(encode_git_bundle(ObjectFormat::Sha1, &empty, b"PACK").is_none());
-
-        let mut refs = BTreeMap::new();
-        refs.insert(
-            RefName::new("refs/heads/main").unwrap(),
-            Oid::from_bytes(&[0x11; 20]).unwrap(),
+        assert_eq!(
+            encode_git_bundle(ObjectFormat::Sha256, &snap256, b"PACK256")
+                .unwrap()
+                .as_ref(),
+            expected256.as_bytes()
         );
-        let snap = RefSnapshot {
-            default_branch: BranchName::new("main").unwrap(),
-            refs,
-        };
-        assert!(encode_git_bundle(ObjectFormat::Sha1, &snap, b"").is_none());
+
+        assert!(encode_git_bundle(ObjectFormat::Sha1, &snapshot(&[]), b"PACK").is_none());
+        assert!(encode_git_bundle(ObjectFormat::Sha1, &snap1, b"").is_none());
     }
 }

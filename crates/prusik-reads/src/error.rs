@@ -70,9 +70,20 @@ impl ReadsError {
     }
 }
 
+pub fn require_non_empty(val: &str, name: &str) -> Result<(), ReadsError> {
+    if val.is_empty() {
+        return Err(ReadsError::InvalidRequest(format!(
+            "missing {name} parameter"
+        )));
+    }
+
+    Ok(())
+}
+
 impl From<ReadsError> for WireError {
     fn from(err: ReadsError) -> Self {
         let message = err.to_string();
+
         match err {
             ReadsError::RepoNotFound => Self::named(StatusCode::NOT_FOUND, "RepoNotFound", message),
             ReadsError::RefNotFound => Self::named(StatusCode::NOT_FOUND, "RefNotFound", message),

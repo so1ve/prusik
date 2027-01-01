@@ -59,6 +59,7 @@ pub async fn build_pack(
     req: &PackBuildRequest,
 ) -> Result<BuiltPack, GitError> {
     let format = reader.format();
+
     if req.wants.is_empty() {
         let (pack_bytes, checksum) = empty_pack(format);
 
@@ -99,6 +100,7 @@ pub async fn build_pack(
             &mut commit_cache,
         )
         .await?;
+
         (selected, boundary, Vec::new(), Vec::new())
     };
 
@@ -118,11 +120,13 @@ pub async fn build_pack(
                 boundary_haves.len(),
             )
             .await?;
+
         for &oid in &boundary_haves {
             if let Some(row) = commit_cache.load(reader, oid, &boundary_haves, 1).await? {
                 excluded_tree_roots.push(row.tree_oid);
             }
         }
+
         collect_excluded_tree_objects(reader, excluded_tree_roots, &mut excluded_objects).await?;
     }
 
@@ -145,20 +149,35 @@ pub async fn build_pack(
         && !excluded_objects.is_empty())
     .then_some(&excluded_objects);
 
-    let (pack_bytes, checksum) = emit_pack_for_oids(
+    let locs = reader.lookup_locations(&selected.oids).await?;
+    let mut loc_by_oid: HashMap<Oid, PackLocation> = HashMap::with_capacity(selected.oids.len());
+
+    for (&oid, maybe_loc) in selected.oids.iter().zip(locs) {
+        let Some(loc) = maybe_loc else {
+            return Err(GitError::MissingObject(oid));
+        };
+        loc_by_oid.insert(oid, loc);
+    }
+
+    let emitted = emit_pack_from_locations(
         reader,
         &selected.oids,
-        req.pack_options.ofs_delta,
-        thin_bases,
+        &loc_by_oid,
+        EmitPackOptions {
+            record_pack_id: None,
+            allow_ofs_delta: req.pack_options.ofs_delta,
+            thin_bases,
+        },
     )
     .await?;
+
     let object_count = u32::try_from(selected.oids.len())
         .map_err(|_| GitError::Pack("pack object count overflows u32".into()))?;
 
     Ok(BuiltPack {
-        pack_bytes,
+        pack_bytes: emitted.pack_bytes,
         object_count,
-        checksum,
+        checksum: emitted.checksum,
         shallow: shallow_out,
         unshallow: unshallow_out,
     })
@@ -179,6 +198,7 @@ async fn classify_wants(
         let Some(loc) = loc else {
             return Err(GitError::MissingObject(oid));
         };
+
         match loc.kind {
             ObjectKind::Commit => classified.commits.push(oid),
             ObjectKind::Tree => classified.direct_trees.push(oid),
@@ -188,6 +208,7 @@ async fn classify_wants(
                 else {
                     return Err(GitError::MissingObject(oid));
                 };
+
                 classified.tags.extend(tags);
                 match target_kind {
                     ObjectKind::Commit => classified.commits.push(target_oid),
@@ -211,6 +232,7 @@ async fn classify_haves(
 ) -> Result<(HashSet<Oid>, Vec<Oid>), GitError> {
     let mut excluded_objects: HashSet<Oid> = HashSet::new();
     let mut have_commits = Vec::new();
+
     if !haves.is_empty() {
         let have_locs = reader.lookup_locations(haves).await?;
         for (&oid, loc) in haves.iter().zip(have_locs) {
@@ -238,6 +260,7 @@ impl SelectedObjects {
         if added {
             self.oids.push(oid);
         }
+
         added
     }
 
@@ -257,6 +280,7 @@ async fn collect_selected_objects(
     excluded_objects: &HashSet<Oid>,
 ) -> Result<SelectedObjects, GitError> {
     let mut selected = SelectedObjects::default();
+
     for oid in wants
         .tags
         .into_iter()
@@ -276,6 +300,7 @@ async fn collect_selected_objects(
             }
         }
     }
+
     // Directly wanted trees (partial clone lazy fetch) get depth + 1 so the
     // wanted tree itself is sent.
     let direct_tree_depth = filter.tree_depth.map(|d| d.saturating_add(1));
@@ -379,6 +404,7 @@ impl StandardCommitWalk {
                     }
                     self.mark_boundary(parent);
                 }
+
                 None => {
                     if let Some(parent_row) = cache
                         .load(reader, parent, stops, COMMIT_PREFETCH_LIMIT)
@@ -410,6 +436,7 @@ async fn walk_commits_standard(
     let mut initial_starts: Vec<Oid> = Vec::with_capacity(wants.len() + have_commits.len());
     initial_starts.extend_from_slice(wants);
     initial_starts.extend_from_slice(have_commits);
+
     cache
         .prefetch(
             reader,
@@ -435,6 +462,7 @@ async fn walk_commits_standard(
         if walk.paint.contains_key(&oid) {
             continue;
         }
+
         walk.mark_boundary(oid);
         walk.enqueue(oid, row.committer_time, Paint::Uninteresting);
     }
@@ -449,6 +477,7 @@ async fn walk_commits_standard(
         else {
             return Err(GitError::MissingObject(oid));
         };
+
         walk.enqueue(oid, row.committer_time, Paint::Interesting);
     }
 
@@ -461,6 +490,7 @@ async fn walk_commits_standard(
         if !walk.in_heap.remove(&oid) {
             continue;
         }
+
         let state = *walk.paint.get(&oid).expect("queued commit is painted");
         let parents = cache
             .get(&oid)
@@ -474,9 +504,11 @@ async fn walk_commits_standard(
                 if client_shallow.contains(&oid) {
                     continue;
                 }
+
                 walk.expand_interesting(reader, parents, &interesting_stops, cache)
                     .await?;
             }
+
             Paint::Uninteresting => {
                 if client_shallow.contains(&oid) {
                     continue;
@@ -505,8 +537,7 @@ async fn walk_commits_shallow(
     let excluded = resolve_deepen_not_excluded(reader, &deepen.not, cache).await?;
     let (visit_order, shallow_out, unshallow) =
         walk_shallow_subgraph(reader, wants, client_shallow, deepen, &excluded, cache).await?;
-    let client_held =
-        collect_client_held_haves(reader, have_commits, client_shallow, cache).await?;
+    let client_held = walk_commit_ancestors(reader, have_commits, client_shallow, cache).await?;
 
     let selected: Vec<Oid> = visit_order
         .into_iter()
@@ -530,6 +561,7 @@ async fn resolve_deepen_not_excluded(
 
     let refs = reader.meta().list_refs(reader.repo()).await?;
     let mut raw_not_oids: Vec<Oid> = Vec::new();
+
     for spec in not_specs {
         if let Ok(oid) = Oid::from_hex(spec) {
             raw_not_oids.push(oid);
@@ -544,14 +576,17 @@ async fn resolve_deepen_not_excluded(
             }
         }
     }
+
     dedup_oids(&mut raw_not_oids);
 
     let mut not_starts = Vec::new();
     let not_locs = reader.lookup_locations(&raw_not_oids).await?;
+
     for (oid, loc) in raw_not_oids.into_iter().zip(not_locs) {
         let Some(loc) = loc else {
             continue;
         };
+
         let target_oid = match loc.kind {
             ObjectKind::Commit => oid,
             ObjectKind::Tag => match reader.peel_tag_chain(oid).await? {
@@ -586,6 +621,7 @@ async fn walk_shallow_subgraph(
             queue.push_back((oid, 0u32));
         }
     }
+
     let walk_starts: Vec<Oid> = queue.iter().map(|(oid, _)| *oid).collect();
     let excluded_stops: Vec<Oid> = excluded.iter().copied().collect();
 
@@ -607,10 +643,12 @@ async fn walk_shallow_subgraph(
                 .saturating_mul(levels)
                 .saturating_mul(4)
                 .clamp(1, COMMIT_PREFETCH_LIMIT);
+
             (excluded_stops, limit)
         }
         None => (excluded_stops, COMMIT_PREFETCH_LIMIT),
     };
+
     cache
         .prefetch(
             reader,
@@ -631,6 +669,7 @@ async fn walk_shallow_subgraph(
         if min_depth.get(&oid).is_some_and(|&seen| seen <= depth) {
             continue;
         }
+
         let Some(row) = cache
             .load(reader, oid, &walk_prefetch_stops, walk_prefetch_limit)
             .await?
@@ -640,9 +679,11 @@ async fn walk_shallow_subgraph(
         if deepen.since.is_some_and(|since| row.committer_time < since) {
             continue;
         }
+
         if min_depth.insert(oid, depth).is_none() {
             visit_order.push(oid);
         }
+
         for &parent in &row.parents {
             queue.push_back((parent, depth.saturating_add(1)));
         }
@@ -672,17 +713,6 @@ async fn walk_shallow_subgraph(
     Ok((visit_order, shallow_out, unshallow))
 }
 
-/// Walks commit `haves` and their ancestors already held by the client,
-/// stopping at `client_shallow` commits (since the client lacks their parents).
-async fn collect_client_held_haves(
-    reader: &PackObjectReader,
-    have_commits: &[Oid],
-    client_shallow: &HashSet<Oid>,
-    cache: &mut CommitCache,
-) -> Result<HashSet<Oid>, GitError> {
-    walk_commit_ancestors(reader, have_commits, client_shallow, cache).await
-}
-
 /// BFS-walks commits starting at `starts`, collecting every reachable ancestor
 /// without traversing parents past commits in `stop_at`.
 async fn walk_commit_ancestors(
@@ -693,11 +723,13 @@ async fn walk_commit_ancestors(
 ) -> Result<HashSet<Oid>, GitError> {
     let mut visited: HashSet<Oid> = HashSet::new();
     let mut queue: VecDeque<Oid> = VecDeque::new();
+
     for &oid in starts {
         if visited.insert(oid) {
             queue.push_back(oid);
         }
     }
+
     if queue.is_empty() {
         return Ok(visited);
     }
@@ -706,6 +738,7 @@ async fn walk_commit_ancestors(
     cache
         .prefetch(reader, starts, &stops, COMMIT_PREFETCH_LIMIT)
         .await?;
+
     while let Some(oid) = queue.pop_front() {
         if stop_at.contains(&oid) {
             continue;
@@ -740,6 +773,7 @@ async fn collect_excluded_tree_objects(
         if frontier.is_empty() {
             break;
         }
+
         let fetched = reader.read_batch(&frontier).await?;
         let mut next = Vec::new();
         for tree_oid in frontier {
@@ -749,6 +783,7 @@ async fn collect_excluded_tree_objects(
             if *kind != ObjectKind::Tree {
                 continue;
             }
+
             for child in iter_tree_children(tree_oid, bytes, format) {
                 let (child_oid, child_kind) = child?;
                 if excluded.insert(child_oid) && child_kind == ObjectKind::Tree {
@@ -756,6 +791,7 @@ async fn collect_excluded_tree_objects(
                 }
             }
         }
+
         frontier = next;
     }
 
@@ -777,8 +813,10 @@ fn enqueue_filtered_tree(
     {
         return;
     }
+
     expanded.insert(tree_oid, budget);
     selected.insert(tree_oid);
+
     // Leaf-depth trees (`rem == Some(1)`) are included in the pack, but neither
     // their child subtrees nor child blobs are permitted, so do not fetch and
     // discard their bytes.
@@ -816,32 +854,26 @@ async fn walk_filtered_trees(
         if frontier.is_empty() {
             break;
         }
+
         let tree_oids: Vec<Oid> = frontier.iter().map(|(oid, _)| *oid).collect();
-        let fetched = reader.read_batch(&tree_oids).await?;
+        let fetched = reader
+            .read_typed_batch(&tree_oids, ObjectKind::Tree)
+            .await?;
         let mut next_frontier: Vec<(Oid, Option<u32>)> = Vec::new();
 
-        for (tree_oid, rem) in frontier {
+        for ((tree_oid, rem), (_, bytes)) in frontier.into_iter().zip(fetched) {
             let next_rem = rem.map(|d| d.saturating_sub(1));
             debug_assert!(
                 next_rem.unwrap_or(u32::MAX) > 0,
                 "leaf-depth trees are not pushed to frontier"
             );
-            let Some((kind, bytes)) = fetched.get(&tree_oid) else {
-                return Err(GitError::MissingObject(tree_oid));
-            };
-            if *kind != ObjectKind::Tree {
-                return Err(GitError::ObjectTypeMismatch {
-                    oid: tree_oid,
-                    expected: ObjectKind::Tree,
-                    actual: *kind,
-                });
-            }
 
-            for child in iter_tree_children(tree_oid, bytes, format) {
+            for child in iter_tree_children(tree_oid, &bytes, format) {
                 let (child_oid, child_kind) = child?;
                 if excluded.contains(&child_oid) {
                     continue;
                 }
+
                 match child_kind {
                     ObjectKind::Tree => enqueue_filtered_tree(
                         child_oid,
@@ -851,6 +883,7 @@ async fn walk_filtered_trees(
                         selected,
                         &mut next_frontier,
                     ),
+
                     ObjectKind::Blob => {
                         if !takes_blobs
                             || selected.contains(&child_oid)
@@ -858,18 +891,21 @@ async fn walk_filtered_trees(
                         {
                             continue;
                         }
+
                         if filter.blob_limit.is_some() {
                             blob_candidates.push(child_oid);
                         } else {
                             selected.insert(child_oid);
                         }
                     }
+
                     ObjectKind::Commit | ObjectKind::Tag => {
                         unreachable!("iter_tree_children only yields trees and blobs");
                     }
                 }
             }
         }
+
         frontier = next_frontier;
     }
 
@@ -881,6 +917,7 @@ async fn walk_filtered_trees(
             let Some(loc) = loc else {
                 return Err(GitError::MissingObject(oid));
             };
+
             if filter.allows_blob(loc.uncompressed_len) {
                 selected.insert(oid);
             }
@@ -897,6 +934,7 @@ async fn append_reachable_public_tags(
 ) -> Result<(), GitError> {
     let refs = reader.meta().list_refs(reader.repo()).await?;
     let mut candidate_oids = Vec::new();
+
     for (name, &oid) in &refs.refs {
         if name.is_tag()
             && !oid.is_null()
@@ -906,9 +944,11 @@ async fn append_reachable_public_tags(
             candidate_oids.push(oid);
         }
     }
+
     if candidate_oids.is_empty() {
         return Ok(());
     }
+
     dedup_oids(&mut candidate_oids);
 
     let headers = reader.headers(&candidate_oids).await?;
@@ -919,9 +959,11 @@ async fn append_reachable_public_tags(
         {
             continue;
         }
+
         let Some((chain, _target_kind, target_oid)) = reader.peel_tag_chain(tag_oid).await? else {
             continue;
         };
+
         if selected.contains(&target_oid) {
             for oid in chain {
                 if !excluded_objects.contains(&oid) {
@@ -932,37 +974,4 @@ async fn append_reachable_public_tags(
     }
 
     Ok(())
-}
-
-async fn emit_pack_for_oids(
-    reader: &PackObjectReader,
-    oids: &[Oid],
-    allow_ofs_delta: bool,
-    thin_bases: Option<&HashSet<Oid>>,
-) -> Result<(Bytes, Oid), GitError> {
-    if oids.is_empty() {
-        return Ok(empty_pack(reader.format()));
-    }
-
-    let locs = reader.lookup_locations(oids).await?;
-    let mut loc_by_oid: HashMap<Oid, PackLocation> = HashMap::with_capacity(oids.len());
-    for (&oid, maybe_loc) in oids.iter().zip(locs) {
-        let Some(loc) = maybe_loc else {
-            return Err(GitError::MissingObject(oid));
-        };
-        loc_by_oid.insert(oid, loc);
-    }
-
-    let emitted = emit_pack_from_locations(
-        reader,
-        oids,
-        &loc_by_oid,
-        EmitPackOptions {
-            record_pack_id: None,
-            allow_ofs_delta,
-            thin_bases,
-        },
-    )
-    .await?;
-    Ok((emitted.pack_bytes, emitted.checksum))
 }

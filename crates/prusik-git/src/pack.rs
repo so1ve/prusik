@@ -7,7 +7,7 @@ use prusik_types::{ObjectFormat, ObjectKind, Oid, PackLimits, RepoDid};
 use crate::delta::apply_delta_bounded;
 use crate::error::GitError;
 use crate::fsck::fsck_object;
-use crate::hash::{PackHasher, try_compute_object_oid};
+use crate::hash::{try_compute_object_oid, try_hash_bytes};
 use crate::object::{extract_commit_row, iter_tree_children, parse_tag_header};
 use crate::pack_format::{
     PACK_HEADER_LEN, RawEntryKind, begin_pack, compress_entry, decode_entry_header, finish_pack,
@@ -70,15 +70,14 @@ fn parse_raw_pack(
             "packfile shorter than header + checksum".into(),
         ));
     }
+
     let header: &[u8; PACK_HEADER_LEN] = pack[..PACK_HEADER_LEN].try_into().unwrap();
     let count = parse_pack_header(header, limits)? as usize;
 
     let payload_end = pack.len() - hash_len;
     let expected_checksum = Oid::from_bytes(&pack[payload_end..])
         .map_err(|e| GitError::Pack(format!("invalid trailing checksum: {e}")))?;
-    let mut hasher = PackHasher::new(format);
-    hasher.update(&pack[..payload_end]);
-    let actual_checksum = hasher.try_finalize()?;
+    let actual_checksum = try_hash_bytes(format, &pack[..payload_end])?;
     if actual_checksum != expected_checksum {
         return Err(GitError::ChecksumMismatch {
             expected: expected_checksum,
@@ -164,6 +163,7 @@ async fn resolve_thin_pack_bases(
             resolver.unlock_external_base(*oid);
             added_any = true;
         }
+
         if !added_any {
             return Err(GitError::MissingDeltaBase(to_fetch[0]));
         }
@@ -221,6 +221,7 @@ pub async fn ingest_pack(
         )
         .await?;
     }
+
     resolved.incoming_objects.clear();
     resolved.incoming_blobs.clear();
 
@@ -347,6 +348,7 @@ fn collect_object_refs(
             for parent in commit.parents() {
                 queue.push_back((Oid::from(parent), Some(ObjectKind::Commit)));
             }
+
             Ok(())
         }
         ObjectKind::Tree => {
@@ -354,6 +356,7 @@ fn collect_object_refs(
                 let (child_oid, expected) = child?;
                 queue.push_back((child_oid, Some(expected)));
             }
+
             Ok(())
         }
         ObjectKind::Tag => {
@@ -426,6 +429,7 @@ impl ResolvedPack {
 
         let (bytes, _) = finish_pack(self.format, out)?;
         self.limits.check_pack_bytes(bytes.len() as u64)?;
+
         Ok((bytes, new_count as u64))
     }
 }
@@ -518,6 +522,7 @@ impl PackResolver {
         self.total_inflated = self.total_inflated.saturating_add(bytes);
         self.limits
             .check_total_inflated_bytes(self.total_inflated)?;
+
         Ok(())
     }
 
@@ -539,6 +544,7 @@ impl PackResolver {
             })
             .collect();
         waiting.sort_unstable_by_key(|(first_idx, _)| *first_idx);
+
         waiting.into_iter().map(|(_, oid)| oid).collect()
     }
 
@@ -570,6 +576,7 @@ impl PackResolver {
                             self.limits,
                             &mut self.total_inflated,
                         )?;
+
                         (base.oid, base.kind, depth, reconstructed)
                     };
 
@@ -596,6 +603,7 @@ impl PackResolver {
                         self.limits,
                         &mut self.total_inflated,
                     )?;
+
                     (idx, *base_kind, reconstructed, depth, Some(base_oid))
                 }
             };
