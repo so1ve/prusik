@@ -70,7 +70,7 @@ struct ListRecordVersionsQueryParams {
     newest_first: bool,
 }
 
-pub(super) async fn dispatch(
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -82,6 +82,7 @@ pub(super) async fn dispatch(
             *verified_link = link;
             let q: GetRecordQuery = req.parse_query()?;
             let out = sync::get_record(svc, &repo, &q.collection, &q.rkey, q.cid.as_ref()).await?;
+
             Ok(CoreResponse::ok_json(&out).with_static_header(
                 header::CACHE_CONTROL,
                 json_read_cache_control(repo.visibility, false),
@@ -93,6 +94,7 @@ pub(super) async fn dispatch(
             let q: ListRecordsQuery = req.parse_query()?;
             let out =
                 sync::list_records(svc, &repo, &q.collection, q.limit, q.cursor, q.reverse).await?;
+
             Ok(CoreResponse::ok_json(&out).with_static_header(
                 header::CACHE_CONTROL,
                 json_read_cache_control(repo.visibility, false),
@@ -103,9 +105,11 @@ pub(super) async fn dispatch(
             if sync::is_knot_subject(svc, &q.repo) {
                 return Ok(CoreResponse::ok_json(&sync::describe_knot_repo(svc)));
             }
+
             let (repo, _, link) = jwt::resolve_readable_xrpc_repo(svc, req, spec).await?;
             *verified_link = link;
             let out = sync::describe_hosted_repo(svc, &repo).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         CreateRecord::NSID | PutRecord::NSID | DeleteRecord::NSID => {
@@ -124,6 +128,7 @@ pub(super) async fn dispatch(
                     }
                 };
                 let out = governance::apply_knot_governance_record(svc, gov_op, input).await?;
+
                 return Ok(CoreResponse::ok_json(&out));
             }
 
@@ -134,6 +139,7 @@ pub(super) async fn dispatch(
                 _ => RecordWriteOp::Delete,
             };
             let out = social::write_repo_record(svc, &hosted, &auth.issuer, op, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         UploadBlob::NSID => {
@@ -151,9 +157,12 @@ pub(super) async fn dispatch(
                     .audience_repo()
                     .map_err(|err| WireError::auth_required(err.to_string()))?,
             };
-            let auth =
-                jwt::verify_parsed_jwt_for_spec(svc, parsed_jwt, spec, Some(&repo_did)).await?;
+
+            let audience = jwt::audience_for_spec(spec, Some(&repo_did))?;
+            let auth = jwt::verify_parsed_jwt(svc, parsed_jwt, audience, &[spec.nsid], spec.replay)
+                .await?;
             policy::ensure_not_blocked(svc, &auth.issuer).await?;
+
             let hosted = svc
                 .registry
                 .get_repo(&repo_did)
@@ -167,12 +176,14 @@ pub(super) async fn dispatch(
                 req.header_str(&header::CONTENT_TYPE),
             )
             .await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         CreateRepo::NSID => {
             let auth = jwt::authenticate_for_spec(svc, req, spec, None).await?;
             let input: repo::CreateRepoInput = parse_json_body(&req.body)?;
             let out = repo::create_repo(svc, &auth.issuer, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         DeleteRepo::NSID => {
@@ -184,6 +195,7 @@ pub(super) async fn dispatch(
             };
             let out =
                 repo::delete_repo(svc, &auth.issuer, &hosted, input.force.unwrap_or(false)).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         SetDefaultBranch::NSID => {
@@ -191,6 +203,7 @@ pub(super) async fn dispatch(
             let branch = BranchName::new(&input.branch)?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::set_default_branch(svc, &auth.issuer, &hosted, &branch).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         DeleteBranch::NSID => {
@@ -198,12 +211,14 @@ pub(super) async fn dispatch(
             let branch = BranchName::new(&input.branch)?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::delete_branch(svc, &auth.issuer, &hosted, &branch).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         ReceivePackProbe::NSID => {
             let input: repo::GitAuthProbeInput = parse_json_body(&req.body)?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, false).await?;
             let out = repo::authorize_receive_pack_probe(svc, &hosted, &auth.issuer).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         UploadPackProbe::NSID => {
@@ -223,12 +238,14 @@ pub(super) async fn dispatch(
                 .await?
                 .ok_or_else(|| jwt::masked_not_found(spec.not_found))?;
             let out = repo::authorize_upload_pack_probe(svc, &hosted, &auth.issuer).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         GetImportStatus::NSID => {
             let (repo, actor, link) = jwt::resolve_readable_xrpc_repo(svc, req, spec).await?;
             *verified_link = link;
             let out = repo::imports::get_import_status(svc, &repo, actor.as_ref()).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         ListRecordVersions::NSID => {
@@ -258,18 +275,21 @@ pub(super) async fn dispatch(
                 },
             )
             .await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         SubmitPatch::NSID => {
             let input: SubmitPatchInput = parse_json_body(&req.body)?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = social::submit_patch(svc, &hosted, &auth.issuer, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         ReserveKey::NSID => {
             let auth = jwt::authenticate_for_spec(svc, req, spec, None).await?;
             let input: governance::ReserveKeyInput = parse_json_body(&req.body)?;
             let out = governance::reserve_key(svc, &auth.issuer, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         MintToken::NSID => {
@@ -277,6 +297,7 @@ pub(super) async fn dispatch(
             let (aud_did, _) = governance::parse_did_service(&input.aud)?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = governance::mint_token(svc, &hosted, &auth.issuer, &aud_did, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         MintLink::NSID => {
@@ -284,6 +305,7 @@ pub(super) async fn dispatch(
             links::classify_link_method(input.method.as_str())?;
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out = governance::mint_link(svc, &hosted, &auth.issuer, input).await?;
+
             Ok(CoreResponse::ok_json(&out).with_static_header(header::CACHE_CONTROL, "no-store"))
         }
         other => Err(unknown_xrpc_method(req, other)),

@@ -155,6 +155,7 @@ pub async fn authenticate_optional(
     let Some(auth_hdr) = req.header_str(&header::AUTHORIZATION) else {
         return Ok(None);
     };
+
     let verified =
         verify_auth_header(svc, auth_hdr, scheme, audience, allowed_methods, replay).await?;
 
@@ -169,24 +170,9 @@ pub async fn authenticate_required(
     allowed_methods: &[&str],
     replay: ReplayMode,
 ) -> CoreResult<VerifiedServiceJwt> {
-    let auth_hdr = req
-        .header_str(&header::AUTHORIZATION)
-        .ok_or_else(|| WireError::auth_required("missing Authorization header"))?;
-
-    verify_auth_header(svc, auth_hdr, scheme, audience, allowed_methods, replay).await
-}
-
-/// Validates an already-parsed Service JWT against `spec`'s audience, NSID,
-/// and replay policy.
-pub async fn verify_parsed_jwt_for_spec(
-    svc: &KnotService,
-    parsed: ParsedServiceJwt,
-    spec: &EndpointSpec,
-    repo: Option<&RepoDid>,
-) -> CoreResult<VerifiedServiceJwt> {
-    let audience = audience_for_spec(spec, repo)?;
-
-    verify_parsed_jwt(svc, parsed, audience, &[spec.nsid], spec.replay).await
+    authenticate_optional(svc, req, scheme, audience, allowed_methods, replay)
+        .await?
+        .ok_or_else(|| WireError::auth_required("missing Authorization header"))
 }
 
 /// Authenticates a required Bearer Service JWT against `spec`'s audience, NSID,
@@ -222,11 +208,13 @@ fn verify_admin_basic(svc: &KnotService, req: &CoreRequest) -> CoreResult<()> {
             "admin secret credentials are not enabled on this knot",
         ));
     };
+
     let auth_hdr = req
         .header_str(&header::AUTHORIZATION)
         .ok_or_else(|| WireError::auth_required("missing Authorization header"))?;
     let (user, pass) = parse_basic_auth(auth_hdr)
         .ok_or_else(|| WireError::auth_required("invalid admin creds"))?;
+
     if user == "admin" && constant_time_eq(pass.as_bytes(), secret.as_bytes()) {
         Ok(())
     } else {
@@ -265,6 +253,7 @@ pub async fn authenticate_admin_jwt_or_basic(
         ReplayMode::SingleUse,
     )
     .await?;
+
     if !svc.is_admin(&auth.issuer) {
         return Err(WireError::forbidden(
             "only a knot administrator may perform this action",
@@ -315,6 +304,7 @@ pub async fn authenticate_reader_for_spec(
 
         return Ok((Some(auth.issuer), None));
     }
+
     if let Some(link) = links::verify_xrpc_link(svc, req, repo_did, spec.nsid) {
         let member = link.member.clone();
 

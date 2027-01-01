@@ -15,26 +15,26 @@ pub const KNOT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Response payload for `GET /xrpc/_health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct HealthOut {
-    pub(crate) version: String,
+pub struct HealthOut {
+    version: String,
 }
 
 /// Response payload for `GET /xrpc/com.atproto.server.describeServer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DescribeServerOut<'a> {
-    pub(crate) did: &'a str,
-    pub(crate) available_user_domains: &'static [&'static str],
+pub struct DescribeServerOut<'a> {
+    did: &'a str,
+    available_user_domains: &'static [&'static str],
 }
 
 /// Response payload for `GET /xrpc/com.atproto.identity.resolveHandle`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ResolveHandleOut<'a> {
-    pub(crate) did: &'a str,
+pub struct ResolveHandleOut<'a> {
+    did: &'a str,
 }
 
 /// Renders the plain-text service banner for `GET /`.
-pub(crate) fn homepage_text(svc: &KnotService) -> String {
+pub fn homepage_text(svc: &KnotService) -> String {
     format!(
         concat!(
             "     │\n",
@@ -50,7 +50,7 @@ pub(crate) fn homepage_text(svc: &KnotService) -> String {
 
 /// Builds the Tangled 1.0 Knot W3C DID document for
 /// `GET /.well-known/did.json`.
-pub(crate) fn did_doc(svc: &KnotService) -> Value {
+pub fn did_doc(svc: &KnotService) -> Value {
     did_document(
         svc.knot_id.as_str(),
         &svc.signer.public_key_compressed(),
@@ -59,10 +59,11 @@ pub(crate) fn did_doc(svc: &KnotService) -> Value {
 }
 
 /// Checks liveness and registry storage connectivity for `GET /xrpc/_health`.
-pub(crate) async fn health(svc: &KnotService) -> Result<HealthOut, String> {
+pub async fn health(svc: &KnotService) -> Result<HealthOut, String> {
     if let Err(err) = svc.registry.list_repos(None, 1).await {
         return Err(format!("storage unhealthy: {err}"));
     }
+
     Ok(HealthOut {
         version: format!("prusik {KNOT_VERSION}"),
     })
@@ -70,7 +71,7 @@ pub(crate) async fn health(svc: &KnotService) -> Result<HealthOut, String> {
 
 /// Builds the knot metadata response for
 /// `GET /xrpc/org.tangled.knot.describeKnot`.
-pub(crate) fn describe_knot(svc: &KnotService) -> DescribeKnotOut {
+pub fn describe_knot(svc: &KnotService) -> DescribeKnotOut {
     let mut capabilities = Capability::knot_defaults();
     if svc
         .config
@@ -80,6 +81,7 @@ pub(crate) fn describe_knot(svc: &KnotService) -> DescribeKnotOut {
     {
         capabilities.push(Capability::KnotFoster);
     }
+
     DescribeKnotOut {
         did: svc.knot_id.clone(),
         version: format!("v{KNOT_VERSION}"),
@@ -99,7 +101,7 @@ pub(crate) fn describe_knot(svc: &KnotService) -> DescribeKnotOut {
 
 /// Builds the server description for
 /// `GET /xrpc/com.atproto.server.describeServer`.
-pub(crate) fn describe_server(svc: &KnotService) -> DescribeServerOut<'_> {
+pub fn describe_server(svc: &KnotService) -> DescribeServerOut<'_> {
     DescribeServerOut {
         did: svc.knot_id.as_str(),
         available_user_domains: &[],
@@ -108,13 +110,11 @@ pub(crate) fn describe_server(svc: &KnotService) -> DescribeServerOut<'_> {
 
 /// Resolves `handle` against this knot's configured hostname for
 /// `GET /xrpc/com.atproto.identity.resolveHandle`.
-pub(crate) fn resolve_handle<'a>(
-    svc: &'a KnotService,
-    handle: &str,
-) -> CoreResult<ResolveHandleOut<'a>> {
+pub fn resolve_handle<'a>(svc: &'a KnotService, handle: &str) -> CoreResult<ResolveHandleOut<'a>> {
     if handle.is_empty() {
         return Err(WireError::invalid_request("missing handle parameter"));
     }
+
     if handle.eq_ignore_ascii_case(&svc.config.hostname) {
         Ok(ResolveHandleOut {
             did: svc.knot_id.as_str(),

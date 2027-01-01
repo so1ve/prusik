@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use prusik_types::{AccountDid, BranchName, LabelKey, RecordBody, RefName, RepoDid, WireError};
+use prusik_types::{AccountDid, BranchName, LabelKey, RefName, RepoDid, WireError};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -13,8 +13,7 @@ use super::super::blobs::ClaimedBlob;
 use super::super::{INLINE_MARKUP_TYPE, LABEL_TOKEN_TYPE, SocialResult, TICKET_COLLECTION};
 use super::common::{
     MAX_ASSIGNEES, MAX_TARGET_BRANCH_BYTES, MAX_TITLE_BYTES, MAX_TITLE_GRAPHEMES, MarkdownMarkup,
-    MarkupIn, decode_record, encode_cbor, graphemes, kind_matches, on_this_repo,
-    serialize_tagged_map, validate_markdown_text,
+    MarkupIn, decode_record, graphemes, kind_matches, on_this_repo, validate_markdown_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -54,12 +53,14 @@ impl TargetBranch {
                 "target branch is the bare branch name, without the refs/ prefix",
             ));
         }
+
         if value.len() > MAX_TARGET_BRANCH_BYTES {
             return Err(WireError::invalid_request(format!(
                 "target branch of {} bytes is over the {MAX_TARGET_BRANCH_BYTES} byte limit",
                 value.len()
             )));
         }
+
         let branch = BranchName::new(&value).map_err(|err| {
             WireError::invalid_request(format!("target branch isn't a valid branch name: {err}"))
         })?;
@@ -76,12 +77,7 @@ impl TargetBranch {
     }
 }
 
-impl<'de> Deserialize<'de> for TargetBranch {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
-    }
-}
+impl_str_deserialize!(TargetBranch);
 
 /// Token referencing a repository `org.tangled.label.definition` slug.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -104,6 +100,7 @@ impl<'de> Deserialize<'de> for LabelToken {
             kind: Option<String>,
             key: LabelKey,
         }
+
         let raw = Raw::deserialize(deserializer)?;
         if let Some(kind) = raw.kind.as_deref()
             && kind != LABEL_TOKEN_TYPE
@@ -121,15 +118,11 @@ impl<'de> Deserialize<'de> for LabelToken {
 #[serde(untagged)]
 enum TitleIn {
     Text(String),
-    Inline(InlineTitleIn),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InlineTitleIn {
-    #[serde(rename = "$type", default)]
-    kind: Option<String>,
-    text: String,
+    Inline {
+        #[serde(rename = "$type", default)]
+        kind: Option<String>,
+        text: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -165,46 +158,90 @@ struct TicketIn {
     _editor: Option<IgnoredAny>,
 }
 
-/// Validated input draft for creating or editing an `org.tangled.track.ticket`.
+fn validate_title(text: &str) -> SocialResult<()> {
+    if text.trim().is_empty() {
+        return Err(WireError::invalid_request(
+            "title is unusable: title is empty",
+        ));
+    }
+
+    if text.len() > MAX_TITLE_BYTES {
+        return Err(WireError::invalid_request(format!(
+            "title is unusable: title of {} bytes is over the {MAX_TITLE_BYTES} byte limit",
+            text.len()
+        )));
+    }
+
+    let count = graphemes(text);
+    if count > MAX_TITLE_GRAPHEMES {
+        return Err(WireError::invalid_request(format!(
+            "title is unusable: title of {count} graphemes is over the {MAX_TITLE_GRAPHEMES} \
+             grapheme limit"
+        )));
+    }
+
+    Ok(())
+}
+
+struct InlineTitle<'a>(&'a str);
+
+impl Serialize for InlineTitle<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_tagged_map!(serializer, INLINE_MARKUP_TYPE, ("text" => self.0))
+    }
+}
+
+/// Canonical `org.tangled.track.ticket` record ready for DAG-CBOR encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TicketDraft {
+pub struct TicketRecord {
     pub title: String,
     pub body: Option<MarkdownMarkup>,
-    pub state: Option<TicketState>,
+    pub state: TicketState,
     pub tangled_labels: Option<Vec<LabelToken>>,
     pub assignees: Option<Vec<AccountDid>>,
     pub target_branch: Option<TargetBranch>,
+    pub created_at: String,
+    pub editor: AccountDid,
 }
 
-impl TicketDraft {
-    pub(crate) fn parse(repo: &RepoDid, value: Value, opening: bool) -> SocialResult<Self> {
+impl TicketRecord {
+    pub fn parse(
+        repo: &RepoDid,
+        value: Value,
+        opening: bool,
+        created_at: String,
+        editor: AccountDid,
+    ) -> SocialResult<(Self, Option<TicketState>)> {
         let raw: TicketIn = decode_record(value, TICKET_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), TICKET_COLLECTION)?;
+
         if raw.labels.is_some() {
             return Err(WireError::invalid_request(
                 "labels are atproto self-labels this knot doesn't store; please leave labels out",
             ));
         }
+
         if let Some(echoed) = &raw.repo {
             on_this_repo(repo, echoed, "record")?;
         }
 
         let title = match raw.title {
             TitleIn::Text(text) => text,
-            TitleIn::Inline(inline) => {
-                if let Some(declared) = inline.kind.as_deref()
+            TitleIn::Inline { kind, text } => {
+                if let Some(declared) = kind.as_deref()
                     && declared != INLINE_MARKUP_TYPE
                 {
                     return Err(WireError::invalid_request(format!(
                         "a ticket's title is {INLINE_MARKUP_TYPE}, and this one declares {declared}"
                     )));
                 }
-                inline.text
+
+                text
             }
         };
         validate_title(&title)?;
 
-        let state = match raw.state.as_deref() {
+        let explicit_state = match raw.state.as_deref() {
             None if opening => Some(TicketState::Open),
             None => None,
             Some("open") => Some(TicketState::Open),
@@ -245,94 +282,31 @@ impl TicketDraft {
                     assignees.len()
                 )));
             }
+
             if assignees.iter().collect::<BTreeSet<_>>().len() != assignees.len() {
                 return Err(WireError::invalid_request("assignees lists someone twice"));
             }
         }
 
-        Ok(Self {
+        let record = Self {
             title,
             body,
-            state,
+            state: explicit_state.unwrap_or(TicketState::Open),
             tangled_labels: raw.tangled_labels,
             assignees,
             target_branch: raw.target_branch,
-        })
+            created_at,
+            editor,
+        };
+
+        Ok((record, explicit_state))
     }
 
-    pub(crate) fn claimed_blobs(&self) -> Vec<ClaimedBlob> {
+    pub fn claimed_blobs(&self) -> Vec<ClaimedBlob> {
         self.body
             .as_ref()
             .map(MarkdownMarkup::claimed_blobs)
             .unwrap_or_default()
-    }
-}
-
-fn validate_title(text: &str) -> SocialResult<()> {
-    if text.trim().is_empty() {
-        return Err(WireError::invalid_request(
-            "title is unusable: title is empty",
-        ));
-    }
-    if text.len() > MAX_TITLE_BYTES {
-        return Err(WireError::invalid_request(format!(
-            "title is unusable: title of {} bytes is over the {MAX_TITLE_BYTES} byte limit",
-            text.len()
-        )));
-    }
-    let count = graphemes(text);
-    if count > MAX_TITLE_GRAPHEMES {
-        return Err(WireError::invalid_request(format!(
-            "title is unusable: title of {count} graphemes is over the {MAX_TITLE_GRAPHEMES} \
-             grapheme limit"
-        )));
-    }
-
-    Ok(())
-}
-
-struct InlineTitle<'a>(&'a str);
-
-impl Serialize for InlineTitle<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_tagged_map!(serializer, INLINE_MARKUP_TYPE, ("text" => self.0))
-    }
-}
-
-/// Canonical `org.tangled.track.ticket` record ready for DAG-CBOR encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketRecord {
-    pub title: String,
-    pub body: Option<MarkdownMarkup>,
-    pub state: TicketState,
-    pub tangled_labels: Option<Vec<LabelToken>>,
-    pub assignees: Option<Vec<AccountDid>>,
-    pub target_branch: Option<TargetBranch>,
-    pub created_at: String,
-    pub editor: AccountDid,
-}
-
-impl TicketRecord {
-    pub(crate) fn from_draft(
-        draft: TicketDraft,
-        state: TicketState,
-        created_at: String,
-        editor: AccountDid,
-    ) -> Self {
-        Self {
-            title: draft.title,
-            body: draft.body,
-            state,
-            tangled_labels: draft.tangled_labels,
-            assignees: draft.assignees,
-            target_branch: draft.target_branch,
-            created_at,
-            editor,
-        }
-    }
-
-    pub fn body(&self) -> SocialResult<RecordBody> {
-        encode_cbor(self)
     }
 }
 

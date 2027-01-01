@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use super::acl::{NOT_PATCH_AUTHORITY, Opening, SocialAction, authorize_collection};
 use super::engine::{PreparedRecordWrite, RecordWritePlan, SocialActor, load_live_social};
-use super::records::{OidInput, TaggedOid, encode_cbor, serialize_tagged_map};
+use super::records::{OidInput, TaggedOid, encode_cbor};
 use super::{
     PATCH_COLLECTION, PATCH_SOURCE_TYPE, SocialCollection, SocialResult, TICKET_COLLECTION,
     patch_collection, ticket_collection,
@@ -56,6 +56,7 @@ pub fn keep_ref(repo: &RepoDid, address: &RecordAddress, commit: Oid) -> SocialR
 pub fn patch_keep_ref(repo: &RepoDid, rkey: &RecordRkey, commit: Oid) -> SocialResult<RefName> {
     let address = RecordAddress::new(patch_collection(), rkey.clone())
         .map_err(|err| WireError::invalid_request(err.to_string()))?;
+
     keep_ref(repo, &address, commit)
 }
 
@@ -80,51 +81,18 @@ pub fn patch_keep_refs(
 #[serde(deny_unknown_fields)]
 pub struct SubmitPatchInput {
     pub repo: RepoDid,
-    pub(crate) patch: SubmitPatchDraft,
+    patch: SubmitPatchDraft,
 }
 
-/// Nested `patch` object inside [`SubmitPatchInput`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct SubmitPatchDraft {
-    pub ticket: RecordRkey,
-    pub base: OidInput,
-    pub head: OidInput,
-    pub source_repo: RepoDid,
+struct SubmitPatchDraft {
+    ticket: RecordRkey,
+    base: OidInput,
+    head: OidInput,
+    source_repo: RepoDid,
     #[serde(default)]
-    pub source_branch: Option<BranchName>,
-}
-
-/// Validated `submitPatch` parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedSubmitPatch {
-    pub ticket: RecordRkey,
-    pub base: Oid,
-    pub head: Oid,
-    pub source_repo: RepoDid,
-    pub source_branch: Option<BranchName>,
-}
-
-impl SubmitPatchDraft {
-    pub(crate) fn validate(self) -> SocialResult<ValidatedSubmitPatch> {
-        let base = self.base.validate()?;
-        let head = self.head.validate()?;
-        if base.format() != head.format() {
-            return Err(WireError::invalid_request(format!(
-                "patch base ({}) and head ({}) use different Git object hash formats",
-                base.format(),
-                head.format()
-            )));
-        }
-
-        Ok(ValidatedSubmitPatch {
-            ticket: self.ticket,
-            base,
-            head,
-            source_repo: self.source_repo,
-            source_branch: self.source_branch,
-        })
-    }
+    source_branch: Option<BranchName>,
 }
 
 /// Optional source repository and branch recorded on an
@@ -230,6 +198,7 @@ async fn is_ancestor_in_meta(
     if limit == 0 {
         return Ok(false);
     }
+
     let rows = meta
         .prefetch_commit_graph(repo, &[descendant], &[ancestor], limit)
         .await?;
@@ -249,7 +218,17 @@ pub async fn plan_submit_patch(
     meta: &dyn RepoMetaStore,
 ) -> SocialResult<PreparedRecordWrite> {
     let repo = &hosted.did;
-    let validated = input.patch.validate()?;
+    let draft = input.patch;
+    let base = draft.base.validate()?;
+    let head = draft.head.validate()?;
+    if base.format() != head.format() {
+        return Err(WireError::invalid_request(format!(
+            "patch base ({}) and head ({}) use different Git object hash formats",
+            base.format(),
+            head.format()
+        )));
+    }
+
     authorize_collection(
         &actor.standing,
         SocialCollection::Patch,
@@ -257,17 +236,18 @@ pub async fn plan_submit_patch(
         true,
     )?;
 
-    if validated.base.format() != hosted.object_format {
+    if base.format() != hosted.object_format {
         return Err(WireError::invalid_request(format!(
             "patch commits use {}, but repository uses {}",
-            validated.base.format(),
+            base.format(),
             hosted.object_format
         )));
     }
 
     let ticket_col = ticket_collection();
     let (_ticket_record, ticket_entry) =
-        load_live_social(meta, repo, &ticket_col, &validated.ticket, true).await?;
+        load_live_social(meta, repo, &ticket_col, &draft.ticket, true).await?;
+
     if let Some(ref entry) = ticket_entry
         && entry.parent.is_some()
     {
@@ -275,9 +255,10 @@ pub async fn plan_submit_patch(
             "a patch's ticket must be a top-level ticket, and at://{}/{}/{} isn't",
             repo.as_str(),
             TICKET_COLLECTION,
-            validated.ticket.as_str()
+            draft.ticket.as_str()
         )));
     }
+
     let is_ticket_author = ticket_entry
         .as_ref()
         .is_some_and(|e| e.author == *actor.did);
@@ -285,35 +266,26 @@ pub async fn plan_submit_patch(
         return Err(WireError::forbidden(NOT_PATCH_AUTHORITY));
     }
 
-    if meta.get_commit(repo, validated.base).await?.is_none() {
+    if meta.get_commit(repo, base).await?.is_none() {
         return Err(WireError::invalid_request(format!(
-            "the patch's base {} isn't a commit in this repository",
-            validated.base
-        )));
-    }
-    if meta.get_commit(repo, validated.head).await?.is_none() {
-        return Err(WireError::invalid_request(format!(
-            "the patch's head {} isn't a commit in this repository",
-            validated.head
-        )));
-    }
-    if !is_ancestor_in_meta(
-        meta,
-        repo,
-        validated.base,
-        validated.head,
-        MAX_ANCESTRY_WALK,
-    )
-    .await?
-    {
-        return Err(WireError::invalid_request(format!(
-            "a patch is the range {}..{}, and its base isn't an ancestor of its head",
-            validated.base, validated.head
+            "the patch's base {base} isn't a commit in this repository"
         )));
     }
 
-    if validated.source_repo == *repo
-        && let Some(branch) = &validated.source_branch
+    if meta.get_commit(repo, head).await?.is_none() {
+        return Err(WireError::invalid_request(format!(
+            "the patch's head {head} isn't a commit in this repository"
+        )));
+    }
+
+    if !is_ancestor_in_meta(meta, repo, base, head, MAX_ANCESTRY_WALK).await? {
+        return Err(WireError::invalid_request(format!(
+            "a patch is the range {base}..{head}, and its base isn't an ancestor of its head"
+        )));
+    }
+
+    if draft.source_repo == *repo
+        && let Some(branch) = &draft.source_branch
     {
         let refs = meta.list_refs(repo).await?;
         let Some(&tip) = refs.refs.get(&branch.head_ref()) else {
@@ -322,23 +294,23 @@ pub async fn plan_submit_patch(
                 branch.as_str()
             )));
         };
-        if !is_ancestor_in_meta(meta, repo, validated.head, tip, MAX_ANCESTRY_WALK).await? {
+
+        if !is_ancestor_in_meta(meta, repo, head, tip, MAX_ANCESTRY_WALK).await? {
             return Err(WireError::invalid_request(format!(
-                "the patch's head {} isn't on its source branch {}",
-                validated.head,
+                "the patch's head {head} isn't on its source branch {}",
                 branch.as_str()
             )));
         }
     }
 
-    let source = validated.source_branch.map(|branch| PatchSource {
-        repo: validated.source_repo,
+    let source = draft.source_branch.map(|branch| PatchSource {
+        repo: draft.source_repo,
         branch,
     });
     let record = PatchRecord::new(
-        validated.ticket.clone(),
-        validated.base,
-        validated.head,
+        draft.ticket.clone(),
+        base,
+        head,
         source,
         now,
         actor.did.clone(),
@@ -361,8 +333,8 @@ pub async fn plan_submit_patch(
         None => {}
     }
 
-    let keep_refs = patch_keep_refs(repo, address.rkey(), validated.base, validated.head)?;
-    let parent = format!("{TICKET_COLLECTION}/{}", validated.ticket.as_str());
+    let keep_refs = patch_keep_refs(repo, address.rkey(), base, head)?;
+    let parent = format!("{TICKET_COLLECTION}/{}", draft.ticket.as_str());
 
     Ok(
         RecordWritePlan::put(address, body, SwapCondition::MustNotExist)

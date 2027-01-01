@@ -41,6 +41,7 @@ pub const OPS_MAX: usize = 1_000;
 /// Minimum elapsed seconds before an active lease with unchanged TTL is
 /// rewritten on `refreshLease` (matches `knot2`'s 1-hour renewal throttle).
 const LEASE_RENEW_AFTER_SECS: i64 = 3_600;
+
 /// Maximum registered notify endpoints per indexer service.
 const MAX_NOTIFY_ENDPOINTS_PER_INDEXER: usize = 16;
 const MAX_NOTIFY_ENDPOINT_BYTES: usize = 2048;
@@ -140,6 +141,16 @@ pub struct LeaseView {
     pub lease_seconds: u64,
 }
 
+impl LeaseView {
+    fn from_lease(lease: &SpaceLease, now: UnixSeconds) -> Self {
+        Self {
+            indexer: lease.indexer.clone(),
+            expires_at: lease.expires_at.to_rfc3339_utc(),
+            lease_seconds: remaining_lease_seconds(lease.expires_at, now),
+        }
+    }
+}
+
 /// Response payload for `org.tangled.space.refreshLease`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RefreshLeaseOut {
@@ -182,6 +193,7 @@ pub fn parse_spaces_selection(pairs: &[(String, String)]) -> CoreResult<SpacesSe
                 if limit.is_some() {
                     return Err(WireError::invalid_request("duplicate limit parameter"));
                 }
+
                 let parsed: usize = value
                     .parse()
                     .map_err(|_| WireError::invalid_request("limit must be a positive integer"))?;
@@ -190,6 +202,7 @@ pub fn parse_spaces_selection(pairs: &[(String, String)]) -> CoreResult<SpacesSe
                         "limit must be between 1 and {SPACES_MAX}"
                     )));
                 }
+
                 limit = Some(parsed);
             }
             "cursor" => {
@@ -263,6 +276,7 @@ pub async fn prepare_lease_policy_change(
     {
         affected_indexers.insert(indexer);
     }
+
     if collection == INDEXER_BLOCKS_COLLECTION {
         affected_indexers.extend(svc.config.trusted_indexers.iter().cloned());
         match policy::blocked_indexers_for_repo(svc, repo).await {
@@ -275,6 +289,7 @@ pub async fn prepare_lease_policy_change(
                 );
             }
         }
+
         if let RecordWriteKind::Put { body, .. } = write_kind
             && let Ok(new_blocked) = decode_indexer_blocks(body)
         {
@@ -300,6 +315,7 @@ pub async fn build_publish_cleanup_writes(
     let mut writes = Vec::new();
     let allow_col = indexer_allow_collection();
     let mut cursor: Option<String> = None;
+
     loop {
         let page = svc
             .meta
@@ -313,6 +329,7 @@ pub async fn build_publish_cleanup_writes(
                 },
             )
             .await?;
+
         let page_len = page.len();
         let mut next_cursor: Option<String> = None;
         for rec in page {
@@ -320,6 +337,7 @@ pub async fn build_publish_cleanup_writes(
             if let Ok(indexer) = ServiceDid::new(&rkey_str) {
                 affected_indexers.insert(indexer);
             }
+
             writes.push(commit::delete_record_write(
                 allow_col.clone(),
                 rec.rkey,
@@ -327,9 +345,11 @@ pub async fn build_publish_cleanup_writes(
             ));
             next_cursor = Some(rkey_str);
         }
+
         if page_len < 100 {
             break;
         }
+
         match next_cursor {
             Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
             _ => break,
@@ -395,6 +415,7 @@ fn extract_frame_ops(rev: &Tid, frame: &[u8]) -> Option<(Vec<OpEntry>, bool)> {
         .into_iter()
         .filter_map(|op| {
             let (collection, rkey) = op.path.split_once('/')?;
+
             Some(OpEntry {
                 rev: rev.as_str().to_owned(),
                 action: op.action,
@@ -485,6 +506,7 @@ async fn collect_trusted_indexer_spaces(
 
     collect_indexer_space_candidates(svc, caller_service, now, checks, candidates, max_version)
         .await;
+
     Ok(())
 }
 
@@ -517,6 +539,7 @@ async fn collect_untrusted_caller_spaces(
             let Some(rkey) = allow_rkey_ref else {
                 return Ok::<_, WireError>((repo, false, None));
             };
+
             let (blocked_set, allow_rec) =
                 futures::try_join!(policy::blocked_indexers_for_repo(svc, &repo.did), async {
                     svc.meta
@@ -608,6 +631,7 @@ pub async fn list_spaces(
             &mut max_version,
         )
         .await?;
+
         true
     } else {
         collect_untrusted_caller_spaces(
@@ -711,6 +735,7 @@ pub async fn list_repo_ops(
         if page.ops.is_empty() {
             break;
         }
+
         saw_private_frames = true;
 
         let total_frames = page.ops.len();
@@ -725,6 +750,7 @@ pub async fn list_repo_ops(
                 } else {
                     None
                 };
+
                 return Ok(OpsPage {
                     ops,
                     cursor: next_cursor,
@@ -802,6 +828,7 @@ pub async fn refresh_lease(
                     "{target} isn't an indexer this repo allows"
                 )));
             };
+
             vec![entry]
         }
     };
@@ -827,11 +854,7 @@ pub async fn refresh_lease(
             if current.lease_seconds == clamped_ttl
                 && now.get() < prev_renewed_at.saturating_add(LEASE_RENEW_AFTER_SECS)
             {
-                views.push(LeaseView {
-                    indexer: current.indexer.clone(),
-                    expires_at: current.expires_at.to_rfc3339_utc(),
-                    lease_seconds: remaining_lease_seconds(current.expires_at, now),
-                });
+                views.push(LeaseView::from_lease(current, now));
                 continue;
             }
         }
@@ -852,17 +875,14 @@ pub async fn refresh_lease(
                 },
             )
             .await?;
+
         prev_version = persisted.lease_version;
 
         if !was_active {
             newly_granted.push((indexer, persisted.lease_version));
         }
 
-        views.push(LeaseView {
-            indexer: persisted.indexer,
-            expires_at: persisted.expires_at.to_rfc3339_utc(),
-            lease_seconds: remaining_lease_seconds(persisted.expires_at, now),
-        });
+        views.push(LeaseView::from_lease(&persisted, now));
     }
 
     if existing.iter().any(|l| l.expires_at <= now) {
@@ -921,6 +941,7 @@ pub async fn register_notify(
             "notify endpoint must be an https URL (or loopback http) without query, fragment, or credentials",
         ));
     }
+
     let normalized_endpoint = endpoint_url.as_str().trim_end_matches('/').to_owned();
 
     let existing = svc.registry.list_notify_targets(service.as_str()).await?;
@@ -944,6 +965,7 @@ pub async fn register_notify(
 
     let confirm_err = || WireError::invalid_request("the endpoint didn't confirm the notify token");
     let client = svc.xrpc(endpoint_url).map_err(|_| confirm_err())?;
+
     let confirmed = client
         .call::<ConfirmNotify>(
             &ConfirmNotifyInput {
@@ -954,6 +976,7 @@ pub async fn register_notify(
         )
         .await
         .map_err(|_| confirm_err())?;
+
     if confirmed.challenge != challenge {
         return Err(confirm_err());
     }

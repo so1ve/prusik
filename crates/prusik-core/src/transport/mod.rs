@@ -158,19 +158,20 @@ fn strip_body_for_head(resp: &mut CoreResponse) {
 /// Main framework-agnostic HTTP router handling all Tangled 1.0 endpoints,
 /// global CORS headers, `OPTIONS /xrpc/*` preflight, `HEAD` body stripping,
 /// and `Cache-Control: no-store` on authenticated responses.
-pub(crate) async fn handle_http(svc: &KnotService, req: CoreRequest) -> CoreResponse {
+pub async fn handle_http(svc: &KnotService, req: CoreRequest) -> CoreResponse {
     let had_auth = req.has_authorization();
     let is_head = req.method == Method::HEAD;
     let mut resp = route_inner(svc, &req).await;
     if is_head {
         strip_body_for_head(&mut resp);
     }
+
     finalize_response(resp, had_auth)
 }
 
 /// Executes a Git Smart HTTP or Git LFS transfer request on behalf of an
 /// already-authenticated in-process SSH session (`prusik-ssh`).
-pub(crate) async fn handle_ssh_transfer(
+pub async fn handle_ssh_transfer(
     svc: &KnotService,
     actor: Option<&AccountDid>,
     req: CoreRequest,

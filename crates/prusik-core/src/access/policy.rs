@@ -33,19 +33,7 @@ pub fn matches_spindle(spindle: &str, actor: &AccountDid) -> bool {
 }
 
 pub async fn is_account_blocked(svc: &KnotService, actor: &AccountDid) -> CoreResult<bool> {
-    if svc.is_admin(actor) {
-        return Ok(false);
-    }
-
-    Ok(svc.registry.is_blocked(actor).await?)
-}
-
-pub async fn is_account_member(svc: &KnotService, actor: &AccountDid) -> CoreResult<bool> {
-    if svc.is_admin(actor) {
-        return Ok(true);
-    }
-
-    Ok(svc.registry.is_member(actor).await?)
+    Ok(!svc.is_admin(actor) && svc.registry.is_blocked(actor).await?)
 }
 
 pub async fn ensure_not_blocked(svc: &KnotService, actor: &AccountDid) -> CoreResult<()> {
@@ -60,7 +48,7 @@ pub async fn require_can_create_repo(svc: &KnotService, actor: &AccountDid) -> C
     ensure_not_blocked(svc, actor).await?;
     if svc.config.admission == AdmissionPolicy::Closed
         && !svc.is_admin(actor)
-        && !is_account_member(svc, actor).await?
+        && !svc.registry.is_member(actor).await?
     {
         return Err(WireError::forbidden(
             "repository creation is restricted to knot members on this knot",
@@ -80,6 +68,7 @@ pub async fn repo_spindle(svc: &KnotService, repo: &RepoDid) -> CoreResult<Optio
     else {
         return Ok(None);
     };
+
     Ok(decode_manifest_spindle(&rec.body))
 }
 
@@ -90,7 +79,9 @@ pub async fn repo_spindle_did(svc: &KnotService, repo: &RepoDid) -> CoreResult<O
     let Some(raw) = repo_spindle(svc, repo).await? else {
         return Ok(None);
     };
+
     let did_part = raw.split('#').next().unwrap_or(raw.as_str());
+
     Ok(ServiceDid::new(did_part).ok())
 }
 
@@ -114,12 +105,14 @@ pub async fn resolve_spindle_endpoint(svc: &KnotService, spindle: &ServiceDid) -
             return None;
         }
     };
+
     if identity.spindle_endpoint.is_none() {
         tracing::warn!(
             spindle = %spindle,
             "spindle DID document does not publish a #tangled_spindle service endpoint"
         );
     }
+
     identity.spindle_endpoint
 }
 
@@ -136,6 +129,7 @@ pub async fn blocked_indexers_for_repo(
     else {
         return Ok(BTreeSet::new());
     };
+
     let blocked = decode_indexer_blocks(&rec.body).unwrap_or_default();
 
     Ok(blocked.into_iter().collect())
@@ -171,6 +165,7 @@ pub async fn require_indexer_listening(svc: &KnotService, indexer: &ServiceDid) 
         .refresh(svc.http.as_ref(), &account_did)
         .await
         .map_err(map_err)?;
+
     if refreshed.indexer_endpoint.is_some() {
         Ok(())
     } else {
@@ -202,12 +197,14 @@ pub async fn allowed_indexers_for_repo(
             .await
             .map_err(WireError::from)
     })?;
+
     let mut map: BTreeMap<ServiceDid, u64> = BTreeMap::new();
     for did in &svc.config.trusted_indexers {
         if !blocked.contains(did) {
             map.insert(did.clone(), DEFAULT_LEASE_TTL_SECS);
         }
     }
+
     for rec in records {
         let Ok(did) = ServiceDid::new(rec.rkey.as_str()) else {
             continue;
@@ -215,6 +212,7 @@ pub async fn allowed_indexers_for_repo(
         if blocked.contains(&did) {
             continue;
         }
+
         let ttl = decode_indexer_allow(&rec.body)
             .and_then(|allow| allow.ttl)
             .map(|secs| secs.clamp(MIN_INDEXER_TTL_SECS, MAX_INDEXER_TTL_SECS))
@@ -244,8 +242,10 @@ pub fn indexer_allow_permits_method(
                 None => !items.is_empty(),
             };
         }
+
         return svc.config.trusted_indexers.contains(service);
     }
+
     svc.config.trusted_indexers.contains(service)
 }
 
@@ -274,6 +274,7 @@ pub async fn is_indexer_allowed_on_repo_for_method(
             None => Ok(None),
         }
     })?;
+
     if blocked.contains(service) {
         return Ok(false);
     }
@@ -293,10 +294,13 @@ pub async fn is_listed_indexer(svc: &KnotService, service: &ServiceDid) -> CoreR
     if svc.config.trusted_indexers.contains(service) {
         return Ok(true);
     }
+
     let Ok(rkey) = RecordRkey::new(service.as_str()) else {
         return Ok(false);
     };
+
     let allow_col = indexer_allow_collection();
+
     for repo in svc.list_all_hosted_repos().await? {
         if repo.visibility == Visibility::Private
             && !blocked_indexers_for_repo(svc, &repo.did)
@@ -357,6 +361,7 @@ pub async fn advance_lease_version_best_effort(
 /// `StaleListing` regressions.
 pub async fn current_lease_version(svc: &KnotService, observed_max: u64) -> CoreResult<u64> {
     let initial_floor = observed_max.max(svc.clock.now_unix_micros()).max(1);
+
     Ok(svc
         .registry
         .current_lease_version(observed_max, initial_floor)
@@ -414,19 +419,24 @@ async fn evaluate_member_read_access(
     if repo.visibility == Visibility::Public {
         return Ok(MemberReadAccess::Allowed);
     }
+
     let Some(actor) = actor else {
         return Ok(MemberReadAccess::Denied);
     };
     if svc.is_admin(actor) {
         return Ok(MemberReadAccess::Allowed);
     }
+
     if is_account_blocked(svc, actor).await? {
         return Ok(MemberReadAccess::Denied);
     }
+
     if actor == &repo.owner {
         return Ok(MemberReadAccess::Allowed);
     }
+
     let standing = svc.meta.social_standing(&repo.did, actor).await?;
+
     if !standing.blocked && standing.role.can_push() {
         Ok(MemberReadAccess::Allowed)
     } else {
@@ -463,6 +473,7 @@ async fn can_read_repo_inner(
     let Some(actor) = actor else {
         return Ok(false);
     };
+
     let service = ServiceDid::from(actor);
 
     let (spindle, indexer_allowed, active_lease) = futures::try_join!(
@@ -545,9 +556,11 @@ pub async fn can_push_repo(
     if is_account_blocked(svc, actor).await? {
         return Ok(false);
     }
+
     if actor == &repo.owner {
         return Ok(true);
     }
+
     let standing = svc.meta.social_standing(&repo.did, actor).await?;
 
     Ok(!standing.blocked && standing.role.can_push())
@@ -569,6 +582,7 @@ pub async fn resolve_member_write_standing(
         if matches!(standing.role, RepoRole::Stranger | RepoRole::Member) {
             standing.role = RepoRole::KnotAdmin;
         }
+
         return Ok(standing);
     }
 

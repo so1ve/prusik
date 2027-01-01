@@ -156,11 +156,13 @@ pub async fn list_repos(
             next_cursor = cursor;
             break;
         }
+
         let page = svc
             .registry
             .list_repos(cursor.as_deref(), remaining as u32)
             .await?;
         let page_empty = page.repos.is_empty();
+
         for repo in page.repos {
             if repo.visibility != Visibility::Public {
                 continue;
@@ -168,6 +170,7 @@ pub async fn list_repos(
             let Some(head) = svc.meta.head(&repo.did).await? else {
                 continue;
             };
+
             repos.push(SyncRepoEntry {
                 did: repo.did,
                 head: head.head.cid.to_string(),
@@ -175,10 +178,12 @@ pub async fn list_repos(
                 active: true,
             });
         }
+
         next_cursor = page.next_cursor;
         if next_cursor.is_none() || page_empty || next_cursor == cursor {
             break;
         }
+
         cursor = next_cursor.clone();
     }
 
@@ -199,6 +204,7 @@ pub async fn get_latest_commit(
         .head(&repo.did)
         .await?
         .ok_or_else(|| masked_not_found(NotFoundStyle::AtprotoRepo400))?;
+
     Ok(LatestCommitOut {
         cid: head.head.cid.to_string(),
         rev: head.head.rev.as_str().to_owned(),
@@ -234,6 +240,7 @@ pub async fn repo_status_active<'a>(
     repo: &'a HostedRepo,
 ) -> CoreResult<RepoStatusOut<'a>> {
     let head = svc.meta.head(&repo.did).await?;
+
     Ok(RepoStatusOut {
         did: repo.did.as_str(),
         active: true,
@@ -289,6 +296,7 @@ pub async fn get_blocks_car(svc: &KnotService, repo: &RepoDid, cids: &[Cid]) -> 
         );
         all_blocks.insert(rec.cid.cid(), rec.body);
     }
+
     if let Ok(tree) = build_mst(&mst_map) {
         for (c, bytes) in tree.nodes {
             all_blocks.insert(c, Bytes::from(bytes));
@@ -310,14 +318,13 @@ pub async fn get_blocks_car(svc: &KnotService, repo: &RepoDid, cids: &[Cid]) -> 
         }
     }
 
-    let mut selected: Vec<(Cid, Bytes)> = Vec::new();
-    for &cid in cids {
-        if let Some(bytes) = all_blocks.get(&cid) {
-            selected.push((cid, bytes.clone()));
-        }
-    }
     let root_cid = head.head.cid.cid();
-    let bytes = car(root_cid, selected.iter().map(|(c, b)| (c, b.as_ref())))?;
+    let bytes = car(
+        root_cid,
+        cids.iter()
+            .filter_map(|cid| all_blocks.get(cid).map(|b| (cid, b.as_ref()))),
+    )?;
+
     Ok(Bytes::from(bytes))
 }
 
@@ -333,6 +340,7 @@ pub async fn list_blobs(
     let cursor = cursor.filter(|s| !s.is_empty());
     let page = svc.meta.list_blobs(repo, since, cursor, limit).await?;
     let cids = page.cids.into_iter().map(|c| c.to_string()).collect();
+
     Ok(ListBlobsOut {
         cids,
         cursor: page.next_cursor,
@@ -363,6 +371,7 @@ pub async fn resolve_blob_download(
     } else {
         Bytes::new()
     };
+
     let mime_type = sniff_mime(&prefix).unwrap_or(OCTET_STREAM);
     let etag = format!("\"{}\"", cid.digest().to_hex());
 
@@ -435,6 +444,7 @@ pub async fn list_records(
 
     let mut records = Vec::with_capacity(rows.len());
     let mut last_rkey: Option<String> = None;
+
     for row in rows {
         let ipld = decode_cbor(&row.body)?;
         let value = ipld_to_json(&ipld);
@@ -457,17 +467,12 @@ pub async fn list_records(
 /// Describes the knot itself as an ATProto repository subject
 /// (`com.atproto.repo.describeRepo`).
 pub fn describe_knot_repo(svc: &KnotService) -> DescribeRepoOut<'_> {
-    let did_doc = did_document(
-        svc.knot_id.as_str(),
-        &svc.signer.public_key_compressed(),
-        &svc.config.service_url,
-    );
     DescribeRepoOut {
         did: svc.knot_id.as_str(),
         handle: svc.config.hostname.as_str(),
         handle_is_correct: false,
         collections: Vec::new(),
-        did_doc,
+        did_doc: crate::domain::identity::did_doc(svc),
     }
 }
 
@@ -488,6 +493,7 @@ pub async fn describe_hosted_repo<'a>(
         &svc.signer.public_key_compressed(),
         &svc.config.service_url,
     );
+
     Ok(DescribeRepoOut {
         did: repo.did.as_str(),
         handle: "handle.invalid",

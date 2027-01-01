@@ -61,11 +61,6 @@ pub const fn is_collaborator_or_owner(standing: &SocialStanding) -> bool {
 }
 
 impl Opening {
-    /// Maps a Tangled 1.0 collection NSID to its [`Opening`] authority model.
-    pub fn for_collection(collection: &str) -> Option<Self> {
-        SocialCollection::parse(collection).and_then(SocialCollection::opening)
-    }
-
     pub const fn admits_open(self, standing: &SocialStanding) -> bool {
         match self {
             Self::Contribution | Self::Reaction => contributes(standing),
@@ -77,6 +72,7 @@ impl Opening {
 
     pub const fn admits_edit(self, standing: &SocialStanding, is_author: bool) -> bool {
         let own = is_author && !standing.blocked;
+
         match self {
             Self::Contribution => (own && contributes(standing)) || moderates(standing),
             Self::Ownership | Self::IndexerAllow => is_owner(standing),
@@ -87,6 +83,7 @@ impl Opening {
 
     pub const fn admits_erase(self, standing: &SocialStanding, is_author: bool) -> bool {
         let own = is_author && !standing.blocked;
+
         match self {
             Self::Contribution => moderates(standing),
             Self::Reaction | Self::Triage => own || moderates(standing),
@@ -123,7 +120,7 @@ pub fn authorize(
     authorize_collection(standing, collection, action, is_author)
 }
 
-pub(crate) fn authorize_collection(
+pub fn authorize_collection(
     standing: &SocialStanding,
     collection: SocialCollection,
     action: SocialAction,
@@ -204,14 +201,14 @@ fn denial_error(
     }
 }
 
-pub(crate) fn collection_noun(collection: &str) -> &'static str {
+pub fn collection_noun(collection: &str) -> &'static str {
     SocialCollection::parse(collection)
         .map(SocialCollection::noun)
         .unwrap_or("record")
 }
 
 /// Rejects any non-null `swapCommit` field with `400 InvalidRequest`.
-pub(crate) fn reject_swap_commit(swap_commit: Option<&Value>) -> SocialResult<()> {
+pub fn reject_swap_commit(swap_commit: Option<&Value>) -> SocialResult<()> {
     if swap_commit.is_some_and(|v| !v.is_null()) {
         return Err(WireError::invalid_request(
             "this knot compares the record version in swapRecord and never the commit in swapCommit",
@@ -222,7 +219,7 @@ pub(crate) fn reject_swap_commit(swap_commit: Option<&Value>) -> SocialResult<()
 }
 
 /// Parses a required `swapRecord` field as a canonical DAG-CBOR [`RecordCid`].
-pub(crate) fn require_swap_record(swap_record: Option<&Value>) -> SocialResult<RecordCid> {
+pub fn require_swap_record(swap_record: Option<&Value>) -> SocialResult<RecordCid> {
     swap_record
         .and_then(Value::as_str)
         .and_then(RecordCid::parse)
@@ -233,25 +230,16 @@ pub(crate) fn require_swap_record(swap_record: Option<&Value>) -> SocialResult<R
 
 /// Parses an optional `swapRecord` field (returns `Ok(None)` if absent or
 /// `null`).
-pub(crate) fn optional_swap_record(swap_record: Option<&Value>) -> SocialResult<Option<RecordCid>> {
+pub fn optional_swap_record(swap_record: Option<&Value>) -> SocialResult<Option<RecordCid>> {
     match swap_record {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => RecordCid::parse(s).map(Some).ok_or_else(|| {
-            WireError::invalid_request("swapRecord must be the dag-cbor CID of a record version")
-        }),
-        Some(_) => Err(WireError::invalid_request(
-            "swapRecord must be the dag-cbor CID of a record version",
-        )),
+        other => require_swap_record(other).map(Some),
     }
 }
 
 /// Enforces `swapRecord == current_cid`, returning `409 InvalidSwap` carrying
 /// `{uri, cid}`.
-pub(crate) fn verify_swap_cid(
-    uri: &str,
-    expected: RecordCid,
-    current: RecordCid,
-) -> SocialResult<()> {
+pub fn verify_swap_cid(uri: &str, expected: RecordCid, current: RecordCid) -> SocialResult<()> {
     if expected != current {
         return Err(WireError::invalid_swap(
             uri,

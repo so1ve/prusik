@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
-use prusik_git::{RemoteDiscovery, discover_remote_refs, ingest_pack, pack_object_key};
+use prusik_git::{RemoteDiscovery, discover_remote_refs, pack_object_key};
 use prusik_ports::{
     HostedRepo, ImportState, LocalForkRequest, PackIndex, PackMeta, PackState, PreparedPackSummary,
     PushPack, RefSnapshot, RefUpdate, ReflogContext, ReflogSource, RemoteSyncAuth,
@@ -62,6 +62,7 @@ pub fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAut
             "external source must be an https URL",
         ));
     }
+
     if uri.query().is_some() || uri.fragment().is_some() {
         return Err(WireError::invalid_request(
             "external source URL cannot contain query parameters or fragments",
@@ -77,11 +78,13 @@ pub fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAut
         .decode_utf8()
         .map_err(|_| WireError::invalid_request("external source username is not valid UTF-8"))?
         .into_owned();
+
     if username.contains(':') {
         return Err(WireError::invalid_request(
             "external source Basic auth username cannot contain ':'",
         ));
     }
+
     let password = match uri.password() {
         Some(raw) => percent_decode_str(raw)
             .decode_utf8()
@@ -89,6 +92,7 @@ pub fn extract_external_credentials(uri: &Url) -> CoreResult<(Url, RemoteSyncAut
             .into_owned(),
         None => String::new(),
     };
+
     let _ = clean.set_username("");
     let _ = clean.set_password(None);
 
@@ -103,6 +107,7 @@ fn imported_l1_pack_meta(
     inline_bytes: Option<Bytes>,
 ) -> PackMeta {
     let clean = inline_bytes.is_none() && byte_size > 0;
+
     PackMeta {
         pack_id,
         level: 1,
@@ -133,12 +138,14 @@ pub async fn validate_and_prepare_source(
                         "repository not found on this knot",
                     ));
                 }
+
                 let is_private_source = local.visibility == Visibility::Private;
                 if is_private_source && destination != Visibility::Private {
                     return Err(WireError::invalid_request(
                         "a fork of a private repository has to be private",
                     ));
                 }
+
                 let stored_source = (!is_private_source).then(|| source.clone());
 
                 Ok((
@@ -153,6 +160,7 @@ pub async fn validate_and_prepare_source(
                     .identities
                     .resolve(svc.http.as_ref(), &AccountDid::from(did))
                     .await?;
+
                 let base_endpoint = identity
                     .knot_endpoint
                     .as_ref()
@@ -164,6 +172,7 @@ pub async fn validate_and_prepare_source(
                     })?
                     .as_str()
                     .trim_end_matches('/');
+
                 let url =
                     Url::parse(&format!("{base_endpoint}/{}", did.as_str())).map_err(|_| {
                         WireError::invalid_request(
@@ -189,6 +198,7 @@ pub async fn validate_and_prepare_source(
                     "importing from an authenticated source requires a private repository",
                 ));
             }
+
             let stored_source = (!is_authenticated).then(|| ManifestSource::External {
                 uri: clean_url.clone(),
             });
@@ -228,6 +238,7 @@ pub async fn resolve_source_object_format(
                 *prefetched = Some(disc);
                 return fmt;
             }
+
             svc.config.default_object_format
         }
     }
@@ -240,12 +251,12 @@ pub async fn execute_prepared_source(
     dest_repo: &HostedRepo,
     prepared: PreparedSource,
 ) -> CoreResult<()> {
-    match prepared {
+    let (source_url, is_local_fork, is_private_source) = match &prepared {
         PreparedSource::LocalFork {
             source_repo,
             is_private_source,
         } => {
-            let source_url = if is_private_source {
+            let url = if *is_private_source {
                 format!("{PRIVATE_FORK_SOURCE_PREFIX}{}", source_repo.did)
             } else {
                 format!(
@@ -254,104 +265,83 @@ pub async fn execute_prepared_source(
                     source_repo.did
                 )
             };
-            set_import_state(
-                svc,
-                &dest_repo.did,
-                &source_url,
-                ImportStatusKind::Fetching,
-                None,
-            )
-            .await?;
 
-            match copy_local_repo_data(svc, &source_repo, dest_repo).await {
-                Ok(()) => {
-                    set_import_state(
-                        svc,
-                        &dest_repo.did,
-                        &source_url,
-                        ImportStatusKind::Present,
-                        None,
-                    )
-                    .await?;
-                    svc.sync_repo_storage_bytes(&dest_repo.did).await;
-                    Ok(())
-                }
-                Err(err) => {
-                    let reason = if is_private_source {
-                        GENERIC_IMPORT_REASON.to_owned()
-                    } else {
-                        err.to_string()
-                    };
-                    if let Err(state_err) = set_import_state(
-                        svc,
-                        &dest_repo.did,
-                        &source_url,
-                        ImportStatusKind::Failed,
-                        Some(reason),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            repo = %dest_repo.did,
-                            error = %state_err,
-                            "failed to record local fork failure state"
-                        );
-                    }
-                    if is_private_source {
-                        Err(WireError::repo_not_found(
-                            "repository not found on this knot",
-                        ))
-                    } else {
-                        Err(err)
-                    }
-                }
-            }
+            (url, true, *is_private_source)
+        }
+        PreparedSource::RemoteGit { clean_url, .. } => {
+            (clean_url.as_str().to_owned(), false, false)
+        }
+    };
+
+    set_import_state(
+        svc,
+        &dest_repo.did,
+        &source_url,
+        ImportStatusKind::Fetching,
+        None,
+    )
+    .await?;
+
+    let res = match prepared {
+        PreparedSource::LocalFork { source_repo, .. } => {
+            copy_local_repo_data(svc, &source_repo, dest_repo).await
         }
         PreparedSource::RemoteGit {
             clean_url,
             auth,
             prefetched,
-        } => {
-            let source_url = clean_url.as_str().to_owned();
+        } => fetch_and_apply_remote(svc, dest_repo, &clean_url, &auth, prefetched).await,
+    };
+
+    match res {
+        Ok(()) => {
             set_import_state(
                 svc,
                 &dest_repo.did,
                 &source_url,
-                ImportStatusKind::Fetching,
+                ImportStatusKind::Present,
                 None,
             )
             .await?;
+            svc.sync_repo_storage_bytes(&dest_repo.did).await;
+            Ok(())
+        }
+        Err(err) if is_local_fork => {
+            let reason = if is_private_source {
+                GENERIC_IMPORT_REASON.to_owned()
+            } else {
+                err.to_string()
+            };
 
-            let res = fetch_and_apply_remote(svc, dest_repo, &clean_url, &auth, prefetched).await;
-            match res {
-                Ok(()) => {
-                    set_import_state(
-                        svc,
-                        &dest_repo.did,
-                        &source_url,
-                        ImportStatusKind::Present,
-                        None,
-                    )
-                    .await?;
-                    svc.sync_repo_storage_bytes(&dest_repo.did).await;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        repo = %dest_repo.did,
-                        source_url = %source_url,
-                        error = %err,
-                        "remote repository import failed"
-                    );
-                    set_import_state(
-                        svc,
-                        &dest_repo.did,
-                        &source_url,
-                        ImportStatusKind::Failed,
-                        Some(err.to_string()),
-                    )
-                    .await?;
-                }
+            if let Err(state_err) = set_import_state(
+                svc,
+                &dest_repo.did,
+                &source_url,
+                ImportStatusKind::Failed,
+                Some(reason),
+            )
+            .await
+            {
+                tracing::warn!(repo = %dest_repo.did, error = %state_err, "failed to record local fork failure state");
             }
+
+            Err(if is_private_source {
+                WireError::repo_not_found("repository not found on this knot")
+            } else {
+                err
+            })
+        }
+        Err(err) => {
+            tracing::warn!(repo = %dest_repo.did, source_url = %source_url, error = %err, "remote repository import failed");
+            set_import_state(
+                svc,
+                &dest_repo.did,
+                &source_url,
+                ImportStatusKind::Failed,
+                Some(err.to_string()),
+            )
+            .await?;
+
             Ok(())
         }
     }
@@ -375,6 +365,7 @@ pub async fn get_import_status(
 
     let reason = job.message.map(|raw_reason| {
         let is_private_fork = job.source_url.starts_with(PRIVATE_FORK_SOURCE_PREFIX);
+
         if trusted && !is_private_fork {
             raw_reason
         } else {
@@ -406,6 +397,7 @@ async fn set_import_state(
             },
         )
         .await?;
+
     Ok(())
 }
 
@@ -428,6 +420,7 @@ async fn copy_local_repo_data(
             .await;
         compute::delete_staged_objects_best_effort(svc, &source.did, &[snapshot_key]).await;
         let summary = offload_res?;
+
         return apply_offloaded_sync_summary(svc, dest, summary).await;
     }
 
@@ -457,6 +450,7 @@ async fn apply_offloaded_sync_summary(
         .pack
         .as_ref()
         .map(|p| pack_object_key(&dest.did, &p.pack_id));
+
     let index_key = match &summary.pack {
         Some(PreparedPackSummary {
             index: PackIndex::Staged { index_key },
@@ -472,9 +466,11 @@ async fn apply_offloaded_sync_summary(
                 summary.object_format, dest.object_format
             )));
         }
+
         if let Some(pack) = &summary.pack {
             svc.enforce_storage_quota(dest, pack.byte_size).await?;
         }
+
         let public_refs: BTreeMap<RefName, Oid> = summary
             .refs
             .into_iter()
@@ -484,6 +480,7 @@ async fn apply_offloaded_sync_summary(
             meta: imported_l1_pack_meta(svc, p.pack_id, p.byte_size, p.object_count, None),
             index: p.index,
         });
+
         commit_imported_state(
             svc,
             dest,
@@ -504,6 +501,7 @@ async fn apply_offloaded_sync_summary(
     {
         cleanup_keys.push(key);
     }
+
     compute::delete_staged_objects_best_effort(svc, &dest.did, &cleanup_keys).await;
 
     res
@@ -543,6 +541,7 @@ async fn fetch_and_apply_remote(
         if fetched.default_branch.is_some() || !fetched.refs.is_empty() {
             commit_imported_state(svc, dest, None, fetched.refs, fetched.default_branch).await?;
         }
+
         return Ok(());
     };
 
@@ -571,46 +570,23 @@ async fn install_imported_pack_and_refs(
             dest.object_format
         )));
     }
-    svc.enforce_storage_quota(dest, pack_bytes.len() as u64)
-        .await?;
 
     let required_targets: Vec<Oid> = public_refs.values().copied().collect();
-    let pack_id = svc.next_tid().to_string();
-    let ingested = ingest_pack(
-        pack_bytes,
-        &pack_id,
-        object_format,
-        svc.config.pack_limits,
-        None,
-        &required_targets,
-    )
-    .await?;
-
-    let byte_size = ingested.pack_bytes.len() as u64;
-    let (inline_bytes, remote_pack_key) = compute::store_pack_inline_or_remote(
-        svc.objects.as_ref(),
-        &dest.did,
-        &pack_id,
-        ingested.pack_bytes,
-    )
-    .await?;
-    let pack_meta =
-        imported_l1_pack_meta(svc, pack_id, byte_size, ingested.object_count, inline_bytes);
-
-    let res = commit_imported_state(
+    let (pack, remote_pack_key) = compute::ingest_and_store_pack(
         svc,
         dest,
-        Some(PushPack {
-            meta: pack_meta,
-            index: PackIndex::Inline {
-                objects: ingested.objects,
-                commits: ingested.commits,
-            },
-        }),
-        public_refs,
-        default_branch,
+        pack_bytes,
+        compute::PackIngestSpec {
+            object_format,
+            level: 1,
+            clean_if_remote: true,
+            reader: None,
+            required_targets: &required_targets,
+        },
     )
-    .await;
+    .await?;
+
+    let res = commit_imported_state(svc, dest, Some(pack), public_refs, default_branch).await;
     if res.is_err()
         && let Some(key) = remote_pack_key
     {
@@ -630,6 +606,7 @@ async fn commit_imported_state(
     let current = svc.meta.list_refs(&dest.did).await?;
     let mut ref_updates = Vec::with_capacity(public_refs.len());
     let mut next_refs = current.refs.clone();
+
     for (name, new_oid) in public_refs {
         match current.refs.get(&name).copied() {
             None => {
@@ -682,5 +659,6 @@ async fn commit_imported_state(
         };
         svc.registry.update_repo(&dest.did, patch).await?;
     }
+
     Ok(())
 }

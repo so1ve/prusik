@@ -28,38 +28,11 @@ pub const MAX_REACTION_BYTES: usize = 64;
 pub const MAX_LABEL_GRAPHEMES: usize = 64;
 pub const MAX_LABEL_BYTES: usize = 640;
 
-/// Serializes a CBOR/JSON map with a constant `"$type"` tag and required or
-/// optional (`?`) fields directly through [`serde::Serializer::serialize_map`].
-///
-/// Unlike `#[serde(flatten)]`, entries serialize directly without intermediate
-/// content buffering, preserving native DAG-CBOR tag-42 CID links on
-/// [`prusik_types::BlobCid`] and [`ClaimedBlob`].
-macro_rules! serialize_tagged_map {
-    ($serializer:expr, $type_tag:expr, $( $entry:tt ),* $(,)?) => {{
-        let mut map = serde::Serializer::serialize_map($serializer, None)?;
-        serde::ser::SerializeMap::serialize_entry(&mut map, "$type", $type_tag)?;
-        $(
-            $crate::social::records::common::serialize_tagged_map!(@entry map, $entry);
-        )*
-        serde::ser::SerializeMap::end(map)
-    }};
-    (@entry $map:ident, ($key:expr => ? $val:expr)) => {
-        if let Some(value) = &$val {
-            serde::ser::SerializeMap::serialize_entry(&mut $map, $key, value)?;
-        }
-    };
-    (@entry $map:ident, ($key:expr => $val:expr)) => {
-        serde::ser::SerializeMap::serialize_entry(&mut $map, $key, &$val)?;
-    };
-}
-
-pub(crate) use serialize_tagged_map;
-
-pub(super) fn graphemes(text: &str) -> usize {
+pub fn graphemes(text: &str) -> usize {
     text.graphemes(true).count()
 }
 
-pub(super) fn kind_matches(declared: Option<&str>, expected: &str) -> SocialResult<()> {
+pub fn kind_matches(declared: Option<&str>, expected: &str) -> SocialResult<()> {
     match declared {
         Some(declared) if declared != expected => Err(WireError::invalid_request(format!(
             "the record's $type is {declared}, and this collection is {expected}"
@@ -68,7 +41,7 @@ pub(super) fn kind_matches(declared: Option<&str>, expected: &str) -> SocialResu
     }
 }
 
-pub(super) fn on_this_repo(repo: &RepoDid, named: &RepoDid, what: &str) -> SocialResult<()> {
+pub fn on_this_repo(repo: &RepoDid, named: &RepoDid, what: &str) -> SocialResult<()> {
     if repo == named {
         Ok(())
     } else {
@@ -80,22 +53,19 @@ pub(super) fn on_this_repo(repo: &RepoDid, named: &RepoDid, what: &str) -> Socia
     }
 }
 
-pub(super) fn decode_record<T: DeserializeOwned>(
-    value: Value,
-    collection: &str,
-) -> SocialResult<T> {
+pub fn decode_record<T: DeserializeOwned>(value: Value, collection: &str) -> SocialResult<T> {
     serde_json::from_value(value).map_err(|err| {
         WireError::invalid_request(format!("Record for {collection} is unusable: {err}"))
     })
 }
 
-pub(crate) fn encode_cbor<T: Serialize>(value: &T) -> SocialResult<RecordBody> {
+pub fn encode_cbor<T: Serialize>(value: &T) -> SocialResult<RecordBody> {
     RecordBody::from_cbor(value).map_err(|err| WireError::invalid_request(err.to_string()))
 }
 
 /// Parses a DID-keyed social record `rkey` (shared by collaborator grants and
 /// private-space indexer allow entries).
-pub(super) fn parse_did_rkey<D>(
+pub fn parse_did_rkey<D>(
     collection: RecordCollection,
     rkey: Option<&str>,
     record_label: &str,
@@ -149,6 +119,7 @@ impl StrongCidIn {
         let raw = match self {
             Self::Bare(s) | Self::Linked { link: s } => s,
         };
+
         RecordCid::parse(&raw).ok_or_else(|| {
             WireError::invalid_request(format!(
                 "a record CID is dag-cbor sha2-256, and {what}'s strongRef cid isn't"
@@ -159,7 +130,7 @@ impl StrongCidIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StrongRefIn {
+pub struct StrongRefIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     uri: AtUri,
@@ -167,7 +138,7 @@ pub(crate) struct StrongRefIn {
 }
 
 impl StrongRefIn {
-    pub(crate) fn into_stored(self) -> SocialResult<StrongRef> {
+    pub fn into_stored(self) -> SocialResult<StrongRef> {
         let (_, address) = RecordAddress::parse_at_uri(&self.uri)
             .map_err(|err| WireError::internal(format!("stored strongRef URI invalid: {err}")))?;
         let cid = self
@@ -188,7 +159,7 @@ pub struct StrongRef {
 }
 
 impl StrongRef {
-    pub(super) fn parse_in(
+    pub fn parse_in(
         raw: StrongRefIn,
         repo: &RepoDid,
         what: &str,
@@ -201,28 +172,32 @@ impl StrongRef {
                 "the {what}'s strongRef `$type` is {kind}, expected {STRONG_REF_TYPE}"
             )));
         }
+
         let (target_repo, address) = RecordAddress::parse_at_uri(&raw.uri).map_err(|err| {
             WireError::invalid_request(format!("the {what}'s uri isn't a valid record URI: {err}"))
         })?;
         on_this_repo(repo, &target_repo, what)?;
+
         if !allowed_collections.is_empty() && !allowed_collections.contains(address.collection()) {
             let expected = allowed_collections
                 .iter()
                 .map(RecordCollection::as_str)
                 .collect::<Vec<_>>()
                 .join(" or ");
+
             return Err(WireError::invalid_request(format!(
                 "the {what}'s collection is {}, expected {expected}",
                 address.collection()
             )));
         }
+
         let cid = raw.cid.into_cid(what)?;
 
         Ok(Self { address, cid })
     }
 }
 
-pub(super) struct TaggedStrongRef<'a>(pub(super) &'a StrongRef, pub(super) &'a RepoDid);
+pub struct TaggedStrongRef<'a>(pub &'a StrongRef, pub &'a RepoDid);
 
 impl Serialize for TaggedStrongRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -257,7 +232,7 @@ impl OidInput {
     }
 }
 
-pub(crate) struct TaggedOid(pub(crate) Oid);
+pub struct TaggedOid(pub Oid);
 
 impl Serialize for TaggedOid {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -281,6 +256,7 @@ impl<'de> Deserialize<'de> for MentionRef {
             uri: AtUri,
             cid: String,
         }
+
         let raw = Raw::deserialize(deserializer)?;
         let cid = RecordCid::parse(&raw.cid).ok_or_else(|| {
             serde::de::Error::custom("mention record CID must be dag-cbor sha2-256")
@@ -319,7 +295,7 @@ fn deserialize_mention_label<'de, D: Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct MarkupIn {
+pub struct MarkupIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     text: String,
@@ -347,8 +323,9 @@ impl MarkdownMarkup {
             .collect()
     }
 
-    pub(super) fn parse(raw: MarkupIn, whose: &str, require_non_empty: bool) -> SocialResult<Self> {
+    pub fn parse(raw: MarkupIn, whose: &str, require_non_empty: bool) -> SocialResult<Self> {
         kind_matches(raw.kind.as_deref(), MARKDOWN_TYPE)?;
+
         if require_non_empty
             && raw.text.trim().is_empty()
             && raw.blobs.as_ref().is_none_or(Vec::is_empty)
@@ -357,7 +334,9 @@ impl MarkdownMarkup {
                 "{whose} text is unusable: empty, with no attachments"
             )));
         }
+
         validate_markdown_text(&raw.text, whose)?;
+
         if let Some(mentions) = &raw.mentions
             && mentions.len() > MAX_MENTIONS
         {
@@ -366,6 +345,7 @@ impl MarkdownMarkup {
                 mentions.len()
             )));
         }
+
         let blobs = raw.blobs.filter(|b| !b.is_empty());
         let mentions = raw.mentions.filter(|m| !m.is_empty());
 
@@ -389,13 +369,14 @@ impl Serialize for MarkdownMarkup {
     }
 }
 
-pub(super) fn validate_markdown_text(text: &str, whose: &str) -> SocialResult<()> {
+pub fn validate_markdown_text(text: &str, whose: &str) -> SocialResult<()> {
     if text.len() > MAX_BODY_BYTES {
         return Err(WireError::invalid_request(format!(
             "{whose} text is unusable: body of {} bytes is over the {MAX_BODY_BYTES} byte limit",
             text.len()
         )));
     }
+
     let count = graphemes(text);
     if count > MAX_BODY_GRAPHEMES {
         return Err(WireError::invalid_request(format!(

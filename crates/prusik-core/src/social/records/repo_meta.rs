@@ -5,7 +5,7 @@ use prusik_types::{
     AccountDid, Oid, RecordAddress, RecordBody, RecordRkey, UnixSeconds, WireError,
 };
 use serde::de::IgnoredAny;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::super::blobs::{ClaimedBlob, MAX_ARTIFACT_BYTES, validate_blob_mime};
@@ -14,8 +14,8 @@ use super::super::{
     collaborator_collection,
 };
 use super::common::{
-    MAX_LABEL_BYTES, MAX_LABEL_GRAPHEMES, OidInput, TaggedOid, decode_record, encode_cbor,
-    graphemes, kind_matches, parse_did_rkey, serialize_tagged_map,
+    MAX_LABEL_BYTES, MAX_LABEL_GRAPHEMES, OidInput, TaggedOid, decode_record, graphemes,
+    kind_matches, parse_did_rkey,
 };
 
 // org.tangled.graph.collaborator
@@ -43,10 +43,6 @@ impl CollaboratorRecord {
         }
     }
 
-    pub fn body(&self) -> SocialResult<RecordBody> {
-        encode_cbor(self)
-    }
-
     /// Validates a collaborator `createRecord` input, rejecting self-grant and
     /// invalid DID rkeys.
     pub fn validate_create(
@@ -63,13 +59,10 @@ impl CollaboratorRecord {
                 "the repository owner already has access, so a collaborator grant cannot target the owner",
             ));
         }
-        let body = Self::new(created_at).body()?;
 
-        Ok((address, subject, body))
+        Ok((address, subject, Self::new(created_at).body()?))
     }
 
-    /// Parses and validates a collaborator subject `rkey` (must be a valid
-    /// [`prusik_types::DidRkey`] fitting MST).
     pub fn parse_subject_rkey(rkey: Option<&str>) -> SocialResult<(RecordAddress, AccountDid)> {
         parse_did_rkey(
             collaborator_collection(),
@@ -96,21 +89,23 @@ impl Serialize for CollaboratorRecord {
 /// Validated label display name (`1..=64` graphemes, `<= 640` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct LabelName(String);
+struct LabelName(String);
 
 impl LabelName {
-    pub fn new(value: impl Into<String>) -> SocialResult<Self> {
+    fn new(value: impl Into<String>) -> SocialResult<Self> {
         let value = value.into();
         let count = graphemes(&value);
         if count == 0 {
             return Err(WireError::invalid_request("Label name is empty"));
         }
+
         if value.len() > MAX_LABEL_BYTES {
             return Err(WireError::invalid_request(format!(
                 "Label name of {} bytes is over the {MAX_LABEL_BYTES} byte limit",
                 value.len()
             )));
         }
+
         if count > MAX_LABEL_GRAPHEMES {
             return Err(WireError::invalid_request(format!(
                 "Label name of {count} graphemes is over the {MAX_LABEL_GRAPHEMES} grapheme limit"
@@ -119,26 +114,17 @@ impl LabelName {
 
         Ok(Self(value))
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl<'de> Deserialize<'de> for LabelName {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
-    }
-}
+impl_str_deserialize!(LabelName);
 
 /// Validated uppercase hex color (`#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct LabelColor(String);
+struct LabelColor(String);
 
 impl LabelColor {
-    pub fn new(value: impl Into<String>) -> SocialResult<Self> {
+    fn new(value: impl Into<String>) -> SocialResult<Self> {
         let value = value.into();
         let valid = matches!(value.len(), 4 | 5 | 7 | 9)
             && value.starts_with('#')
@@ -151,18 +137,9 @@ impl LabelColor {
 
         Ok(Self(value.to_ascii_uppercase()))
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl<'de> Deserialize<'de> for LabelColor {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
-    }
-}
+impl_str_deserialize!(LabelColor);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -178,27 +155,29 @@ struct LabelDefIn {
     _editor: Option<IgnoredAny>,
 }
 
-/// Validated input draft for `org.tangled.label.definition`.
+/// Canonical `org.tangled.label.definition` record ready for DAG-CBOR encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LabelDefDraft {
-    pub name: LabelName,
-    pub color: Option<LabelColor>,
+pub struct LabelDefRecord {
+    name: LabelName,
+    color: Option<LabelColor>,
+    pub created_at: String,
+    editor: AccountDid,
 }
 
-impl LabelDefDraft {
-    pub(crate) fn parse(value: Value) -> SocialResult<Self> {
+impl LabelDefRecord {
+    pub fn parse(value: Value, created_at: String, editor: AccountDid) -> SocialResult<Self> {
         let raw: LabelDefIn = decode_record(value, LABEL_DEF_COLLECTION)?;
         kind_matches(raw.kind.as_deref(), LABEL_DEF_COLLECTION)?;
 
         Ok(Self {
             name: raw.name,
             color: raw.color,
+            created_at,
+            editor,
         })
     }
 
-    /// Parses a caller-supplied label slug `rkey` (must be a
-    /// [`prusik_types::LabelKey`], never a DID).
-    pub(crate) fn parse_slug_rkey(rkey: Option<&str>) -> SocialResult<RecordRkey> {
+    pub fn parse_slug_rkey(rkey: Option<&str>) -> SocialResult<RecordRkey> {
         rkey.and_then(|s| RecordRkey::new(s).ok())
             .and_then(|rk| rk.as_label_key())
             .map(RecordRkey::composed)
@@ -208,30 +187,6 @@ impl LabelDefDraft {
                      the rkey",
                 )
             })
-    }
-}
-
-/// Canonical `org.tangled.label.definition` record ready for DAG-CBOR encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabelDefRecord {
-    pub name: LabelName,
-    pub color: Option<LabelColor>,
-    pub created_at: String,
-    pub editor: AccountDid,
-}
-
-impl LabelDefRecord {
-    pub(crate) fn from_draft(draft: LabelDefDraft, created_at: String, editor: AccountDid) -> Self {
-        Self {
-            name: draft.name,
-            color: draft.color,
-            created_at,
-            editor,
-        }
-    }
-
-    pub fn body(&self) -> SocialResult<RecordBody> {
-        encode_cbor(self)
     }
 }
 
@@ -262,35 +217,6 @@ struct ArtifactIn {
     _created_at: Option<IgnoredAny>,
 }
 
-/// Validated input draft for `org.tangled.repo.artifact`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ArtifactDraft {
-    pub subject: Oid,
-    pub name: String,
-    pub artifact: ClaimedBlob,
-}
-
-impl ArtifactDraft {
-    pub(crate) fn parse(value: Value) -> SocialResult<Self> {
-        let raw: ArtifactIn = decode_record(value, ARTIFACT_COLLECTION)?;
-        kind_matches(raw.kind.as_deref(), ARTIFACT_COLLECTION)?;
-        let subject = raw.subject.validate()?;
-        if raw.artifact.size > MAX_ARTIFACT_BYTES {
-            return Err(WireError::invalid_request(format!(
-                "An artifact of {} bytes is over the {MAX_ARTIFACT_BYTES}-byte limit.",
-                raw.artifact.size
-            )));
-        }
-        validate_blob_mime(&raw.artifact.mime_type, "artifact")?;
-
-        Ok(Self {
-            subject,
-            name: raw.name,
-            artifact: raw.artifact,
-        })
-    }
-}
-
 /// Canonical `org.tangled.repo.artifact` record ready for DAG-CBOR encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactRecord {
@@ -302,18 +228,27 @@ pub struct ArtifactRecord {
 }
 
 impl ArtifactRecord {
-    pub(crate) fn from_draft(draft: ArtifactDraft, created_at: String, editor: AccountDid) -> Self {
-        Self {
-            subject: draft.subject,
-            name: draft.name,
-            artifact: draft.artifact,
+    pub fn parse(value: Value, created_at: String, editor: AccountDid) -> SocialResult<Self> {
+        let raw: ArtifactIn = decode_record(value, ARTIFACT_COLLECTION)?;
+        kind_matches(raw.kind.as_deref(), ARTIFACT_COLLECTION)?;
+        let subject = raw.subject.validate()?;
+
+        if raw.artifact.size > MAX_ARTIFACT_BYTES {
+            return Err(WireError::invalid_request(format!(
+                "An artifact of {} bytes is over the {MAX_ARTIFACT_BYTES}-byte limit.",
+                raw.artifact.size
+            )));
+        }
+
+        validate_blob_mime(&raw.artifact.mime_type, "artifact")?;
+
+        Ok(Self {
+            subject,
+            name: raw.name,
+            artifact: raw.artifact,
             created_at,
             editor,
-        }
-    }
-
-    pub fn body(&self) -> SocialResult<RecordBody> {
-        encode_cbor(self)
+        })
     }
 }
 

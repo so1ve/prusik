@@ -54,6 +54,7 @@ async fn active_repo_collaborators(
         if page_len < COLLABORATOR_PAGE_LIMIT as usize || next_cursor == cursor {
             break;
         }
+
         cursor = next_cursor;
     }
 
@@ -88,7 +89,7 @@ pub async fn resolve_ssh_repo_access(
 }
 
 /// `GET /_internal/ssh/repo-access?seg1=<...>[&seg2=<...>]`
-pub(crate) async fn handle_repo_access(svc: &KnotService, req: &CoreRequest) -> CoreResponse {
+pub async fn handle_repo_access(svc: &KnotService, req: &CoreRequest) -> CoreResponse {
     let Some(secret) = svc.ssh_gateway_secret() else {
         return CoreResponse::wire_error(&WireError::not_found(
             "SSH gateway internal endpoints are disabled",
@@ -103,6 +104,7 @@ pub(crate) async fn handle_repo_access(svc: &KnotService, req: &CoreRequest) -> 
             "missing SSH gateway Authorization header",
         ));
     };
+
     let now = svc.clock.now_unix_seconds();
     let Ok(SshGatewayClaims::RepoAccess { .. }) = verify_ssh_gateway_token(secret, auth_hdr, now)
     else {

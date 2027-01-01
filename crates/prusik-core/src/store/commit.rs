@@ -22,7 +22,7 @@ use prusik_ports::{
 use prusik_protocol::xrpc::types::RequestCrawlInput;
 use prusik_protocol::xrpc::{RequestCrawl, XrpcAuth};
 use prusik_types::{
-    AccountDid, BranchName, Oid, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid,
+    AccountDid, BranchName, Oid, RecordBody, RecordCid, RecordCollection, RecordRkey, RepoDid, Tid,
     UnixSeconds, Visibility, WireError, lowercase_hex,
 };
 use sha2::{Digest, Sha256};
@@ -59,6 +59,22 @@ pub fn put_record_write(
     }
 }
 
+/// Builds a `Put` [`RecordWrite`] from a [`RecordBody`].
+pub fn put_record_body(
+    collection: RecordCollection,
+    rkey: RecordRkey,
+    swap: SwapCondition,
+    body: RecordBody,
+) -> RecordWrite {
+    put_record_write(
+        collection,
+        rkey,
+        swap,
+        body.cid(),
+        Bytes::from(body.into_bytes()),
+    )
+}
+
 /// Builds a `Delete` [`RecordWrite`] with empty social/version sidecars.
 pub fn delete_record_write(
     collection: RecordCollection,
@@ -85,21 +101,23 @@ fn compute_record_change_id(
     cid: Option<&RecordCid>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"prusik-change-v1\0");
-    hasher.update(repo.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(collection.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(rkey.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(rev.as_bytes());
-    hasher.update(b"\0");
+    for part in [
+        b"prusik-change-v1".as_slice(),
+        repo.as_str().as_bytes(),
+        collection.as_bytes(),
+        rkey.as_bytes(),
+        rev.as_bytes(),
+    ] {
+        hasher.update(part);
+        hasher.update(b"\0");
+    }
+
     match cid {
         Some(cid) => hasher.update(cid.to_string().as_bytes()),
         None => hasher.update(b"delete"),
     }
-    let digest = hasher.finalize();
-    lowercase_hex(&digest[..20])
+
+    lowercase_hex(&hasher.finalize()[..20])
 }
 
 /// Post-commit notification payload (public outbox entry or private
@@ -132,24 +150,11 @@ pub struct RefsPushCommit {
 }
 
 /// Result of an atomic ATProto record commit returned by [`commit_records`].
-///
-/// When `visibility == Visibility::Public`, public firehose/outbox delivery has
-/// already been performed best-effort. When `visibility ==
-/// Visibility::Private`, callers in [`super::publish`] pass `notify` to
-/// private-space webhook delivery.
 pub struct CommittedRecords {
     pub head: CommitHead,
     pub visibility: Visibility,
     pub notify: CommitNotification,
     pub last_change_id: Option<String>,
-}
-
-/// Result of an atomic Git ref/pack push commit returned by
-/// [`commit_refs_push`].
-pub struct CommittedPush {
-    pub refs_cid: RecordCid,
-    pub visibility: Visibility,
-    pub notify: CommitNotification,
 }
 
 /// Builds a signed ATProto v3 commit + CAR v1 + `#commit` outbox entry from
@@ -174,6 +179,7 @@ pub async fn prepare_at_commit(
 
     let mut after = before.clone();
     let mut fresh_owned: Vec<(Cid, Vec<u8>)> = Vec::new();
+
     for w in writes.iter() {
         let key = format!("{}/{}", w.collection.as_str(), w.rkey.as_str());
         match &w.kind {
@@ -193,14 +199,17 @@ pub async fn prepare_at_commit(
 
     let default_created_at = version_stamp.map(|(_, ts)| ts.to_rfc3339_utc());
     let mut last_change_id = None;
+
     for w in writes.iter_mut() {
         if !is_versioned_social_collection(w.collection.as_str()) {
             continue;
         }
+
         let cid = match &w.kind {
             RecordWriteKind::Put { cid, .. } => Some(cid),
             RecordWriteKind::Delete => None,
         };
+
         let change_id = compute_record_change_id(
             repo,
             w.collection.as_str(),
@@ -208,6 +217,7 @@ pub async fn prepare_at_commit(
             rev.as_str(),
             cid,
         );
+
         if let Some(existing_ver) = w.version.as_mut() {
             if existing_ver.change_id.is_empty() {
                 existing_ver.change_id = change_id.clone();
@@ -262,6 +272,7 @@ pub async fn prepare_at_commit(
         prev_data,
         time: &time,
     })?;
+
     let outbox = OutboxEntry {
         repo_did: repo.clone(),
         rev,
@@ -300,6 +311,7 @@ pub async fn commit_records(
     let prepared =
         prepare_at_commit(svc, repo, visibility, &mut writes, opts.version_stamp).await?;
     let head = prepared.signed.head.clone();
+
     svc.meta
         .commit_records(
             repo,
@@ -328,38 +340,6 @@ pub async fn commit_records(
     })
 }
 
-/// Builds the `org.tangled.git.refs/self` record update, signed ATProto commit,
-/// and [`PushCommitTx`] for a Git ref/pack mutation.
-pub async fn prepare_refs_push_tx(
-    svc: &KnotService,
-    repo: &RepoDid,
-    visibility: Visibility,
-    push: RefsPushCommit,
-) -> CoreResult<(RecordCid, PushCommitTx, CommitNotification)> {
-    let refs_record = RefsRecord::from_snapshot(&push.next_refs);
-    let refs_body = refs_record.to_record_body()?;
-    let refs_cid = refs_body.cid();
-    let mut writes = vec![put_record_write(
-        git_refs_collection(),
-        RecordRkey::self_key(),
-        SwapCondition::Any,
-        refs_cid,
-        Bytes::from(refs_body.into_bytes()),
-    )];
-    let prepared = prepare_at_commit(svc, repo, visibility, &mut writes, None).await?;
-    let tx = PushCommitTx {
-        ref_updates: push.ref_updates,
-        new_default_branch: push.new_default_branch,
-        pack: push.pack,
-        record_writes: writes,
-        at_commit: Some(prepared.signed),
-        outbox: Some(prepared.notify.outbox.clone()),
-        reflog: push.reflog,
-    };
-
-    Ok((refs_cid, tx, prepared.notify))
-}
-
 /// Commits a Git ref/pack update + `org.tangled.git.refs/self` record and
 /// delivers the public outbox frame when `visibility == Visibility::Public`.
 pub async fn commit_refs_push(
@@ -367,18 +347,37 @@ pub async fn commit_refs_push(
     repo: &RepoDid,
     visibility: Visibility,
     push: RefsPushCommit,
-) -> CoreResult<CommittedPush> {
-    let (refs_cid, tx, notify) = prepare_refs_push_tx(svc, repo, visibility, push).await?;
-    svc.meta.commit_push(repo, tx).await?;
+) -> CoreResult<(RecordCid, CommitNotification)> {
+    let refs_body = RefsRecord::from_snapshot(&push.next_refs).to_record_body()?;
+    let refs_cid = refs_body.cid();
+    let mut writes = vec![put_record_body(
+        git_refs_collection(),
+        RecordRkey::self_key(),
+        SwapCondition::Any,
+        refs_body,
+    )];
+    let prepared = prepare_at_commit(svc, repo, visibility, &mut writes, None).await?;
+
+    svc.meta
+        .commit_push(
+            repo,
+            PushCommitTx {
+                ref_updates: push.ref_updates,
+                new_default_branch: push.new_default_branch,
+                pack: push.pack,
+                record_writes: writes,
+                at_commit: Some(prepared.signed),
+                outbox: Some(prepared.notify.outbox.clone()),
+                reflog: push.reflog,
+            },
+        )
+        .await?;
+
     if visibility == Visibility::Public {
-        deliver_public_commit(svc, repo, &notify, false).await;
+        deliver_public_commit(svc, repo, &prepared.notify, false).await;
     }
 
-    Ok(CommittedPush {
-        refs_cid,
-        visibility,
-        notify,
-    })
+    Ok((refs_cid, prepared.notify))
 }
 
 /// Delivers either full public onboarding (`#identity`,
@@ -393,6 +392,7 @@ pub async fn deliver_public_commit(
     if notify.outbox.visibility != Visibility::Public {
         return;
     }
+
     if onboarding {
         let time = svc.now_rfc3339();
         let id_rev = svc.next_tid_after(Some(notify.rev));
@@ -415,6 +415,7 @@ pub async fn deliver_public_commit(
         .await;
         try_deliver_public_outbox(svc, &notify.outbox).await;
         let sync_rev = svc.next_tid_after(Some(acc_rev));
+
         deliver_public_frame_best_effort(
             svc,
             repo,
@@ -424,11 +425,12 @@ pub async fn deliver_public_commit(
                 0,
                 repo.as_str(),
                 notify.rev.as_str(),
-                notify.car_bytes.clone(),
+                &notify.car_bytes,
                 &time,
             ),
         )
         .await;
+
         notify_crawlers_best_effort(svc).await;
     } else {
         try_deliver_public_outbox(svc, &notify.outbox).await;
@@ -482,6 +484,7 @@ pub async fn try_deliver_public_outbox(svc: &KnotService, entry: &OutboxEntry) {
     if entry.visibility != Visibility::Public {
         return;
     }
+
     match svc
         .firehose
         .deliver_public_frame(&entry.repo_did, &entry.rev, entry.frame.clone())
@@ -525,6 +528,7 @@ pub async fn emit_push_event_best_effort(
     if visibility != Visibility::Public {
         return;
     }
+
     let edits: Vec<PushEventEdit> = updates
         .iter()
         .map(|upd| PushEventEdit {
@@ -535,6 +539,7 @@ pub async fn emit_push_event_best_effort(
         .collect();
     let push_rev = svc.next_tid();
     let time = svc.now_rfc3339();
+
     deliver_public_frame_best_effort(
         svc,
         repo,
@@ -561,9 +566,11 @@ pub async fn notify_crawlers_best_effort(svc: &KnotService) {
     if svc.config.crawlers.is_empty() {
         return;
     }
+
     let input = RequestCrawlInput {
         hostname: svc.config.hostname.clone(),
     };
+
     for crawler in &svc.config.crawlers {
         let Some(client) = svc.xrpc_from_str(crawler, "crawler") else {
             continue;

@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use prusik_git::{FLUSH_PKT, MAX_SIDEBAND_DATA};
-use prusik_ports::ArchiveComputeRequest;
+use prusik_ports::{ArchiveComputeRequest, ByteStream, ObjectStore};
 use prusik_protocol::format_attachment_content_disposition;
 use prusik_protocol::http_preconditions::{
     RangeError, etag_matches, if_match_fails, if_range_allows, parse_single_byte_range,
@@ -18,6 +18,7 @@ use prusik_types::{ObjectFormat, RepoDid, WireError};
 use serde::Serialize;
 
 use crate::access::links::VerifiedLink;
+use crate::transport::transfer::frame_git_pack_stream;
 
 pub type CoreResult<T> = Result<T, WireError>;
 
@@ -47,6 +48,7 @@ impl CoreRequest {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
             None => (path_and_query.to_owned(), None),
         };
+
         Self {
             method,
             path,
@@ -83,6 +85,7 @@ impl CoreRequest {
     /// Returns the first decoded query parameter matching `key`.
     pub fn query_param(&self, key: &str) -> Option<String> {
         let raw = self.query.as_deref()?;
+
         url::form_urlencoded::parse(raw.as_bytes())
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
@@ -96,7 +99,7 @@ impl CoreRequest {
 
 #[cfg(test)]
 impl CoreRequest {
-    pub(crate) fn new(method: Method, path: impl Into<String>) -> Self {
+    pub fn new(method: Method, path: impl Into<String>) -> Self {
         Self {
             method,
             path: path.into(),
@@ -106,37 +109,34 @@ impl CoreRequest {
         }
     }
 
-    pub(crate) fn get(path: impl Into<String>) -> Self {
+    pub fn get(path: impl Into<String>) -> Self {
         Self::new(Method::GET, path)
     }
 
-    pub(crate) fn head(path: impl Into<String>) -> Self {
-        Self::new(Method::HEAD, path)
-    }
-
-    pub(crate) fn post(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
+    pub fn post(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
         Self {
             body: body.into(),
             ..Self::new(Method::POST, path)
         }
     }
 
-    pub(crate) fn put(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
+    pub fn put(path: impl Into<String>, body: impl Into<Bytes>) -> Self {
         Self {
             body: body.into(),
             ..Self::new(Method::PUT, path)
         }
     }
 
-    pub(crate) fn with_query(mut self, query: impl Into<String>) -> Self {
+    pub fn with_query(mut self, query: impl Into<String>) -> Self {
         self.query = Some(query.into());
         self
     }
 
-    pub(crate) fn with_header(mut self, name: HeaderName, value: &str) -> Self {
+    pub fn with_header(mut self, name: HeaderName, value: &str) -> Self {
         if let Ok(val) = HeaderValue::from_str(value) {
             self.headers.insert(name, val);
         }
+
         self
     }
 }
@@ -281,19 +281,71 @@ impl CoreBody {
 
 #[cfg(test)]
 impl CoreBody {
-    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+    pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(bytes) => Some(bytes.as_ref()),
             Self::ObjectRange { .. } | Self::ComputeStream(_) | Self::GitPackStream(_) => None,
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         match self {
             Self::Bytes(bytes) => bytes.is_empty(),
             Self::ObjectRange { length, .. } => *length == Some(0),
             Self::ComputeStream(_) | Self::GitPackStream(_) => false,
         }
+    }
+}
+
+/// Resolved HTTP response body produced by [`resolve_core_body`].
+pub enum ResolvedCoreBody {
+    Bytes(Bytes),
+    Stream(ByteStream),
+}
+
+/// Materializes a [`CoreBody`] into eager bytes or a [`ByteStream`] backed by
+/// `objects`, framing `GitPackStream` via [`frame_git_pack_stream`].
+pub async fn resolve_core_body(
+    body: CoreBody,
+    objects: &dyn ObjectStore,
+    compute_stream_error: &str,
+) -> CoreResult<ResolvedCoreBody> {
+    match body {
+        CoreBody::Bytes(bytes) => Ok(ResolvedCoreBody::Bytes(bytes)),
+        CoreBody::ObjectRange {
+            key,
+            offset,
+            length,
+        } => {
+            let start = offset.unwrap_or(0);
+            let end = match length {
+                Some(len) => Some(
+                    start
+                        .checked_add(len)
+                        .ok_or_else(|| WireError::invalid_request("byte range overflow"))?,
+                ),
+                None => None,
+            };
+
+            let stream = objects
+                .get_range_stream(&key, start, end)
+                .await?
+                .ok_or_else(|| WireError::not_found(format!("object {key} not found")))?;
+
+            Ok(ResolvedCoreBody::Stream(stream))
+        }
+        CoreBody::GitPackStream(spec) => {
+            let stream = objects
+                .get_range_stream(&spec.key, 0, None)
+                .await?
+                .ok_or_else(|| WireError::not_found(format!("object {} not found", spec.key)))?;
+
+            Ok(ResolvedCoreBody::Stream(frame_git_pack_stream(
+                stream,
+                spec.framing,
+            )))
+        }
+        CoreBody::ComputeStream(_) => Err(WireError::internal(compute_stream_error)),
     }
 }
 
@@ -318,6 +370,7 @@ impl CoreResponse {
     pub fn bytes(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+
         Self {
             status,
             headers,
@@ -347,19 +400,13 @@ impl CoreResponse {
     }
 
     pub fn wire_error(err: &WireError) -> Self {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+        let mut resp = Self::bytes(err.status(), "application/json", err.to_json_bytes());
         if let Some(secs) = err.retry_after_secs() {
-            headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            resp.headers
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
-        Self {
-            status: err.status(),
-            headers,
-            body: CoreBody::Bytes(Bytes::from(err.to_json_bytes())),
-        }
+
+        resp
     }
 
     pub(crate) fn lfs_error(err: &LfsError) -> Self {
@@ -367,52 +414,32 @@ impl CoreResponse {
     }
 
     pub fn git_unauthorized(message: &str) -> Self {
-        let mut resp = Self::text(StatusCode::UNAUTHORIZED, message.to_owned());
-        resp.headers.insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(GIT_WWW_AUTHENTICATE),
-        );
-        resp
+        Self::text(StatusCode::UNAUTHORIZED, message.to_owned())
+            .with_static_header(header::WWW_AUTHENTICATE, GIT_WWW_AUTHENTICATE)
     }
 
     pub fn lfs_unauthorized(message: &str) -> Self {
-        let mut resp = Self::bytes(
+        Self::bytes(
             StatusCode::UNAUTHORIZED,
             BATCH_MEDIA_TYPE,
             LfsErrorBody::new(message).to_json_bytes(),
-        );
-        resp.headers.insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(GIT_WWW_AUTHENTICATE),
-        );
-        resp
+        )
+        .with_static_header(header::WWW_AUTHENTICATE, GIT_WWW_AUTHENTICATE)
     }
 
     pub fn cors_preflight() -> Self {
-        let mut resp = Self::empty(StatusCode::NO_CONTENT);
-        resp.headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
-        resp.headers.insert(
-            header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static(CORS_ALLOW_METHODS),
-        );
-        resp.headers.insert(
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static(CORS_ALLOW_HEADERS),
-        );
-        resp.headers.insert(
-            header::ACCESS_CONTROL_MAX_AGE,
-            HeaderValue::from_static(CORS_MAX_AGE),
-        );
-        resp
+        Self::empty(StatusCode::NO_CONTENT)
+            .with_static_header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .with_static_header(header::ACCESS_CONTROL_ALLOW_METHODS, CORS_ALLOW_METHODS)
+            .with_static_header(header::ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS)
+            .with_static_header(header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE)
     }
 
     pub fn with_header(mut self, name: HeaderName, value: &str) -> Self {
         if let Ok(val) = HeaderValue::from_str(value) {
             self.headers.insert(name, val);
         }
+
         self
     }
 
@@ -435,13 +462,14 @@ impl CoreResponse {
             let disposition = format_attachment_content_disposition(filename);
             self = self.with_header(header::CONTENT_DISPOSITION, &disposition);
         }
+
         apply_link_token_security_headers(self)
     }
 }
 
 #[cfg(test)]
 impl CoreResponse {
-    pub(crate) fn header_str(&self, name: &HeaderName) -> Option<&str> {
+    pub fn header_str(&self, name: &HeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 }
@@ -469,6 +497,7 @@ pub fn check_etag_preconditions(
     if let Some(link) = link {
         resp = resp.with_header(header::LINK, link);
     }
+
     Some(resp)
 }
 
@@ -532,6 +561,7 @@ pub fn conditional_range_response(
             .with_static_header(header::CACHE_CONTROL, spec.cache_control);
             resp.headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+
             if let Some(cr) = content_range {
                 resp = resp.with_header(header::CONTENT_RANGE, &cr);
             }
@@ -544,6 +574,7 @@ pub fn conditional_range_response(
             if let Some(ref lm) = last_modified {
                 resp = resp.with_header(header::LAST_MODIFIED, lm);
             }
+
             resp
         };
 
@@ -559,11 +590,13 @@ pub fn conditional_range_response(
                     range.end - 1,
                     spec.total_size
                 );
+
                 let body = if is_head {
                     CoreBody::empty()
                 } else {
                     make_body(Some(range))
                 };
+
                 return finish_entity(StatusCode::PARTIAL_CONTENT, len, Some(content_range), body);
             }
             Ok(None) => {}
@@ -582,6 +615,7 @@ pub fn conditional_range_response(
     } else {
         make_body(None)
     };
+
     finish_entity(StatusCode::OK, spec.total_size, None, body)
 }
 
@@ -599,10 +633,12 @@ pub fn finalize_response(mut resp: CoreResponse, had_authorization: bool) -> Cor
             HeaderValue::from_static("*"),
         );
     }
+
     if had_authorization {
         resp.headers
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
+
     resp
 }
 
@@ -650,6 +686,7 @@ pub fn url_is_https_or_loopback(url: &url::Url) -> bool {
     if !url.has_host() {
         return false;
     }
+
     match url.scheme() {
         "https" => true,
         "http" => match url.host() {

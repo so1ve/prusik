@@ -2,8 +2,6 @@
 //! `org.tangled.temp.server.*` admin / invite / handover / foster XRPC HTTP
 //! handlers (12 endpoints).
 
-use std::future::Future;
-
 use http::header;
 use prusik_protocol::xrpc::types::{
     AckHandoverInput, CreateInviteCodeInput, DeletePullMirrorInput, GetPullMirrorParams,
@@ -16,9 +14,7 @@ use prusik_protocol::xrpc::{
     RedeemInviteCode, RepairHandover, ResolveHandle, RestoreReflog, SeedRepo, SetPullMirror,
     SyncPullMirror, XrpcEndpoint, XrpcQuery,
 };
-use prusik_types::{AccountDid, RepoDid};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use prusik_types::RepoDid;
 
 use super::unknown_xrpc_method;
 use crate::KnotService;
@@ -40,43 +36,24 @@ struct ResolveHandleQuery {
     handle: String,
 }
 
-async fn run_admin_json_op<In, Out, F, Fut>(
-    svc: &KnotService,
-    req: &CoreRequest,
-    spec: &EndpointSpec,
-    op: F,
-) -> CoreResult<CoreResponse>
-where
-    In: DeserializeOwned,
-    Out: Serialize,
-    F: FnOnce(AccountDid, In) -> Fut,
-    Fut: Future<Output = CoreResult<Out>>,
-{
-    let admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
-    let input: In = parse_json_body(&req.body)?;
-    let out = op(admin, input).await?;
-    Ok(CoreResponse::ok_json(&out))
+macro_rules! admin_json {
+    (
+        $svc:expr, $req:expr, $spec:expr,opt, $ty:ty, | $admin:pat_param, $input:ident | $call:expr
+    ) => {{
+        let $admin = jwt::authenticate_admin_jwt_or_basic($svc, $req, $spec).await?;
+        let $input: $ty = parse_optional_json_body(&$req.body)?;
+
+        Ok(CoreResponse::ok_json(&$call.await?))
+    }};
+    ($svc:expr, $req:expr, $spec:expr, $ty:ty, | $admin:pat_param, $input:ident | $call:expr) => {{
+        let $admin = jwt::authenticate_admin_jwt_or_basic($svc, $req, $spec).await?;
+        let $input: $ty = parse_json_body(&$req.body)?;
+
+        Ok(CoreResponse::ok_json(&$call.await?))
+    }};
 }
 
-async fn run_admin_optional_json_op<In, Out, F, Fut>(
-    svc: &KnotService,
-    req: &CoreRequest,
-    spec: &EndpointSpec,
-    op: F,
-) -> CoreResult<CoreResponse>
-where
-    In: Default + DeserializeOwned,
-    Out: Serialize,
-    F: FnOnce(AccountDid, In) -> Fut,
-    Fut: Future<Output = CoreResult<Out>>,
-{
-    let admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
-    let input: In = parse_optional_json_body(&req.body)?;
-    let out = op(admin, input).await?;
-    Ok(CoreResponse::ok_json(&out))
-}
-
-pub(super) async fn dispatch(
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -86,55 +63,47 @@ pub(super) async fn dispatch(
         DescribeServer::NSID => Ok(CoreResponse::ok_json(&identity::describe_server(svc))),
         ResolveHandle::NSID => {
             let q: ResolveHandleQuery = req.parse_query()?;
-            let out = identity::resolve_handle(svc, &q.handle)?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(&identity::resolve_handle(
+                svc, &q.handle,
+            )?))
         }
-        CreateInviteCode::NSID => {
-            run_admin_optional_json_op(
-                svc,
-                req,
-                spec,
-                |admin, input: CreateInviteCodeInput| async move {
-                    governance::create_invite_code(svc, &admin, input).await
-                },
-            )
-            .await
-        }
+        CreateInviteCode::NSID => admin_json!(
+            svc,
+            req,
+            spec,
+            opt,
+            CreateInviteCodeInput,
+            |admin, input| { governance::create_invite_code(svc, &admin, input) }
+        ),
         RedeemInviteCode::NSID => {
             let auth = jwt::authenticate_for_spec(svc, req, spec, None).await?;
             let input: governance::RedeemInviteInput = parse_json_body(&req.body)?;
-            let out = governance::redeem_invite_code(svc, &auth.issuer, input).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(
+                &governance::redeem_invite_code(svc, &auth.issuer, input).await?,
+            ))
         }
-        HandoverRepo::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: handover::HandoverInput| {
-                handover::handover_repo(svc, input)
-            })
-            .await
-        }
+        HandoverRepo::NSID => admin_json!(svc, req, spec, handover::HandoverInput, |_, input| {
+            handover::handover_repo(svc, input)
+        }),
         CancelHandover::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: handover::CancelHandoverInput| {
+            admin_json!(svc, req, spec, handover::CancelHandoverInput, |_, input| {
                 handover::cancel_handover(svc, input)
             })
-            .await
         }
         RepairHandover::NSID => {
-            run_admin_optional_json_op(svc, req, spec, |_, input: RepairHandoverInput| {
+            admin_json!(svc, req, spec, opt, RepairHandoverInput, |_, input| {
                 handover::repair_handover(svc, input)
             })
-            .await
         }
         AckHandover::NSID => {
             let input: AckHandoverInput = parse_json_body(&req.body)?;
-            let out = handover::ack_handover(svc, input).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(
+                &handover::ack_handover(svc, input).await?,
+            ))
         }
-        SeedRepo::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: handover::SeedRepoInput| {
-                handover::foster_seed_repo(svc, input)
-            })
-            .await
-        }
+        SeedRepo::NSID => admin_json!(svc, req, spec, handover::SeedRepoInput, |_, input| {
+            handover::foster_seed_repo(svc, input)
+        }),
         FosterUploadBlob::NSID => {
             let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
             let q: FosterUploadBlobQuery = req.parse_query()?;
@@ -145,55 +114,38 @@ pub(super) async fn dispatch(
                 req.header_str(&header::CONTENT_TYPE),
             )
             .await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         ReMintShadow::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: handover::ReMintShadowInput| {
+            admin_json!(svc, req, spec, handover::ReMintShadowInput, |_, input| {
                 handover::foster_remint_shadow(svc, input)
             })
-            .await
         }
         ListReflog::NSID => {
             let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
             let q: ListReflogParams = req.parse_query()?;
-            let out = reflog::list_reflog(svc, q).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(&reflog::list_reflog(svc, q).await?))
         }
-        RestoreReflog::NSID => {
-            run_admin_json_op(
-                svc,
-                req,
-                spec,
-                |admin, input: RestoreReflogInput| async move {
-                    reflog::restore_reflog(svc, &admin, input).await
-                },
-            )
-            .await
-        }
-        SetPullMirror::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: SetPullMirrorInput| {
-                mirror::set_pull_mirror(svc, input)
-            })
-            .await
-        }
+        RestoreReflog::NSID => admin_json!(svc, req, spec, RestoreReflogInput, |admin, input| {
+            reflog::restore_reflog(svc, &admin, input)
+        }),
+        SetPullMirror::NSID => admin_json!(svc, req, spec, SetPullMirrorInput, |_, input| {
+            mirror::set_pull_mirror(svc, input)
+        }),
         GetPullMirror::NSID => {
             let _admin = jwt::authenticate_admin_jwt_or_basic(svc, req, spec).await?;
             let q: GetPullMirrorParams = req.parse_query()?;
-            let out = mirror::get_pull_mirror(svc, q).await?;
-            Ok(CoreResponse::ok_json(&out))
+            Ok(CoreResponse::ok_json(
+                &mirror::get_pull_mirror(svc, q).await?,
+            ))
         }
-        DeletePullMirror::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: DeletePullMirrorInput| {
-                mirror::delete_pull_mirror(svc, input)
-            })
-            .await
-        }
-        SyncPullMirror::NSID => {
-            run_admin_json_op(svc, req, spec, |_, input: SyncPullMirrorInput| {
-                mirror::sync_pull_mirror(svc, input)
-            })
-            .await
-        }
+        DeletePullMirror::NSID => admin_json!(svc, req, spec, DeletePullMirrorInput, |_, input| {
+            mirror::delete_pull_mirror(svc, input)
+        }),
+        SyncPullMirror::NSID => admin_json!(svc, req, spec, SyncPullMirrorInput, |_, input| {
+            mirror::sync_pull_mirror(svc, input)
+        }),
         other => Err(unknown_xrpc_method(req, other)),
     }
 }

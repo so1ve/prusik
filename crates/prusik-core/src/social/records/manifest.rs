@@ -2,8 +2,7 @@
 //! effects.
 
 use prusik_types::{
-    AccountDid, ContributionPolicy, RecordBody, RepoDid, RepoName, UnixSeconds, Visibility,
-    WireError,
+    AccountDid, ContributionPolicy, RepoDid, RepoName, UnixSeconds, Visibility, WireError,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize, Serializer};
@@ -12,8 +11,7 @@ use url::Url;
 
 use super::super::{MANIFEST_COLLECTION, MANIFEST_DECLARATION_TYPE, SocialResult};
 use super::common::{
-    MAX_DESCRIPTION_GRAPHEMES, MAX_TOPIC_BYTES, MAX_TOPICS, decode_record, encode_cbor, graphemes,
-    kind_matches, serialize_tagged_map,
+    MAX_DESCRIPTION_GRAPHEMES, MAX_TOPIC_BYTES, MAX_TOPICS, decode_record, graphemes, kind_matches,
 };
 
 /// Upstream fork/mirror source declared on a repository manifest.
@@ -52,6 +50,7 @@ impl ManifestMeta {
                 )));
             }
         }
+
         if let Some(topics) = &self.topics {
             if topics.len() > MAX_TOPICS {
                 return Err(WireError::invalid_request(format!(
@@ -59,6 +58,7 @@ impl ManifestMeta {
                     topics.len()
                 )));
             }
+
             for topic in topics {
                 if topic.len() > MAX_TOPIC_BYTES {
                     return Err(WireError::invalid_request(format!(
@@ -77,11 +77,8 @@ impl ManifestMeta {
 /// update.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManifestEffects {
-    /// New contribution policy if changed.
     pub policy: Option<ContributionPolicy>,
-    /// `true` when transitioning a private repository to public.
     pub publish: bool,
-    /// Updated description value if changed.
     pub description: Option<Option<String>>,
 }
 
@@ -96,7 +93,7 @@ struct ManifestDeclarationIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ManifestDraftIn {
+struct ManifestIn {
     #[serde(rename = "$type", default)]
     kind: Option<String>,
     declaration: ManifestDeclarationIn,
@@ -118,102 +115,6 @@ struct ManifestDraftIn {
     _created_at: Option<IgnoredAny>,
     #[serde(rename = "x-tngl-editor", default)]
     _editor: Option<IgnoredAny>,
-}
-
-/// Validated `org.tangled.repo.manifest` update draft before comparison with
-/// current repo state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ManifestUpdateInput {
-    pub owner: AccountDid,
-    pub name: RepoName,
-    pub meta: ManifestMeta,
-}
-
-impl ManifestUpdateInput {
-    pub(crate) fn parse(value: Value) -> SocialResult<Self> {
-        let draft: ManifestDraftIn = decode_record(value, MANIFEST_COLLECTION)?;
-        kind_matches(draft.kind.as_deref(), MANIFEST_COLLECTION)?;
-        if let Some(decl_kind) = draft.declaration.kind.as_deref()
-            && decl_kind != MANIFEST_DECLARATION_TYPE
-        {
-            return Err(WireError::invalid_request(format!(
-                "manifest declaration `$type` is {decl_kind}, expected {MANIFEST_DECLARATION_TYPE}"
-            )));
-        }
-        let meta = ManifestMeta {
-            spindle: draft.spindle,
-            description: draft.description,
-            website: draft.website,
-            topics: draft.topics,
-            source: draft.source,
-            contribution_policy: draft.contribution_policy,
-            visibility: draft.visibility,
-        };
-        meta.validate()?;
-
-        Ok(Self {
-            owner: draft.declaration.owner,
-            name: draft.declaration.name,
-            meta,
-        })
-    }
-
-    /// Validates this draft against the existing immutable declaration,
-    /// visibility, and contribution policy, returning computed
-    /// [`ManifestEffects`].
-    pub(crate) fn validate_against(
-        &self,
-        expected_owner: &AccountDid,
-        expected_name: &RepoName,
-        current_visibility: Visibility,
-        current_policy: Option<ContributionPolicy>,
-        current_description: Option<&str>,
-    ) -> SocialResult<ManifestEffects> {
-        if &self.owner != expected_owner || &self.name != expected_name {
-            return Err(WireError::invalid_request(format!(
-                "a manifest's declaration is immutable: expected ({}, {}), got ({}, {})",
-                expected_owner.as_str(),
-                expected_name.as_str(),
-                self.owner.as_str(),
-                self.name.as_str()
-            )));
-        }
-        let mut effects = ManifestEffects::default();
-        match (current_policy, self.meta.contribution_policy) {
-            (Some(_), None) => {
-                return Err(WireError::invalid_request(
-                    "clearing the manifest's contributionPolicy isn't supported; set it to a policy",
-                ));
-            }
-            (old, Some(new)) if old != Some(new) => {
-                effects.policy = Some(new);
-            }
-            _ => {}
-        }
-        match (current_visibility, self.meta.visibility) {
-            (Visibility::Public, Some(Visibility::Private)) => {
-                return Err(WireError::invalid_request(
-                    "a public repo can't be made private because its data is already out on the \
-                     firehose",
-                ));
-            }
-            (Visibility::Private, None) => {
-                return Err(WireError::invalid_request(
-                    "a private repo's manifest has to say its visibility, and setting it to \
-                     public publishes the repo",
-                ));
-            }
-            (Visibility::Private, Some(Visibility::Public)) => {
-                effects.publish = true;
-            }
-            _ => {}
-        }
-        if self.meta.description.as_deref() != current_description {
-            effects.description = Some(self.meta.description.clone());
-        }
-
-        Ok(effects)
-    }
 }
 
 struct ManifestDeclaration<'a> {
@@ -250,28 +151,101 @@ impl ManifestRecord {
         created_at: UnixSeconds,
         editor: AccountDid,
     ) -> SocialResult<Self> {
-        Self::with_created_at(owner, name, meta, created_at.to_rfc3339_utc(), editor)
-    }
-
-    pub fn with_created_at(
-        owner: AccountDid,
-        name: RepoName,
-        meta: ManifestMeta,
-        created_at: String,
-        editor: AccountDid,
-    ) -> SocialResult<Self> {
         meta.validate()?;
+
         Ok(Self {
             owner,
             name,
             meta,
-            created_at,
+            created_at: created_at.to_rfc3339_utc(),
             editor,
         })
     }
 
-    pub fn body(&self) -> SocialResult<RecordBody> {
-        encode_cbor(self)
+    pub fn parse_update(value: Value, editor: AccountDid) -> SocialResult<Self> {
+        let draft: ManifestIn = decode_record(value, MANIFEST_COLLECTION)?;
+        kind_matches(draft.kind.as_deref(), MANIFEST_COLLECTION)?;
+
+        if let Some(decl_kind) = draft.declaration.kind.as_deref()
+            && decl_kind != MANIFEST_DECLARATION_TYPE
+        {
+            return Err(WireError::invalid_request(format!(
+                "manifest declaration `$type` is {decl_kind}, expected {MANIFEST_DECLARATION_TYPE}"
+            )));
+        }
+
+        let meta = ManifestMeta {
+            spindle: draft.spindle,
+            description: draft.description,
+            website: draft.website,
+            topics: draft.topics,
+            source: draft.source,
+            contribution_policy: draft.contribution_policy,
+            visibility: draft.visibility,
+        };
+        meta.validate()?;
+
+        Ok(Self {
+            owner: draft.declaration.owner,
+            name: draft.declaration.name,
+            meta,
+            created_at: String::new(),
+            editor,
+        })
+    }
+
+    pub fn validate_against(
+        &self,
+        expected_owner: &AccountDid,
+        expected_name: &RepoName,
+        current_visibility: Visibility,
+        current_policy: Option<ContributionPolicy>,
+        current_description: Option<&str>,
+    ) -> SocialResult<ManifestEffects> {
+        if &self.owner != expected_owner || &self.name != expected_name {
+            return Err(WireError::invalid_request(format!(
+                "a manifest's declaration is immutable: expected ({}, {}), got ({}, {})",
+                expected_owner.as_str(),
+                expected_name.as_str(),
+                self.owner.as_str(),
+                self.name.as_str()
+            )));
+        }
+
+        let mut effects = ManifestEffects::default();
+
+        match (current_policy, self.meta.contribution_policy) {
+            (Some(_), None) => {
+                return Err(WireError::invalid_request(
+                    "clearing the manifest's contributionPolicy isn't supported; set it to a policy",
+                ));
+            }
+            (old, Some(new)) if old != Some(new) => effects.policy = Some(new),
+            _ => {}
+        }
+
+        match (current_visibility, self.meta.visibility) {
+            (Visibility::Public, Some(Visibility::Private)) => {
+                return Err(WireError::invalid_request(
+                    "a public repo can't be made private because its data is already out on the \
+                     firehose",
+                ));
+            }
+            (Visibility::Private, None) => {
+                return Err(WireError::invalid_request(
+                    "a private repo's manifest has to say its visibility, and setting it to \
+                     public publishes the repo",
+                ));
+            }
+            (Visibility::Private, Some(Visibility::Public)) => effects.publish = true,
+            _ => {}
+        }
+
+        if self.meta.description.as_deref() != current_description {
+            effects.description = Some(self.meta.description.clone());
+        }
+
+        Ok(effects)
     }
 }
 
@@ -294,16 +268,17 @@ impl Serialize for ManifestRecord {
     }
 }
 
-#[derive(Deserialize)]
-struct StoredManifestSpindle {
-    #[serde(default)]
-    spindle: Option<String>,
-}
-
-/// Decodes the configured `spindle` service identifier (which may carry an
-/// optional `#fragment`) from a stored DAG-CBOR `org.tangled.repo.manifest`
-/// record body, returning `None` when absent, empty, or malformed.
+/// Decodes the configured `spindle` service identifier from a stored DAG-CBOR
+/// `org.tangled.repo.manifest` record body.
 pub fn decode_manifest_spindle(cbor_body: &[u8]) -> Option<String> {
-    let stored: StoredManifestSpindle = serde_ipld_dagcbor::from_slice(cbor_body).ok()?;
-    stored.spindle.filter(|s| !s.is_empty())
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        spindle: Option<String>,
+    }
+
+    serde_ipld_dagcbor::from_slice::<Stored>(cbor_body)
+        .ok()?
+        .spindle
+        .filter(|s| !s.is_empty())
 }

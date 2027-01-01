@@ -1,12 +1,8 @@
 //! Unified per-repository background maintenance engine shared across native
 //! (`prusik`) and Cloudflare Workers (`prusik-wasm` / `RepoDO` alarms)
 //! runtimes.
-//!
-//! Drives all four per-repo maintenance stages in one deterministic tick:
-//! 1. Public outbox retry flush to [`prusik_ports::FirehoseHub`]
-//! 2. Due LSM packfile compaction & reachability GC
-//! 3. Expired retired packfile GC from object storage and SQLite
-//! 4. Due unverified and unreferenced Git LFS garbage collection sweeps
+
+use std::future::Future;
 
 use prusik_git::{bundle_object_key, pack_object_key, should_compact};
 use prusik_ports::PackState;
@@ -40,21 +36,73 @@ pub struct MaintenanceTickOutcome {
 
 /// Computes exponential retry backoff: `30 * 2^(attempts - 1)`, capped at
 /// `3,600` seconds (1 hour).
-pub(crate) fn retry_backoff_secs(attempts: u32) -> i64 {
+pub fn retry_backoff_secs(attempts: u32) -> i64 {
     let shift = attempts.saturating_sub(1).min(8);
+
     BASE_RETRY_BACKOFF_SECS
         .saturating_mul(1i64 << shift)
         .min(MAX_RETRY_BACKOFF_SECS)
 }
 
+fn reset_retry(count: &mut u32, next_retry: &mut Option<UnixSeconds>, dirty: &mut bool) {
+    if *count != 0 || next_retry.is_some() {
+        *count = 0;
+        *next_retry = None;
+        *dirty = true;
+    }
+}
+
+fn record_retry_failure(
+    count: &mut u32,
+    next_retry: &mut Option<UnixSeconds>,
+    now: UnixSeconds,
+    dirty: &mut bool,
+) -> (i64, UnixSeconds) {
+    *count = count.saturating_add(1);
+    let backoff = retry_backoff_secs(*count);
+    let retry_at = now.saturating_add_secs(backoff);
+    *next_retry = Some(retry_at);
+    *dirty = true;
+
+    (backoff, retry_at)
+}
+
+async fn run_due_lfs_sweep<Fut>(
+    repo_did: &RepoDid,
+    now: UnixSeconds,
+    due_at: &mut Option<UnixSeconds>,
+    dirty: &mut bool,
+    label: &'static str,
+    sweep: impl FnOnce() -> Fut,
+) -> u64
+where
+    Fut: Future<Output = CoreResult<prusik_protocol::lfs::LfsSweepOutcome>>,
+{
+    if !due_at.is_some_and(|due| due <= now) {
+        return 0;
+    }
+
+    *dirty = true;
+
+    match sweep().await {
+        Ok(outcome) => {
+            *due_at = outcome.next_due_at;
+            outcome.deleted
+        }
+        Err(err) => {
+            let retry_at = now.saturating_add_secs(LFS_SWEEP_RETRY_BACKOFF_SECS);
+            *due_at = Some(retry_at);
+            tracing::warn!(repo = %repo_did, label, next_retry_at = retry_at.get(), error = %err, "LFS sweep failed; scheduling retry");
+
+            0
+        }
+    }
+}
+
 /// Inspects active pack headers for `repo_did` and schedules LSM compaction
 /// best-effort when the configured [`prusik_git::CompactionPolicy`] thresholds
 /// are met.
-pub(crate) async fn schedule_compaction_if_needed(
-    svc: &KnotService,
-    repo_did: &RepoDid,
-    context: &str,
-) {
+pub async fn schedule_compaction_if_needed(svc: &KnotService, repo_did: &RepoDid, context: &str) {
     match svc.meta.list_pack_headers(repo_did).await {
         Ok(packs) if should_compact(&packs, &svc.config.compaction_policy) => {
             if let Err(err) = svc
@@ -62,30 +110,18 @@ pub(crate) async fn schedule_compaction_if_needed(
                 .schedule_compaction(repo_did, COMPACTION_SCHEDULE_DELAY_SECS)
                 .await
             {
-                tracing::warn!(
-                    repo = %repo_did,
-                    context,
-                    error = %err,
-                    "failed to schedule pack compaction"
-                );
+                tracing::warn!(repo = %repo_did, context, error = %err, "failed to schedule pack compaction");
             }
         }
         Ok(_) => {}
         Err(err) => {
-            tracing::warn!(
-                repo = %repo_did,
-                context,
-                error = %err,
-                "failed to inspect pack headers for compaction scheduling"
-            );
+            tracing::warn!(repo = %repo_did, context, error = %err, "failed to inspect pack headers for compaction scheduling");
         }
     }
 }
 
 /// Flushes up to 32 due undelivered public outbox frames for `repo_did` to
-/// [`prusik_ports::FirehoseHub`], marking delivered rows and recording
-/// exponential retry backoff (`30 * 2^(attempts - 1)`, capped at `3600s`) on
-/// transient failures.
+/// [`prusik_ports::FirehoseHub`].
 pub async fn flush_repo_outbox(svc: &KnotService, repo_did: &RepoDid) -> CoreResult<u64> {
     let now = svc.now_unix_seconds();
     let pending = svc
@@ -106,12 +142,7 @@ pub async fn flush_repo_outbox(svc: &KnotService, repo_did: &RepoDid) -> CoreRes
                     .mark_outbox_delivered(&entry.repo_did, entry.rev)
                     .await
                 {
-                    tracing::warn!(
-                        repo = %entry.repo_did,
-                        rev = %entry.rev,
-                        error = %err,
-                        "outbox flush delivered frame but failed to mark row delivered"
-                    );
+                    tracing::warn!(repo = %entry.repo_did, rev = %entry.rev, error = %err, "outbox flush delivered frame but failed to mark row delivered");
                 } else {
                     flushed = flushed.saturating_add(1);
                 }
@@ -127,17 +158,13 @@ pub async fn flush_repo_outbox(svc: &KnotService, repo_did: &RepoDid) -> CoreRes
                     error = %err,
                     "outbox frame delivery failed; scheduling exponential backoff retry"
                 );
+
                 if let Err(record_err) = svc
                     .meta
                     .record_outbox_failure(&entry.repo_did, entry.rev, next_retry_at)
                     .await
                 {
-                    tracing::warn!(
-                        repo = %entry.repo_did,
-                        rev = %entry.rev,
-                        error = %record_err,
-                        "failed to persist outbox failure backoff"
-                    );
+                    tracing::warn!(repo = %entry.repo_did, rev = %entry.rev, error = %record_err, "failed to persist outbox failure backoff");
                 }
             }
         }
@@ -147,9 +174,8 @@ pub async fn flush_repo_outbox(svc: &KnotService, repo_did: &RepoDid) -> CoreRes
 }
 
 /// Executes one complete per-repository maintenance tick covering public outbox
-/// flushing, due LSM compaction, expired retired packfile GC, and due
-/// unverified/unreferenced LFS sweeps, returning the authoritative
-/// `next_due_at` timestamp from [`prusik_ports::RepoMetaStore`].
+/// flushing, due LSM compaction, expired retired packfile GC, due LFS sweeps,
+/// and scheduled pull mirrors.
 pub async fn run_repo_maintenance_tick(
     svc: &KnotService,
     repo_did: &RepoDid,
@@ -158,60 +184,48 @@ pub async fn run_repo_maintenance_tick(
     let mut state = svc.meta.get_maintenance_state(repo_did).await?;
     let mut state_dirty = false;
 
-    // 1. Public outbox flush.
     let outbox_flushed = flush_repo_outbox(svc, repo_did).await?;
 
-    // 2. Due LSM compaction.
     let mut compaction_ran = false;
-    let compaction_retry_ready = state
-        .compaction_next_retry_at
-        .is_none_or(|retry_at| retry_at <= now);
-    if compaction_retry_ready {
-        let scheduled_due = svc.meta.take_due_compaction(repo_did, now).await?;
-        let due = scheduled_due || state.compaction_next_retry_at.is_some();
+    if state.compaction_next_retry_at.is_none_or(|t| t <= now) {
+        let due = svc.meta.take_due_compaction(repo_did, now).await?
+            || state.compaction_next_retry_at.is_some();
         if due {
-            let packs = svc.meta.list_pack_headers(repo_did).await?;
-            let has_active_packs = packs.iter().any(|p| p.state == PackState::Active);
+            let has_active_packs = svc
+                .meta
+                .list_pack_headers(repo_did)
+                .await?
+                .iter()
+                .any(|p| p.state == PackState::Active);
             if !has_active_packs {
-                if state.compaction_retry_count != 0 || state.compaction_next_retry_at.is_some() {
-                    state.compaction_retry_count = 0;
-                    state.compaction_next_retry_at = None;
-                    state_dirty = true;
-                }
+                reset_retry(
+                    &mut state.compaction_retry_count,
+                    &mut state.compaction_next_retry_at,
+                    &mut state_dirty,
+                );
             } else {
                 match compute::run_compaction(svc, repo_did).await {
                     Ok(summary) => {
                         compaction_ran = summary.new_pack_id.is_some();
-                        if state.compaction_retry_count != 0
-                            || state.compaction_next_retry_at.is_some()
-                        {
-                            state.compaction_retry_count = 0;
-                            state.compaction_next_retry_at = None;
-                            state_dirty = true;
-                        }
+                        reset_retry(
+                            &mut state.compaction_retry_count,
+                            &mut state.compaction_next_retry_at,
+                            &mut state_dirty,
+                        );
                     }
                     Err(err) => {
-                        state.compaction_retry_count =
-                            state.compaction_retry_count.saturating_add(1);
-                        let backoff = retry_backoff_secs(state.compaction_retry_count);
-                        let retry_at = now.saturating_add_secs(backoff);
-                        state.compaction_next_retry_at = Some(retry_at);
-                        state_dirty = true;
-                        tracing::warn!(
-                            repo = %repo_did,
-                            attempts = state.compaction_retry_count,
-                            next_retry_at = retry_at.get(),
-                            error = %err,
-                            "repository compaction failed; scheduling exponential backoff retry"
+                        let (backoff, retry_at) = record_retry_failure(
+                            &mut state.compaction_retry_count,
+                            &mut state.compaction_next_retry_at,
+                            now,
+                            &mut state_dirty,
                         );
+                        tracing::warn!(repo = %repo_did, attempts = state.compaction_retry_count, next_retry_at = retry_at.get(), error = %err, "repository compaction failed; scheduling exponential backoff retry");
+
                         if let Err(sched_err) =
                             svc.meta.schedule_compaction(repo_did, backoff as u64).await
                         {
-                            tracing::warn!(
-                                repo = %repo_did,
-                                error = %sched_err,
-                                "failed to reschedule compaction after failure"
-                            );
+                            tracing::warn!(repo = %repo_did, error = %sched_err, "failed to reschedule compaction after failure");
                         }
                     }
                 }
@@ -219,22 +233,18 @@ pub async fn run_repo_maintenance_tick(
         }
     }
 
-    // 3. Expired retired packs GC.
     let mut retired_packs_deleted = 0u64;
-    let retired_retry_ready = state
-        .retired_packs_next_retry_at
-        .is_none_or(|retry_at| retry_at <= now);
-    if retired_retry_ready {
+    if state.retired_packs_next_retry_at.is_none_or(|t| t <= now) {
         let expired = svc
             .meta
             .expired_retiring_packs(repo_did, now, Some(RETIRED_PACKS_GC_BATCH_LIMIT))
             .await?;
         if expired.is_empty() {
-            if state.retired_packs_retry_count != 0 || state.retired_packs_next_retry_at.is_some() {
-                state.retired_packs_retry_count = 0;
-                state.retired_packs_next_retry_at = None;
-                state_dirty = true;
-            }
+            reset_retry(
+                &mut state.retired_packs_retry_count,
+                &mut state.retired_packs_next_retry_at,
+                &mut state_dirty,
+            );
         } else {
             let pack_ids: Vec<String> = expired.iter().map(|p| p.pack_id.clone()).collect();
             let mut remote_keys = Vec::new();
@@ -260,97 +270,58 @@ pub async fn run_repo_maintenance_tick(
                     if retired_packs_deleted > 0 {
                         svc.sync_repo_storage_bytes(repo_did).await;
                     }
-                    if state.retired_packs_retry_count != 0
-                        || state.retired_packs_next_retry_at.is_some()
-                    {
-                        state.retired_packs_retry_count = 0;
-                        state.retired_packs_next_retry_at = None;
-                        state_dirty = true;
-                    }
+
+                    reset_retry(
+                        &mut state.retired_packs_retry_count,
+                        &mut state.retired_packs_next_retry_at,
+                        &mut state_dirty,
+                    );
                 }
                 Err(err) => {
-                    state.retired_packs_retry_count =
-                        state.retired_packs_retry_count.saturating_add(1);
-                    let backoff = retry_backoff_secs(state.retired_packs_retry_count);
-                    let retry_at = now.saturating_add_secs(backoff);
-                    state.retired_packs_next_retry_at = Some(retry_at);
-                    state_dirty = true;
-                    tracing::warn!(
-                        repo = %repo_did,
-                        attempts = state.retired_packs_retry_count,
-                        next_retry_at = retry_at.get(),
-                        error = %err,
-                        "retired pack object deletion failed; deferring packs with backoff"
+                    let (_, retry_at) = record_retry_failure(
+                        &mut state.retired_packs_retry_count,
+                        &mut state.retired_packs_next_retry_at,
+                        now,
+                        &mut state_dirty,
                     );
+                    tracing::warn!(repo = %repo_did, attempts = state.retired_packs_retry_count, next_retry_at = retry_at.get(), error = %err, "retired pack object deletion failed; deferring packs with backoff");
+
                     if let Err(defer_err) = svc
                         .meta
                         .defer_retiring_packs(repo_did, &pack_ids, retry_at)
                         .await
                     {
-                        tracing::warn!(
-                            repo = %repo_did,
-                            error = %defer_err,
-                            "failed to defer retiring packs after object deletion error"
-                        );
+                        tracing::warn!(repo = %repo_did, error = %defer_err, "failed to defer retiring packs after object deletion error");
                     }
                 }
             }
         }
     }
 
-    // 4. Due unverified & unreferenced LFS sweeps.
-    let mut lfs_unverified_deleted = 0u64;
-    if state.lfs_unverified_due_at.is_some_and(|due| due <= now) {
-        match lfs::sweep_unverified_lfs(svc, repo_did).await {
-            Ok(outcome) => {
-                lfs_unverified_deleted = outcome.deleted;
-                state.lfs_unverified_due_at = outcome.next_due_at;
-                state_dirty = true;
-            }
-            Err(err) => {
-                let retry_at = now.saturating_add_secs(LFS_SWEEP_RETRY_BACKOFF_SECS);
-                state.lfs_unverified_due_at = Some(retry_at);
-                state_dirty = true;
-                tracing::warn!(
-                    repo = %repo_did,
-                    next_retry_at = retry_at.get(),
-                    error = %err,
-                    "unverified LFS sweep failed; scheduling retry"
-                );
-            }
-        }
-    }
-
-    let mut lfs_unreferenced_deleted = 0u64;
-    if state.lfs_unreferenced_due_at.is_some_and(|due| due <= now) {
-        match lfs::sweep_unreferenced_lfs(svc, repo_did).await {
-            Ok(outcome) => {
-                lfs_unreferenced_deleted = outcome.deleted;
-                state.lfs_unreferenced_due_at = outcome.next_due_at;
-                state_dirty = true;
-            }
-            Err(err) => {
-                let retry_at = now.saturating_add_secs(LFS_SWEEP_RETRY_BACKOFF_SECS);
-                state.lfs_unreferenced_due_at = Some(retry_at);
-                state_dirty = true;
-                tracing::warn!(
-                    repo = %repo_did,
-                    next_retry_at = retry_at.get(),
-                    error = %err,
-                    "unreferenced LFS sweep failed; scheduling retry"
-                );
-            }
-        }
-    }
+    let lfs_unverified_deleted = run_due_lfs_sweep(
+        repo_did,
+        now,
+        &mut state.lfs_unverified_due_at,
+        &mut state_dirty,
+        "unverified",
+        || lfs::sweep_unverified_lfs(svc, repo_did),
+    )
+    .await;
+    let lfs_unreferenced_deleted = run_due_lfs_sweep(
+        repo_did,
+        now,
+        &mut state.lfs_unreferenced_due_at,
+        &mut state_dirty,
+        "unreferenced",
+        || lfs::sweep_unreferenced_lfs(svc, repo_did),
+    )
+    .await;
 
     if state_dirty {
         svc.meta.put_maintenance_state(repo_did, state).await?;
     }
 
-    // 5. Due scheduled pull mirror sync.
     let mirror_synced = mirror::sync_due_pull_mirror(svc, repo_did, now).await?;
-
-    // 6. Authoritative next maintenance timestamp across all tables.
     let next_due_at = svc.meta.next_maintenance_due_at(repo_did).await?;
 
     Ok(MaintenanceTickOutcome {

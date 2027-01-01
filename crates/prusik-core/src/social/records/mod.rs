@@ -1,32 +1,59 @@
 //! Tangled 1.0 social record types, input validators, normalizers, and
 //! canonical DAG-CBOR encoders.
 
-pub mod common;
-pub mod feed;
-pub mod indexers;
-pub mod manifest;
-pub mod repo_meta;
-pub mod ticket;
+macro_rules! impl_str_deserialize {
+    ($ty:ty) => {
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                Self::new(raw).map_err(|err| serde::de::Error::custom(err.message()))
+            }
+        }
+    };
+}
 
-pub use common::{
-    MAX_ASSIGNEES, MAX_BODY_BYTES, MAX_BODY_GRAPHEMES, MAX_DESCRIPTION_GRAPHEMES, MAX_LABEL_BYTES,
-    MAX_LABEL_GRAPHEMES, MAX_MENTION_LABEL_BYTES, MAX_MENTIONS, MAX_REACTION_BYTES,
-    MAX_TARGET_BRANCH_BYTES, MAX_TITLE_BYTES, MAX_TITLE_GRAPHEMES, MAX_TOPIC_BYTES, MAX_TOPICS,
-    MarkdownMarkup, Mention, MentionRef, OidInput, StrongRef,
-};
-pub(crate) use common::{StrongRefIn, TaggedOid, encode_cbor, serialize_tagged_map};
-pub(crate) use feed::{CommentDraft, ReactionDraft};
-pub use feed::{CommentRecord, ReactionKind, ReactionRecord};
+mod common;
+mod feed;
+mod indexers;
+mod manifest;
+mod repo_meta;
+mod ticket;
+
+pub use common::{OidInput, StrongRef, StrongRefIn, TaggedOid, encode_cbor};
+pub use feed::{CommentRecord, ReactionRecord};
 pub use indexers::{
-    DecodedIndexerAllow, IndexerAllowRecord, IndexerBlocksRecord, MAX_INDEXER_TTL_SECS,
-    MIN_INDEXER_TTL_SECS, decode_indexer_allow, decode_indexer_blocks,
+    IndexerAllowRecord, IndexerBlocksRecord, MAX_INDEXER_TTL_SECS, MIN_INDEXER_TTL_SECS,
+    decode_indexer_allow, decode_indexer_blocks,
 };
-pub(crate) use indexers::{IndexerAllowDraft, IndexerBlocksDraft};
-pub(crate) use manifest::ManifestUpdateInput;
 pub use manifest::{
     ManifestEffects, ManifestMeta, ManifestRecord, ManifestSource, decode_manifest_spindle,
 };
-pub(crate) use repo_meta::{ArtifactDraft, LabelDefDraft};
-pub use repo_meta::{ArtifactRecord, CollaboratorRecord, LabelColor, LabelDefRecord, LabelName};
-pub(crate) use ticket::TicketDraft;
+pub use repo_meta::{ArtifactRecord, CollaboratorRecord, LabelDefRecord};
 pub use ticket::{LabelToken, TargetBranch, TicketRecord, TicketState};
+
+#[cfg(test)]
+pub use self::{common::MarkdownMarkup, feed::ReactionKind, indexers::DecodedIndexerAllow};
+
+macro_rules! impl_record_body {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl $ty {
+                pub fn body(&self) -> super::SocialResult<prusik_types::RecordBody> {
+                    encode_cbor(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_record_body!(
+    TicketRecord,
+    CommentRecord,
+    ReactionRecord,
+    CollaboratorRecord,
+    LabelDefRecord,
+    ArtifactRecord,
+    ManifestRecord,
+    IndexerAllowRecord,
+    IndexerBlocksRecord,
+);

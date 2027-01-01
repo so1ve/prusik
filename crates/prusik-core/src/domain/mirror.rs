@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use prusik_git::{discover_remote_refs, fetch_remote_pack, ingest_pack};
+use prusik_git::{discover_remote_refs, fetch_remote_pack};
 use prusik_ports::{
-    HostedRepo, PackIndex, PackMeta, PackState, PullMirrorState, PullMirrorSyncStatus, PushPack,
-    RefSnapshot, RefUpdate, ReflogContext, ReflogSource, RemoteSyncAuth, RepoPatch,
+    HostedRepo, PullMirrorState, PullMirrorSyncStatus, RefSnapshot, RefUpdate, ReflogContext,
+    ReflogSource, RemoteSyncAuth, RepoPatch,
 };
 use prusik_protocol::xrpc::types::{
     DeletePullMirrorInput, DeletePullMirrorOut, GetPullMirrorOut, GetPullMirrorParams,
@@ -19,17 +19,20 @@ use url::Url;
 
 use crate::KnotService;
 use crate::domain::repo::imports::extract_external_credentials;
-use crate::domain::{compute, maintenance, spindle};
+use crate::domain::{compute, maintenance};
 use crate::http_types::CoreResult;
-use crate::store::commit::{self, RefsPushCommit};
+use crate::store::commit::RefsPushCommit;
 use crate::store::publish;
 
 /// Default pull mirror sync interval (1 hour).
 pub const DEFAULT_MIRROR_INTERVAL_SECS: u64 = 3_600;
+
 /// Minimum permitted pull mirror sync interval (1 minute).
 pub const MIN_MIRROR_INTERVAL_SECS: u64 = 60;
+
 /// Maximum permitted pull mirror sync interval (30 days).
 pub const MAX_MIRROR_INTERVAL_SECS: u64 = 30 * 86_400;
+
 /// Maximum number of local tip OIDs advertised as `have` lines during an
 /// incremental mirror fetch.
 const MAX_MIRROR_HAVES: usize = 64;
@@ -83,6 +86,7 @@ fn validate_mirror_target(
                 "Basic auth username cannot contain ':'",
             ));
         }
+
         Some(RemoteSyncAuth::Basic {
             username: user.to_owned(),
             password: password.unwrap_or_default().to_owned(),
@@ -136,6 +140,7 @@ pub async fn ensure_not_pull_mirror(svc: &KnotService, repo_did: &RepoDid) -> Co
             mirror.remote_url
         )));
     }
+
     Ok(())
 }
 
@@ -145,20 +150,14 @@ pub async fn set_pull_mirror(
     svc: &KnotService,
     input: SetPullMirrorInput,
 ) -> CoreResult<SetPullMirrorOut> {
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo).await?;
     let (clean_url, auth, interval_secs) = validate_mirror_target(svc, &hosted.did, &input)?;
     let now = svc.now_unix_seconds();
     let existing = svc.meta.get_pull_mirror(&hosted.did).await?;
     let emit_push_event = input
         .emit_push_event
         .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.emit_push_event));
-    let same_remote = existing
-        .as_ref()
-        .is_some_and(|e| e.remote_url == clean_url.as_str());
+    let prev = existing.filter(|e| e.remote_url == clean_url.as_str());
 
     let state = PullMirrorState {
         remote_url: clean_url.as_str().to_owned(),
@@ -166,29 +165,10 @@ pub async fn set_pull_mirror(
         interval_secs,
         emit_push_event,
         next_sync_at: now,
-        last_sync_at: if same_remote {
-            existing.as_ref().and_then(|e| e.last_sync_at)
-        } else {
-            None
-        },
-        last_status: if same_remote {
-            existing.as_ref().and_then(|e| e.last_status)
-        } else {
-            None
-        },
-        last_error: if same_remote {
-            existing.as_ref().and_then(|e| e.last_error.clone())
-        } else {
-            None
-        },
-        consecutive_failures: if same_remote {
-            existing
-                .as_ref()
-                .map(|e| e.consecutive_failures)
-                .unwrap_or(0)
-        } else {
-            0
-        },
+        last_sync_at: prev.as_ref().and_then(|e| e.last_sync_at),
+        last_status: prev.as_ref().and_then(|e| e.last_status),
+        last_error: prev.as_ref().and_then(|e| e.last_error.clone()),
+        consecutive_failures: prev.map(|e| e.consecutive_failures).unwrap_or(0),
     };
 
     svc.meta.put_pull_mirror(&hosted.did, state.clone()).await?;
@@ -213,11 +193,7 @@ pub async fn get_pull_mirror(
     svc: &KnotService,
     params: GetPullMirrorParams,
 ) -> CoreResult<GetPullMirrorOut> {
-    let hosted = svc
-        .registry
-        .get_repo(&params.repo)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&params.repo).await?;
     let mirror = svc
         .meta
         .get_pull_mirror(&hosted.did)
@@ -236,11 +212,7 @@ pub async fn delete_pull_mirror(
     svc: &KnotService,
     input: DeletePullMirrorInput,
 ) -> CoreResult<DeletePullMirrorOut> {
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo).await?;
     let removed = svc.meta.delete_pull_mirror(&hosted.did).await?;
 
     Ok(DeletePullMirrorOut {
@@ -255,11 +227,7 @@ pub async fn sync_pull_mirror(
     svc: &KnotService,
     input: SyncPullMirrorInput,
 ) -> CoreResult<SyncPullMirrorOut> {
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo).await?;
     let state = svc
         .meta
         .get_pull_mirror(&hosted.did)
@@ -290,6 +258,7 @@ pub async fn sync_due_pull_mirror(
     if state.next_sync_at > now {
         return Ok(false);
     }
+
     let Some(hosted) = svc.registry.get_repo(repo_did).await? else {
         return Ok(false);
     };
@@ -323,6 +292,7 @@ async fn execute_mirror_sync(
             state.consecutive_failures = 0;
             state.next_sync_at = now.saturating_add_secs(state.interval_secs as i64);
             svc.meta.put_pull_mirror(&repo.did, state.clone()).await?;
+
             Ok((state, stats))
         }
         Err(err) => {
@@ -339,6 +309,7 @@ async fn execute_mirror_sync(
                     "failed to persist pull mirror failure status"
                 );
             }
+
             Err(err)
         }
     }
@@ -440,24 +411,7 @@ async fn fetch_and_apply_mirror(
         )));
     }
 
-    let mut remote_refs = BTreeMap::new();
-    let mut seen_remote_oids = HashSet::new();
-    let mut unique_remote_oids = Vec::new();
-    for remote_ref in &discovery.refs {
-        let Some(oid) = remote_ref.oid else {
-            continue;
-        };
-        let Ok(ref_name) = RefName::new(&remote_ref.name) else {
-            continue;
-        };
-        if !(ref_name.is_head() || ref_name.is_tag()) {
-            continue;
-        }
-        remote_refs.insert(ref_name, oid);
-        if !oid.is_null() && seen_remote_oids.insert(oid) {
-            unique_remote_oids.push(oid);
-        }
-    }
+    let (remote_refs, unique_remote_oids) = compute::extract_public_refs_and_oids(&discovery);
     let remote_default_branch = discovery.default_branch();
 
     let current = svc.meta.list_refs(&repo.did).await?;
@@ -476,6 +430,7 @@ async fn fetch_and_apply_mirror(
             .into_iter()
             .map(|loc| loc.oid)
             .collect();
+
         unique_remote_oids
             .into_iter()
             .filter(|oid| !present.contains(oid))
@@ -490,10 +445,8 @@ async fn fetch_and_apply_mirror(
         });
     }
 
-    let mut objects_fetched = 0u64;
-    let mut remote_pack_cleanup: Option<String> = None;
-    let push_pack = if missing_wants.is_empty() {
-        None
+    let (push_pack, objects_fetched, remote_pack_cleanup) = if missing_wants.is_empty() {
+        (None, 0u64, None)
     } else {
         let haves = collect_local_haves(&current);
         let pack_bytes = fetch_remote_pack(
@@ -506,52 +459,25 @@ async fn fetch_and_apply_mirror(
             &svc.config.pack_limits,
         )
         .await?;
-        let raw_len = pack_bytes.len() as u64;
-        svc.enforce_storage_quota(repo, raw_len).await?;
 
-        let pack_id = svc.next_tid().to_string();
         let reader = svc.pack_reader(repo);
-        let ingested = ingest_pack(
+        let (pack, remote_key) = compute::ingest_and_store_pack(
+            svc,
+            repo,
             pack_bytes,
-            &pack_id,
-            repo.object_format,
-            svc.config.pack_limits,
-            Some(&reader),
-            &missing_wants,
-        )
-        .await?;
-        let byte_size = ingested.pack_bytes.len() as u64;
-        if byte_size > raw_len {
-            svc.enforce_storage_quota(repo, byte_size).await?;
-        }
-        objects_fetched = ingested.object_count;
-
-        let (inline_bytes, remote_key) = compute::store_pack_inline_or_remote(
-            svc.objects.as_ref(),
-            &repo.did,
-            &pack_id,
-            ingested.pack_bytes,
-        )
-        .await?;
-        remote_pack_cleanup = remote_key;
-
-        let meta = PackMeta {
-            pack_id,
-            level: 0,
-            byte_size,
-            object_count: ingested.object_count,
-            inline_bytes,
-            state: PackState::Active,
-            created_at_secs: svc.now_unix_seconds(),
-            clean: false,
-        };
-        Some(PushPack {
-            meta,
-            index: PackIndex::Inline {
-                objects: ingested.objects,
-                commits: ingested.commits,
+            compute::PackIngestSpec {
+                object_format: repo.object_format,
+                level: 0,
+                clean_if_remote: false,
+                reader: Some(&reader),
+                required_targets: &missing_wants,
             },
-        })
+        )
+        .await?;
+
+        let count = pack.meta.object_count;
+
+        (Some(pack), count, remote_key)
     };
 
     let refs_updated = ref_updates.len() as u64;
@@ -576,6 +502,7 @@ async fn fetch_and_apply_mirror(
         if let Some(key) = remote_pack_cleanup {
             compute::delete_staged_objects_best_effort(svc, &repo.did, &[key]).await;
         }
+
         return Err(err);
     }
 
@@ -591,16 +518,8 @@ async fn fetch_and_apply_mirror(
     maintenance::schedule_compaction_if_needed(svc, &repo.did, "pull mirror sync").await;
 
     if mirror.emit_push_event && !ref_updates.is_empty() {
-        commit::emit_push_event_best_effort(
-            svc,
-            &repo.did,
-            repo.visibility,
-            &repo.owner,
-            &ref_updates,
-            &[],
-        )
-        .await;
-        let _ = spindle::notify_spindle_push_best_effort(svc, repo, &repo.owner, &ref_updates, &[])
+        let _ = svc
+            .notify_git_ref_updates(repo, &repo.owner, &ref_updates, &[])
             .await;
     }
 

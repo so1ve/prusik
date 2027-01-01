@@ -11,7 +11,7 @@ pub use git::{
 };
 use http::{Method, StatusCode};
 pub use prusik_git::{RECEIVE_PACK_REQUEST_MIME, UPLOAD_PACK_REQUEST_MIME};
-use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, BatchRequest, LfsError, LfsErrorBody};
+use prusik_protocol::lfs::{BATCH_MEDIA_TYPE, LfsError, LfsErrorBody};
 use prusik_types::{AccountDid, WireError};
 
 use crate::KnotService;
@@ -26,6 +26,7 @@ fn parse_info_refs_service(req: &CoreRequest) -> CoreResult<GitInfoRefsService> 
             "missing service query parameter",
         ));
     };
+
     match service.as_str() {
         "git-upload-pack" => Ok(GitInfoRefsService::UploadPack),
         "git-receive-pack" => Ok(GitInfoRefsService::ReceivePack),
@@ -38,7 +39,7 @@ fn parse_info_refs_service(req: &CoreRequest) -> CoreResult<GitInfoRefsService> 
 /// Transfer protocol surface mapping domain [`TransferAuthError`] values onto
 /// Git Smart HTTP or Git LFS HTTP error responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TransferSurface {
+enum TransferSurface {
     Git,
     Lfs,
 }
@@ -51,40 +52,30 @@ impl TransferSurface {
         }
     }
 
-    fn not_found(self) -> CoreResponse {
-        match self {
-            Self::Git => CoreResponse::wire_error(&WireError::repo_not_found(
-                "repository not found on this knot",
-            )),
-            Self::Lfs => CoreResponse::lfs_error(&LfsError::NotFound),
-        }
-    }
-
-    fn forbidden_write(self) -> CoreResponse {
-        match self {
-            Self::Git => CoreResponse::wire_error(&WireError::forbidden(
-                "not authorized to push to this repository",
-            )),
-            Self::Lfs => CoreResponse::bytes(
+    fn auth_error(self, err: TransferAuthError) -> CoreResponse {
+        match (self, err) {
+            (_, TransferAuthError::Unauthorized(msg)) => self.unauthorized(&msg),
+            (Self::Git, TransferAuthError::NotFound) => CoreResponse::wire_error(
+                &WireError::repo_not_found("repository not found on this knot"),
+            ),
+            (Self::Lfs, TransferAuthError::NotFound) => {
+                CoreResponse::lfs_error(&LfsError::NotFound)
+            }
+            (Self::Git, TransferAuthError::ForbiddenWrite) => CoreResponse::wire_error(
+                &WireError::forbidden("not authorized to push to this repository"),
+            ),
+            (Self::Lfs, TransferAuthError::ForbiddenWrite) => CoreResponse::bytes(
                 StatusCode::FORBIDDEN,
                 BATCH_MEDIA_TYPE,
                 LfsErrorBody::new("not authorized to upload LFS objects to this repository")
                     .to_json_bytes(),
             ),
-        }
-    }
-
-    fn auth_error(self, err: TransferAuthError) -> CoreResponse {
-        match err {
-            TransferAuthError::Unauthorized(msg) => self.unauthorized(&msg),
-            TransferAuthError::NotFound => self.not_found(),
-            TransferAuthError::ForbiddenWrite => self.forbidden_write(),
-            TransferAuthError::Wire(err) => CoreResponse::wire_error(&err),
+            (_, TransferAuthError::Wire(err)) => CoreResponse::wire_error(&err),
         }
     }
 }
 
-pub(super) async fn authorize_read(
+async fn authorize_read(
     svc: &KnotService,
     req: &CoreRequest,
     target: &ResolvedGitTarget,
@@ -96,7 +87,7 @@ pub(super) async fn authorize_read(
         .map_err(|err| surface.auth_error(err))
 }
 
-pub(super) async fn authorize_write(
+async fn authorize_write(
     svc: &KnotService,
     req: &CoreRequest,
     target: &ResolvedGitTarget,
@@ -111,7 +102,7 @@ pub(super) async fn authorize_write(
 /// Resolves a Git Smart HTTP or LFS route target, emitting identical `401`
 /// Basic challenges for anonymous callers on missing repositories to avoid
 /// private-repo existence probes.
-pub(super) async fn resolve_route_repo_for_surface(
+async fn resolve_route_repo_for_surface(
     svc: &KnotService,
     seg1: &str,
     seg2: Option<&str>,
@@ -131,7 +122,7 @@ pub(super) async fn resolve_route_repo_for_surface(
         })
 }
 
-pub(super) enum TransferRouteKind {
+pub enum TransferRouteKind {
     InfoRefs,
     UploadPack,
     ReceivePack,
@@ -164,20 +155,10 @@ impl TransferRouteKind {
     }
 }
 
-pub(super) struct ParsedTransferRoute {
-    pub(super) seg1: String,
-    pub(super) seg2: Option<String>,
-    pub(super) kind: TransferRouteKind,
-}
-
-enum ValidatedTransferRoute {
-    InfoRefs(GitInfoRefsService),
-    UploadPack,
-    ReceivePack,
-    UploadArchive,
-    LfsBatch(BatchRequest),
-    LfsVerify,
-    LfsObject { oid: String },
+pub struct ParsedTransferRoute {
+    seg1: String,
+    seg2: Option<String>,
+    pub kind: TransferRouteKind,
 }
 
 fn parse_route_suffix(suffix: &[&str]) -> Option<TransferRouteKind> {
@@ -197,13 +178,14 @@ fn parse_route_suffix(suffix: &[&str]) -> Option<TransferRouteKind> {
 
 /// Decodes and classifies a URL path against Git Smart HTTP and Git LFS route
 /// patterns (`/{did}/...` and `/{owner}/{name}/...`).
-pub(super) fn parse_git_lfs_route(path: &str) -> CoreResult<Option<ParsedTransferRoute>> {
+pub fn parse_git_lfs_route(path: &str) -> CoreResult<Option<ParsedTransferRoute>> {
     let trimmed = path.trim_start_matches('/');
     let raw_segments: Vec<&str> = trimmed.split('/').collect();
     let mut segments = Vec::with_capacity(raw_segments.len());
     for seg in raw_segments {
         segments.push(decode_path_segment(seg)?);
     }
+
     let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
 
     if segs.len() >= 2
@@ -232,30 +214,8 @@ pub(super) fn parse_git_lfs_route(path: &str) -> CoreResult<Option<ParsedTransfe
     Ok(None)
 }
 
-/// Validates request syntax before repository lookup so malformed `?service=`
-/// queries or LFS batch bodies cannot distinguish missing repositories from
-/// existing private repositories.
-fn validate_transfer_route(
-    kind: TransferRouteKind,
-    req: &CoreRequest,
-) -> Result<ValidatedTransferRoute, CoreResponse> {
-    match kind {
-        TransferRouteKind::InfoRefs => parse_info_refs_service(req)
-            .map(ValidatedTransferRoute::InfoRefs)
-            .map_err(|err| CoreResponse::wire_error(&err)),
-        TransferRouteKind::UploadPack => Ok(ValidatedTransferRoute::UploadPack),
-        TransferRouteKind::ReceivePack => Ok(ValidatedTransferRoute::ReceivePack),
-        TransferRouteKind::UploadArchive => Ok(ValidatedTransferRoute::UploadArchive),
-        TransferRouteKind::LfsBatch => domain_lfs::parse_batch_request(&req.body)
-            .map(ValidatedTransferRoute::LfsBatch)
-            .map_err(|err| CoreResponse::lfs_error(&err)),
-        TransferRouteKind::LfsVerify => Ok(ValidatedTransferRoute::LfsVerify),
-        TransferRouteKind::LfsObject { oid } => Ok(ValidatedTransferRoute::LfsObject { oid }),
-    }
-}
-
 /// Dispatches a Git Smart HTTP or Git LFS transfer request.
-pub(crate) async fn dispatch(
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     auth: TransferAuth<'_>,
@@ -265,15 +225,27 @@ pub(crate) async fn dispatch(
         Ok(None) => return CoreResponse::wire_error(&WireError::not_found("route not found")),
         Err(err) => return CoreResponse::wire_error(&err),
     };
-
     if !parsed.kind.allows_method(&req.method) {
         return CoreResponse::empty(StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    let surface = parsed.kind.surface();
-    let validated = match validate_transfer_route(parsed.kind, req) {
-        Ok(route) => route,
-        Err(resp) => return resp,
+    // Validate request syntax before repository lookup so malformed
+    // queries/bodies cannot distinguish missing repositories from existing
+    // private repositories.
+    let info_refs_service = match parsed.kind {
+        TransferRouteKind::InfoRefs => match parse_info_refs_service(req) {
+            Ok(s) => Some(s),
+            Err(err) => return CoreResponse::wire_error(&err),
+        },
+        _ => None,
+    };
+
+    let lfs_batch = match parsed.kind {
+        TransferRouteKind::LfsBatch => match domain_lfs::parse_batch_request(&req.body) {
+            Ok(b) => Some(b),
+            Err(err) => return CoreResponse::lfs_error(&err),
+        },
+        _ => None,
     };
 
     let has_caller_auth = match auth {
@@ -286,7 +258,7 @@ pub(crate) async fn dispatch(
         &parsed.seg1,
         parsed.seg2.as_deref(),
         has_caller_auth,
-        surface,
+        parsed.kind.surface(),
     )
     .await
     {
@@ -294,24 +266,22 @@ pub(crate) async fn dispatch(
         Err(resp) => return resp,
     };
 
-    match validated {
-        ValidatedTransferRoute::InfoRefs(service) => {
-            git::handle_git_info_refs(svc, req, target, service, auth).await
+    match parsed.kind {
+        TransferRouteKind::InfoRefs => {
+            git::handle_git_info_refs(svc, req, target, info_refs_service.unwrap(), auth).await
         }
-        ValidatedTransferRoute::UploadPack => {
-            git::handle_git_upload_pack(svc, req, target, auth).await
-        }
-        ValidatedTransferRoute::ReceivePack => {
+        TransferRouteKind::UploadPack => git::handle_git_upload_pack(svc, req, target, auth).await,
+        TransferRouteKind::ReceivePack => {
             git::handle_git_receive_pack(svc, req, target, auth).await
         }
-        ValidatedTransferRoute::UploadArchive => {
+        TransferRouteKind::UploadArchive => {
             git::handle_git_upload_archive(svc, req, target, auth).await
         }
-        ValidatedTransferRoute::LfsBatch(batch_req) => {
-            lfs::handle_lfs_batch(svc, req, target, batch_req, auth).await
+        TransferRouteKind::LfsBatch => {
+            lfs::handle_lfs_batch(svc, req, target, lfs_batch.unwrap(), auth).await
         }
-        ValidatedTransferRoute::LfsVerify => lfs::handle_lfs_verify(svc, req, target, auth).await,
-        ValidatedTransferRoute::LfsObject { oid } => {
+        TransferRouteKind::LfsVerify => lfs::handle_lfs_verify(svc, req, target, auth).await,
+        TransferRouteKind::LfsObject { oid } => {
             lfs::handle_lfs_object(svc, req, target, &oid, auth).await
         }
     }

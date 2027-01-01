@@ -13,6 +13,7 @@ use crate::store::publish::{NotifyTarget, post_notify_xrpc_best_effort};
 /// Maximum serialized JSON payload size (8 KiB) for outbound spindle
 /// `org.tangled.event.notifyEvent` push notifications.
 pub const MAX_SPINDLE_EVENT_BYTES: usize = 8 * 1024;
+
 /// Maximum UTF-8 scalar values echoed from a spindle `ci.message` onto
 /// `git-receive-pack` sideband channel 2.
 pub const MAX_SPINDLE_MESSAGE_CHARS: usize = 1_000;
@@ -47,6 +48,7 @@ pub async fn notify_spindle_push_best_effort(
             return Vec::new();
         }
     };
+
     let public_updates: Vec<&RefUpdate> = updates
         .iter()
         .filter(|upd| upd.name.is_head() || upd.name.is_tag())
@@ -54,9 +56,11 @@ pub async fn notify_spindle_push_best_effort(
     if public_updates.is_empty() {
         return Vec::new();
     }
+
     let Some(spindle_endpoint) = policy::resolve_spindle_endpoint(svc, &spindle).await else {
         return Vec::new();
     };
+
     let endpoint_str = spindle_endpoint.as_str().to_owned();
     let client = match svc.xrpc(spindle_endpoint) {
         Ok(client) => client,
@@ -68,9 +72,11 @@ pub async fn notify_spindle_push_best_effort(
                 error = %err,
                 "skipping invalid spindle endpoint URL for notifyEvent"
             );
+
             return Vec::new();
         }
     };
+
     let null = repo.object_format.null_oid();
     let mut progress_messages = Vec::new();
 
@@ -87,18 +93,9 @@ pub async fn notify_spindle_push_best_effort(
                 push_options: push_options.to_vec(),
             },
         };
-        let mut body_json = match serde_json::to_string(&payload) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(
-                    repo = %repo.did,
-                    spindle = %spindle,
-                    ref_name = %upd.name,
-                    error = %err,
-                    "failed to serialize spindle notifyEvent payload"
-                );
-                continue;
-            }
+
+        let Ok(mut body_json) = serde_json::to_string(&payload) else {
+            continue;
         };
         if body_json.len() > MAX_SPINDLE_EVENT_BYTES && !payload.event.push_options.is_empty() {
             tracing::warn!(
@@ -109,20 +106,12 @@ pub async fn notify_spindle_push_best_effort(
                 "spindle notifyEvent payload exceeds byte limit; dropping pushOptions"
             );
             payload.event.push_options.clear();
-            match serde_json::to_string(&payload) {
-                Ok(s) => body_json = s,
-                Err(err) => {
-                    tracing::warn!(
-                        repo = %repo.did,
-                        spindle = %spindle,
-                        ref_name = %upd.name,
-                        error = %err,
-                        "failed to re-serialize spindle notifyEvent payload without pushOptions"
-                    );
-                    continue;
-                }
-            }
+            let Ok(shrunk) = serde_json::to_string(&payload) else {
+                continue;
+            };
+            body_json = shrunk;
         }
+
         if body_json.len() > MAX_SPINDLE_EVENT_BYTES {
             tracing::warn!(
                 repo = %repo.did,

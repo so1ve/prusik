@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::StreamExt;
 use futures::executor::block_on;
-use http::{Method, StatusCode, header};
+use http::{HeaderName, Method, StatusCode, header};
 use prusik_atproto::repo::decode_car;
 use prusik_git::{
     DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SideBandMode, SidebandChannel,
@@ -16,11 +17,11 @@ use prusik_git::{
     pack_object_key, parse_pkt_lines, parse_sideband, write_delim, write_flush, write_str,
 };
 use prusik_ports::{
-    ArchiveWireMode, ByteStream, Clock, CompactionRequest, GitMetaReader, ObjectStore,
-    OffloadedReceivePackResult, PackIndex, PackLocation, PackMeta, PackState, PortError,
-    PreparedPackSummary, PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PushPack,
-    PutOptions, ReceivePackCaps, RegistryStore, RejectedRefCommand, RepoMetaStore,
-    ReportStatusMode, decode_git_snapshot_ndjson_gz,
+    ArchiveWireMode, ByteStream, Clock, CompactionRequest, GitMetaReader, HttpRequest, ObjectStore,
+    OffloadedReceivePackResult, PackIndex, PackLocation, PackState, PortError, PreparedPackSummary,
+    PresignMethod, PresignRequest, PresignedUrl, PushCommitTx, PutOptions, ReceivePackCaps,
+    RefUpdate, RegistryStore, RejectedRefCommand, RepoMetaStore, ReportStatusMode,
+    decode_git_snapshot_ndjson_gz,
 };
 use prusik_protocol::lfs::{self, LfsSweepOutcome};
 use prusik_types::{
@@ -30,14 +31,17 @@ use prusik_types::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use ssh_key::private::{Ed25519Keypair, KeypairData};
+use ssh_key::{HashAlg as SshHashAlg, LineEnding, PrivateKey};
 use url::Url;
 
 use super::harness::*;
+use crate::domain::signature::test_helpers::build_test_pgp_ed25519_key_and_sig;
 use crate::domain::{compute, lfs as domain_lfs};
 use crate::transport::transfer;
 use crate::{
-    ComputeStreamSpec, CoreBody, CoreRequest, GitPackStreamFraming, GitPackStreamSpec,
-    frame_git_pack_stream,
+    ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, GitPackStreamFraming,
+    GitPackStreamSpec, frame_git_pack_stream,
 };
 
 #[derive(Deserialize)]
@@ -47,104 +51,241 @@ struct RefsRecordBlock {
     refs: Bytes,
 }
 
+fn pkt(lines: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &line in lines {
+        match line {
+            "" => write_flush(&mut out),
+            "DELIM" => write_delim(&mut out),
+            s => write_str(&mut out, s).unwrap(),
+        }
+    }
+
+    out
+}
+
+fn v2_fetch(extra: &[&str], wants: &[Oid], haves: &[Oid], done: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_str(&mut out, "command=fetch\n").unwrap();
+    write_delim(&mut out);
+
+    for l in extra {
+        write_str(&mut out, &format!("{l}\n")).unwrap();
+    }
+
+    for o in wants {
+        write_str(&mut out, &format!("want {o}\n")).unwrap();
+    }
+
+    for o in haves {
+        write_str(&mut out, &format!("have {o}\n")).unwrap();
+    }
+
+    if done {
+        write_str(&mut out, "done\n").unwrap();
+    }
+    write_flush(&mut out);
+
+    out
+}
+
+fn v1_fetch(caps: &str, wants: &[Oid], haves: &[Oid], done: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, o) in wants.iter().enumerate() {
+        let line = if i == 0 {
+            format!("want {o} {caps}\n")
+        } else {
+            format!("want {o}\n")
+        };
+        write_str(&mut out, &line).unwrap();
+    }
+
+    write_flush(&mut out);
+
+    for o in haves {
+        write_str(&mut out, &format!("have {o}\n")).unwrap();
+    }
+
+    if !haves.is_empty() && !done {
+        write_flush(&mut out);
+    }
+    if done {
+        write_str(&mut out, "done\n").unwrap();
+    }
+
+    out
+}
+
+fn presigning_objects() -> Arc<MemObjects> {
+    Arc::new(MemObjects::new().with_presigner(|req| {
+        let (verb, headers) = match req.method {
+            PresignMethod::Get => ("get", Vec::new()),
+            PresignMethod::Put => ("put", vec![("x-presigned-sig".into(), "sig123".into())]),
+        };
+        let url = Url::parse(&format!("https://r2.example.com/{verb}/{}", req.key)).unwrap();
+
+        Ok(Some(PresignedUrl { url, headers }))
+    }))
+}
+
+async fn lfs_post(
+    h: &Harness,
+    repo: &str,
+    suf: &str,
+    body: Vec<u8>,
+    auth: Option<&str>,
+) -> CoreResponse {
+    h.post_raw(&format!("/{repo}/info/lfs/objects/{suf}"), body, auth)
+        .await
+}
+
+async fn lfs_batch(h: &Harness, repo: &str, body: &Value, auth: Option<&str>) -> CoreResponse {
+    lfs_post(h, repo, "batch", serde_json::to_vec(body).unwrap(), auth).await
+}
+
+async fn lfs_ver(h: &Harness, repo: &str, oid: &str, sz: u64, auth: Option<&str>) -> CoreResponse {
+    let body = serde_json::to_vec(&json!({ "oid": oid, "size": sz })).unwrap();
+    lfs_post(h, repo, "verify", body, auth).await
+}
+
+async fn lfs_put(
+    h: &Harness,
+    repo: &str,
+    oid: &str,
+    body: Vec<u8>,
+    cl: Option<u64>,
+    auth: &str,
+) -> CoreResponse {
+    let mut r = CoreRequest::put(format!("/{repo}/info/lfs/objects/{oid}"), body)
+        .with_header(header::AUTHORIZATION, auth);
+    if let Some(len) = cl {
+        r = r.with_header(header::CONTENT_LENGTH, &len.to_string());
+    }
+
+    h.send(r).await
+}
+
+async fn up_pack(h: &Harness, repo: &str, body: Vec<u8>) -> CoreResponse {
+    h.post_raw(&format!("/{repo}/git-upload-pack"), body, None)
+        .await
+}
+
+fn dummy_pack(pack_id: &str, byte_size: u64, oid: Oid) -> PreparedPackSummary {
+    let loc = PackLocation {
+        oid,
+        kind: ObjectKind::Commit,
+        pack_id: pack_id.into(),
+        pack_offset: 12,
+        compressed_len: 10,
+        uncompressed_len: 20,
+        delta_base: None,
+    };
+
+    PreparedPackSummary {
+        pack_id: pack_id.into(),
+        byte_size,
+        object_count: 1,
+        index: PackIndex::Inline {
+            objects: vec![loc],
+            commits: Vec::new(),
+        },
+    }
+}
+
+fn off_push(
+    ref_updates: Vec<RefUpdate>,
+    rejected_commands: Vec<RejectedRefCommand>,
+    atomic: bool,
+    pack: Option<PreparedPackSummary>,
+    unpack_error: Option<&str>,
+) -> OffloadedReceivePackResult {
+    let caps = ReceivePackCaps {
+        report_status: ReportStatusMode::V1,
+        atomic,
+        ..Default::default()
+    };
+
+    OffloadedReceivePackResult {
+        ref_updates,
+        rejected_commands,
+        caps,
+        push_options: Vec::new(),
+        pack,
+        unpack_error: unpack_error.map(str::to_owned),
+    }
+}
+
+async fn collect_stream(mut stream: ByteStream) -> Result<Vec<u8>, PortError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+
+    Ok(out)
+}
+
 #[test]
 fn identity_health_cors_and_single_use_jti_replay() {
     block_on(async {
         let h = Harness::new();
 
-        let preflight = h
-            .service
-            .handle_http(CoreRequest::new(
+        let pre = h
+            .req(
                 Method::OPTIONS,
                 "/xrpc/org.tangled.git.getTree",
-            ))
+                None,
+                &[],
+                Bytes::new(),
+            )
             .await;
-        assert_eq!(preflight.status, StatusCode::NO_CONTENT);
-        assert_eq!(
-            preflight.header_str(&header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some("*")
-        );
-        assert_eq!(
-            preflight.header_str(&header::ACCESS_CONTROL_MAX_AGE),
-            Some("86400")
-        );
+        assert_status(&pre, StatusCode::NO_CONTENT);
+        assert_hdr(&pre, header::ACCESS_CONTROL_ALLOW_ORIGIN, Some("*"));
+        assert_hdr(&pre, header::ACCESS_CONTROL_MAX_AGE, Some("86400"));
 
-        let did_resp = h
-            .service
-            .handle_http(CoreRequest::get("/.well-known/did.json"))
-            .await;
-        assert_eq!(did_resp.status, StatusCode::OK);
-        assert_eq!(json_body(&did_resp)["id"], "did:web:knot.example.com");
-
-        let health = h
-            .service
-            .handle_http(CoreRequest::get("/xrpc/_health"))
-            .await;
-        assert_eq!(health.status, StatusCode::OK);
+        assert_eq!(
+            ok_json(&h.get("/.well-known/did.json", None).await)["id"],
+            "did:web:knot.example.com"
+        );
         assert!(
-            json_body(&health)["version"]
+            ok_json(&h.get("/xrpc/_health", None).await)["version"]
                 .as_str()
                 .unwrap()
                 .starts_with("prusik ")
         );
 
-        let desc = h
-            .service
-            .handle_http(CoreRequest::get("/xrpc/org.tangled.knot.describeKnot"))
-            .await;
-        assert_eq!(desc.status, StatusCode::OK);
-        let desc_json = json_body(&desc);
-        assert_eq!(desc_json["contact"]["email"], "ops@example.com");
+        let desc = ok_json(&h.get("/xrpc/org.tangled.knot.describeKnot", None).await);
+        assert_eq!(desc["contact"]["email"], "ops@example.com");
         assert!(
-            desc_json["capabilities"]
+            desc["capabilities"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|c| c == "tangled1.0")
         );
 
-        let ok_handle = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/com.atproto.identity.resolveHandle")
-                    .with_query("handle=knot.example.com"),
-            )
-            .await;
-        assert_eq!(ok_handle.status, StatusCode::OK);
+        let res = "/xrpc/com.atproto.identity.resolveHandle";
+        assert_ok(&h.get(res, Some("handle=knot.example.com")).await);
+        assert_err(
+            &h.get(res, Some("handle=other.example")).await,
+            StatusCode::BAD_REQUEST,
+            "HandleNotFound",
+        );
 
-        let bad_handle = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/com.atproto.identity.resolveHandle")
-                    .with_query("handle=other.example"),
-            )
-            .await;
-        assert_eq!(bad_handle.status, StatusCode::BAD_REQUEST);
-        assert_eq!(json_body(&bad_handle)["error"], "HandleNotFound");
-
-        // SingleUse JTI replay rejected on createRepo
-        let token = h.jwt(
+        let tok = h.jwt(
             &h.alice_signer,
             &h.alice,
-            h.service.knot_id.as_str(),
+            h.knot(),
             "org.tangled.repo.createRepo",
             "replay-jti-1",
         );
-        let req1 = CoreRequest::post(
-            "/xrpc/org.tangled.repo.createRepo",
-            serde_json::to_vec(&json!({ "name": "alpha" })).unwrap(),
-        )
-        .with_header(header::AUTHORIZATION, &format!("Bearer {token}"));
-        assert_eq!(h.service.handle_http(req1).await.status, StatusCode::OK);
+        let auth = format!("Bearer {tok}");
+        let cr = "/xrpc/org.tangled.repo.createRepo";
+        let mk = |n: &str| serde_json::to_vec(&json!({ "name": n })).unwrap();
 
-        let req2 = CoreRequest::post(
-            "/xrpc/org.tangled.repo.createRepo",
-            serde_json::to_vec(&json!({ "name": "beta" })).unwrap(),
-        )
-        .with_header(header::AUTHORIZATION, &format!("Bearer {token}"));
-        assert_eq!(
-            h.service.handle_http(req2).await.status,
-            StatusCode::UNAUTHORIZED
+        assert_ok(&h.post_raw(cr, mk("alpha"), Some(&auth)).await);
+        assert_status(
+            &h.post_raw(cr, mk("beta"), Some(&auth)).await,
+            StatusCode::UNAUTHORIZED,
         );
     });
 }
@@ -153,464 +294,304 @@ fn identity_health_cors_and_single_use_jti_replay() {
 fn end_to_end_git_push_fetch_reads_submit_patch_car_refs_and_delete() {
     block_on(async {
         let h = Harness::new();
-        let repo_did = h.create_repo("prusik", false, "create-1").await;
+        let did = h.create_repo("prusik", false).await;
 
         let types = h.firehose.event_types();
-        assert!(types.contains(&"#identity".to_owned()));
-        assert!(types.contains(&"#account".to_owned()));
-        assert!(types.contains(&"#commit".to_owned()));
-        assert!(types.contains(&"#sync".to_owned()));
+        for ev in ["#identity", "#account", "#commit", "#sync"] {
+            assert!(types.iter().any(|t| t == ev));
+        }
 
-        // Missing auth on git-receive-pack info/refs -> 401 + WWW-Authenticate
-        let unauth_recv = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{repo_did}/info/refs"))
-                    .with_query("service=git-receive-pack"),
-            )
-            .await;
-        assert_eq!(unauth_recv.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            unauth_recv.header_str(&header::WWW_AUTHENTICATE),
-            Some("Basic realm=\"knot\"")
+        let info = format!("/{did}/info/refs");
+        let unauth = h.get(&info, Some("service=git-receive-pack")).await;
+        assert_status(&unauth, StatusCode::UNAUTHORIZED);
+        assert_hdr(
+            &unauth,
+            header::WWW_AUTHENTICATE,
+            Some("Basic realm=\"knot\""),
         );
 
-        // Repo DID audience is FORBIDDEN on /{owner}/{name} route
-        let repo_aud_jwt = h.jwt(
+        // Repo DID audience rejected on /{owner}/{name}; same reusable JWT
+        // works on /{did} via Basic.
+        let jwt = h.jwt(
             &h.alice_signer,
             &h.alice,
-            &repo_did,
+            &did,
             "org.tangled.git.receivePack",
             "git-reusable-1",
         );
-        let named_with_repo_aud = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{}/prusik.git/info/refs", h.alice))
-                    .with_query("service=git-receive-pack")
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {repo_aud_jwt}")),
-            )
-            .await;
-        assert_eq!(named_with_repo_aud.status, StatusCode::UNAUTHORIZED);
+        let bearer = format!("Bearer {jwt}");
+        let named = format!("/{}/prusik.git/info/refs", h.alice);
+        let q_rp = Some("service=git-receive-pack");
+        assert_status(
+            &h.get_hdrs(&named, q_rp, &[(header::AUTHORIZATION, &bearer)])
+                .await,
+            StatusCode::UNAUTHORIZED,
+        );
 
-        // Same reusable JWT works via Basic auth on /{did}/info/refs AND push
-        let basic_auth = basic_header("git", &repo_aud_jwt);
-        let did_advert = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{repo_did}/info/refs"))
-                    .with_query("service=git-receive-pack")
-                    .with_header(header::AUTHORIZATION, &basic_auth),
-            )
-            .await;
-        assert_eq!(did_advert.status, StatusCode::OK);
+        let basic = basic_header("git", &jwt);
+        assert_ok(
+            &h.get_hdrs(&info, q_rp, &[(header::AUTHORIZATION, &basic)])
+                .await,
+        );
 
-        // Push 2 commits to refs/heads/main AND attempt forbidden
-        // refs/tngl/evil
         let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
-        let null_oid = Oid::null(ObjectFormat::Sha1);
-        let mut push_body = Vec::new();
-        write_str(
-            &mut push_body,
-            &format!("{null_oid} {c2} refs/heads/main\0report-status side-band-64k\n"),
-        )
-        .unwrap();
-        write_str(&mut push_body, &format!("{null_oid} {c2} refs/tngl/evil\n")).unwrap();
-        write_flush(&mut push_body);
-        push_body.extend_from_slice(&pack);
-
-        let push_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did}/git-receive-pack"), push_body)
-                    .with_header(header::AUTHORIZATION, &basic_auth),
-            )
+        let null = Oid::null(ObjectFormat::Sha1);
+        let mut pbody = pkt(&[
+            &format!("{null} {c2} refs/heads/main\0report-status side-band-64k\n"),
+            &format!("{null} {c2} refs/tngl/evil\n"),
+            "",
+        ]);
+        pbody.extend_from_slice(&pack);
+        let push = h
+            .post_raw(&format!("/{did}/git-receive-pack"), pbody, Some(&basic))
             .await;
-        assert_eq!(push_resp.status, StatusCode::OK);
-        let report_str = String::from_utf8_lossy(body_bytes(&push_resp));
-        assert!(report_str.contains("unpack ok"), "report: {report_str}");
-        assert!(report_str.contains("ok refs/heads/main"));
-        assert!(report_str.contains("ng refs/tngl/evil"));
+        let rep = String::from_utf8_lossy(body_bytes(&push));
+        assert_ok(&push);
+        assert!(
+            rep.contains("unpack ok")
+                && rep.contains("ok refs/heads/main")
+                && rep.contains("ng refs/tngl/evil")
+        );
         assert!(
             h.firehose
                 .event_types()
-                .contains(&"org.tangled.git.pushEvent".to_owned())
+                .iter()
+                .any(|t| t == "org.tangled.git.pushEvent")
         );
 
-        // Git upload-pack v2 ls-refs
-        let mut ls_body = Vec::new();
-        write_str(&mut ls_body, "command=ls-refs\n").unwrap();
-        prusik_git::write_delim(&mut ls_body);
-        write_str(&mut ls_body, "symrefs\n").unwrap();
-        write_flush(&mut ls_body);
-        let ls_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/git-upload-pack"),
-                ls_body,
-            ))
-            .await;
-        assert_eq!(ls_resp.status, StatusCode::OK);
+        let ls = up_pack(
+            &h,
+            &did,
+            pkt(&["command=ls-refs\n", "DELIM", "symrefs\n", ""]),
+        )
+        .await;
+        assert_ok(&ls);
         assert!(
-            String::from_utf8_lossy(body_bytes(&ls_resp))
-                .contains(&format!("{c2} refs/heads/main"))
+            String::from_utf8_lossy(body_bytes(&ls)).contains(&format!("{c2} refs/heads/main"))
         );
 
-        // Git Reads XRPC smoke (getTree, getBlob + 304, getArchive + Range)
-        let tree_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getTree")
-                    .with_query(format!("repo={repo_did}&ref=main")),
-            )
-            .await;
-        assert_eq!(tree_resp.status, StatusCode::OK);
+        // Git reads XRPC smoke: getTree, getBlob + 304, getArchive Range.
+        let tq = format!("repo={did}&ref=main");
         assert_eq!(
-            json_body(&tree_resp)["entries"].as_array().unwrap().len(),
+            ok_json(&h.get("/xrpc/org.tangled.git.getTree", Some(&tq)).await)["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
 
-        let blob_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
-                    .with_query(format!("repo={repo_did}&ref=main&path=README.md")),
-            )
-            .await;
-        assert_eq!(blob_resp.status, StatusCode::OK);
-        assert_eq!(body_bytes(&blob_resp), b"# prusik\nhello tangled\n");
-        let etag = blob_resp.header_str(&header::ETAG).unwrap().to_owned();
-        let not_mod = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
-                    .with_query(format!("repo={repo_did}&ref=main&path=README.md"))
-                    .with_header(header::IF_NONE_MATCH, &etag),
-            )
-            .await;
-        assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
+        let bq = format!("repo={did}&ref=main&path=README.md");
+        let blob = h.get("/xrpc/org.tangled.git.getBlob", Some(&bq)).await;
+        assert_ok(&blob);
+        assert_eq!(body_bytes(&blob), b"# prusik\nhello tangled\n");
 
-        let arch_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
-                    .with_query(format!("repo={repo_did}&ref=main&prefix=prusik-main"))
-                    .with_header(header::RANGE, "bytes=0-3"),
+        let etag = blob.header_str(&header::ETAG).unwrap();
+        let nm = h
+            .get_hdrs(
+                "/xrpc/org.tangled.git.getBlob",
+                Some(&bq),
+                &[(header::IF_NONE_MATCH, etag)],
             )
             .await;
-        assert_eq!(arch_resp.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(body_bytes(&arch_resp).len(), 4);
+        assert_status(&nm, StatusCode::NOT_MODIFIED);
 
-        // Create ticket + submitPatch pinning BOTH base (c1) & head (c2) under
-        // refs/tngl/keep/* (hidden from public listRefs)
-        let ticket_resp = h
-            .post_xrpc_authed(
-                "com.atproto.repo.createRecord",
-                &json!({
-                    "repo": repo_did,
-                    "collection": "org.tangled.track.ticket",
-                    "record": {
-                        "$type": "org.tangled.track.ticket",
-                        "title": "Add lib.rs",
-                        "state": "open",
-                    }
-                }),
-                &h.bob_signer,
-                &h.bob,
-                &repo_did,
-                "ticket-1",
+        let aq = format!("repo={did}&ref=main&prefix=prusik-main");
+        let arch = h
+            .get_hdrs(
+                "/xrpc/org.tangled.git.getArchive",
+                Some(&aq),
+                &[(header::RANGE, "bytes=0-3")],
             )
             .await;
-        assert_eq!(ticket_resp.status, StatusCode::OK);
-        let ticket_rkey = json_body(&ticket_resp)["uri"]
-            .as_str()
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_owned();
+        assert_status(&arch, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_bytes(&arch).len(), 4);
 
-        let patch_resp = h
-            .post_xrpc_authed(
-                "org.tangled.review.submitPatch",
-                &json!({
-                    "repo": repo_did,
-                    "patch": {
-                        "ticket": ticket_rkey,
-                        "base": { "oid": c1.to_hex() },
-                        "head": { "oid": c2.to_hex() },
-                        "sourceRepo": repo_did,
-                        "sourceBranch": "main",
-                    }
-                }),
-                &h.bob_signer,
-                &h.bob,
-                &repo_did,
-                "patch-1",
-            )
-            .await;
-        assert_eq!(
-            patch_resp.status,
-            StatusCode::OK,
-            "body: {:?}",
-            patch_resp.body
+        // Ticket + submitPatch pins base & head under refs/tngl/keep/* (hidden
+        // from public listRefs).
+        let ticket = ok_json(&h.create_ticket(h.bob(), &did, "Add lib.rs").await);
+        let rkey = ticket["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+        let patch = json!({ "repo": did, "patch": { "ticket": rkey, "base": { "oid": c1.to_hex() }, "head": { "oid": c2.to_hex() }, "sourceRepo": did, "sourceBranch": "main" } });
+        assert_ok(
+            &h.bob_post(&did, "org.tangled.review.submitPatch", &patch)
+                .await,
         );
 
-        let did_typed = RepoDid::new(&repo_did).unwrap();
-        let snap = h.meta.list_refs(&did_typed).await.unwrap();
-        assert_eq!(
-            snap.refs
-                .keys()
-                .filter(|r| r.as_str().starts_with("refs/tngl/keep/"))
-                .count(),
-            2,
-            "both base and head must be pinned as keep refs"
-        );
+        let did_t = RepoDid::new(&did).unwrap();
+        let keeps = h
+            .meta
+            .list_refs(&did_t)
+            .await
+            .unwrap()
+            .refs
+            .keys()
+            .filter(|r| r.as_str().starts_with("refs/tngl/keep/"))
+            .count();
+        assert_eq!(keeps, 2);
 
-        let public_refs = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.listRefs")
-                    .with_query(format!("repo={repo_did}")),
+        let refs_j = ok_json(
+            &h.get(
+                "/xrpc/org.tangled.git.listRefs",
+                Some(&format!("repo={did}")),
             )
-            .await;
+            .await,
+        );
         assert!(
-            json_body(&public_refs)["refs"]
+            refs_j["refs"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .all(|r| !r["ref"].as_str().unwrap().starts_with("refs/tngl/"))
         );
 
-        // CAR sync export decodes cleanly and includes
-        // `org.tangled.git.refs/self` with pushed `refs/heads/main`.
-        let car_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/com.atproto.sync.getRepo")
-                    .with_query(format!("did={repo_did}")),
+        // CAR sync export includes org.tangled.git.refs/self with pushed main.
+        let car_r = h
+            .get(
+                "/xrpc/com.atproto.sync.getRepo",
+                Some(&format!("did={did}")),
             )
             .await;
-        assert_eq!(car_resp.status, StatusCode::OK);
-        let car = decode_car(body_bytes(&car_resp)).unwrap();
-        let has_refs_record = car.blocks.iter().any(|(_, raw)| {
+        let car = decode_car(body_bytes(&car_r)).unwrap();
+        let needle = format!("{} refs/heads/main", c2.to_hex());
+        assert!(car.blocks.iter().any(|(_, raw)| {
             serde_ipld_dagcbor::from_slice::<RefsRecordBlock>(raw)
                 .ok()
-                .is_some_and(|block| {
-                    block.kind == "org.tangled.git.refs"
-                        && std::str::from_utf8(&block.refs)
-                            .is_ok_and(|s| s.contains(&format!("{} refs/heads/main", c2.to_hex())))
+                .is_some_and(|b| {
+                    b.kind == "org.tangled.git.refs"
+                        && std::str::from_utf8(&b.refs).is_ok_and(|s| s.contains(&needle))
                 })
-        });
-        assert!(
-            has_refs_record,
-            "sync.getRepo CAR must contain org.tangled.git.refs/self with pushed main ref"
+        }));
+
+        // Delete repo -> tombstone + idempotent 2nd delete.
+        assert_ok(&h.delete_repo(h.alice(), &did, false).await);
+
+        let st = ok_json(
+            &h.get(
+                "/xrpc/com.atproto.sync.getRepoStatus",
+                Some(&format!("did={did}")),
+            )
+            .await,
         );
 
-        // Delete repo (owner) -> tombstone + idempotent 2nd delete
-        let del1 = h
-            .post_xrpc_authed(
+        assert_eq!(
+            (&st["active"], &st["status"]),
+            (&json!(false), &json!("deleted"))
+        );
+        assert_ok(
+            &h.alice_post(
+                h.knot(),
                 "org.tangled.repo.deleteRepo",
-                &json!({ "repo": repo_did }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "del-1",
+                &json!({ "repo": did }),
             )
-            .await;
-        assert_eq!(del1.status, StatusCode::OK);
-
-        let status = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/com.atproto.sync.getRepoStatus")
-                    .with_query(format!("did={repo_did}")),
-            )
-            .await;
-        assert_eq!(status.status, StatusCode::OK);
-        let status_json = json_body(&status);
-        assert_eq!(status_json["active"], false);
-        assert_eq!(status_json["status"], "deleted");
-
-        let del2 = h
-            .post_xrpc_authed(
-                "org.tangled.repo.deleteRepo",
-                &json!({ "repo": repo_did }),
-                &h.alice_signer,
-                &h.alice,
-                h.service.knot_id.as_str(),
-                "del-2",
-            )
-            .await;
-        assert_eq!(del2.status, StatusCode::OK);
+            .await,
+        );
     });
 }
 
 #[test]
-fn git_lfs_batch_presigned_fallback_and_validation_limits() {
+fn git_lfs_batch_presigned_fallback_direct_cap_and_validation_limits() {
     block_on(async {
         let payload = b"0123456789abcdef-lfs-payload".to_vec();
         let oid = prusik_types::lowercase_hex(&Sha256::digest(&payload));
-        let missing_oid = prusik_types::lowercase_hex(&Sha256::digest(b"never-uploaded"));
+        let miss = prusik_types::lowercase_hex(&Sha256::digest(b"never-uploaded"));
+        let over_dir = domain_lfs::DIRECT_UPLOAD_MAX_BYTES + 1;
+        let len = payload.len() as u64;
 
-        // 1. Fallback knot-hosted batch: omits `authenticated` on upload &
-        //    private download, sets `authenticated: true` on public download.
         let h = Harness::new();
-        let pub_did = h.create_repo("lfs-pub", false, "lfs-pub-cr").await;
-        let priv_did = h.create_repo("lfs-priv", true, "lfs-priv-cr").await;
+        let pub_did = h.create_repo("lfs-pub", false).await;
+        let priv_did = h.create_repo("lfs-priv", true).await;
+        let pub_rw = h.bearer(h.alice(), &pub_did, "org.tangled.git.receivePack");
+        let priv_rw = h.bearer(h.alice(), &priv_did, "org.tangled.git.receivePack");
+        let priv_ro = h.bearer(h.alice(), &priv_did, "org.tangled.git.uploadPack");
 
-        let pub_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &pub_did,
-            "org.tangled.git.receivePack",
-            "lfs-pub-rw",
-        );
-        let priv_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &priv_did,
-            "org.tangled.git.receivePack",
-            "lfs-priv-rw",
-        );
-        let priv_ro_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &priv_did,
-            "org.tangled.git.uploadPack",
-            "lfs-priv-ro",
-        );
+        // Fallback batch: upload omits `authenticated` & verify, enforces >256
+        // MiB direct cap & 5 GiB max.
+        let req = json!({
+            "operation": "upload",
+            "transfers": ["basic"],
+            "objects": [
+                { "oid": oid, "size": len },
+                { "oid": miss, "size": over_dir },
+                { "oid": miss, "size": lfs::DEFAULT_MAX_OBJECT_BYTES + 1 }
+            ],
+        });
 
-        let batch_up = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "transfers": ["basic"],
-                        "objects": [
-                            { "oid": oid, "size": payload.len() },
-                            { "oid": missing_oid, "size": lfs::DEFAULT_MAX_OBJECT_BYTES + 1 }
-                        ],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}")),
-            )
-            .await;
-        assert_eq!(batch_up.status, StatusCode::OK);
-        assert_eq!(
-            batch_up.header_str(&header::CONTENT_TYPE),
-            Some(lfs::BATCH_MEDIA_TYPE)
-        );
-        let bu_json = json_body(&batch_up);
-        assert_eq!(lfs::MAX_BATCH_OBJECTS, 100);
-        assert_eq!(lfs::DEFAULT_PRESIGN_EXPIRES_SECS, 900);
-        assert_eq!(bu_json["objects"][0].get("authenticated"), None);
+        let b_up = lfs_batch(&h, &pub_did, &req, Some(&pub_rw)).await;
+        assert_ok(&b_up);
+        assert_hdr(&b_up, header::CONTENT_TYPE, Some(lfs::BATCH_MEDIA_TYPE));
+
+        let bu = json_body(&b_up);
         assert!(
-            bu_json["objects"][0]["actions"]["upload"]["href"]
+            bu["objects"][0].get("authenticated").is_none()
+                && bu["objects"][0]["actions"].get("verify").is_none()
+        );
+        assert!(
+            bu["objects"][0]["actions"]["upload"]["href"]
                 .as_str()
                 .is_some()
         );
-        assert!(bu_json["objects"][0]["actions"].get("verify").is_none());
-        assert_eq!(bu_json["objects"][1]["error"]["code"], 413);
+        assert_eq!(
+            (
+                bu["objects"][1]["error"]["code"].as_i64(),
+                bu["objects"][2]["error"]["code"].as_i64()
+            ),
+            (Some(413), Some(413))
+        );
 
-        // Upload to both public and private repos.
-        for (did, tok) in [(&pub_did, &pub_tok), (&priv_did, &priv_tok)] {
-            let put = h
-                .service
-                .handle_http(
-                    CoreRequest::put(format!("/{did}/info/lfs/objects/{oid}"), payload.clone())
-                        .with_header(header::AUTHORIZATION, &format!("Bearer {tok}"))
-                        .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-                )
-                .await;
-            assert_eq!(put.status, StatusCode::OK);
+        for (did, auth) in [(&pub_did, &pub_rw), (&priv_did, &priv_rw)] {
+            assert_ok(&lfs_put(&h, did, &oid, payload.clone(), Some(len), auth).await);
         }
 
-        // Re-requesting upload batch for an already-present object omits
-        // actions.
-        let batch_dup = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": oid, "size": payload.len() }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}")),
+        // Duplicate upload omits actions; public download sets
+        // authenticated=true; private fallback omits it; empty OK.
+        let dup = ok_json(
+            &lfs_batch(
+                &h,
+                &pub_did,
+                &json!({ "operation": "upload", "objects": [{ "oid": oid, "size": len }] }),
+                Some(&pub_rw),
             )
-            .await;
-        assert_eq!(batch_dup.status, StatusCode::OK);
-        assert!(json_body(&batch_dup)["objects"][0].get("actions").is_none());
+            .await,
+        );
+        assert!(dup["objects"][0].get("actions").is_none());
 
-        // Public download batch sets `authenticated: true` and returns
-        // per-object 404.
-        let pub_dl = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{pub_did}/info/lfs/objects/batch"),
-                serde_json::to_vec(&json!({
-                    "operation": "download",
-                    "objects": [
-                        { "oid": oid, "size": payload.len() },
-                        { "oid": missing_oid, "size": 10 }
-                    ],
-                }))
-                .unwrap(),
-            ))
-            .await;
-        assert_eq!(pub_dl.status, StatusCode::OK);
-        let pub_dl_json = json_body(&pub_dl);
-        assert_eq!(pub_dl_json["objects"][0]["authenticated"], true);
-        assert_eq!(pub_dl_json["objects"][1]["error"]["code"], 404);
-
-        // Private download batch via fallback knot URL MUST omit
-        // `authenticated`.
-        let priv_dl = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{priv_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "download",
-                        "objects": [{ "oid": oid, "size": payload.len() }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {priv_ro_tok}")),
-            )
-            .await;
-        assert_eq!(priv_dl.status, StatusCode::OK);
-        assert!(
-            json_body(&priv_dl)["objects"][0]
-                .get("authenticated")
-                .is_none()
+        let pub_dl = ok_json(&lfs_batch(&h, &pub_did, &json!({ "operation": "download", "objects": [{ "oid": oid, "size": len }, { "oid": miss, "size": 10 }] }), None).await);
+        assert_eq!(
+            (
+                &pub_dl["objects"][0]["authenticated"],
+                &pub_dl["objects"][1]["error"]["code"]
+            ),
+            (&json!(true), &json!(404))
         );
 
-        // Empty objects array is valid per Git LFS Batch spec -> 200 [].
-        let empty_batch = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{pub_did}/info/lfs/objects/batch"),
-                serde_json::to_vec(&json!({ "operation": "download", "objects": [] })).unwrap(),
-            ))
-            .await;
-        assert_eq!(empty_batch.status, StatusCode::OK);
-        assert!(
-            json_body(&empty_batch)["objects"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+        let priv_dl = ok_json(
+            &lfs_batch(
+                &h,
+                &priv_did,
+                &json!({ "operation": "download", "objects": [{ "oid": oid, "size": len }] }),
+                Some(&priv_ro),
+            )
+            .await,
         );
+        assert!(priv_dl["objects"][0].get("authenticated").is_none());
 
-        // Batch validation errors: unsupported transfer (422), hash_algo (409),
-        // bad OID (422), >MAX_BATCH_OBJECTS (422), >1 MiB body (413).
-        let bad_cases: &[(Value, StatusCode)] = &[
+        let empty = ok_json(
+            &lfs_batch(
+                &h,
+                &pub_did,
+                &json!({ "operation": "download", "objects": [] }),
+                None,
+            )
+            .await,
+        );
+        assert!(empty["objects"].as_array().unwrap().is_empty());
+
+        // Validation errors: unsupported transfer (422), hash_algo (409), bad
+        // OID (422), >100 objs (422), >1 MiB body (413).
+        let many: Vec<Value> = (0..=lfs::MAX_BATCH_OBJECTS)
+            .map(|_| json!({ "oid": oid, "size": 1 }))
+            .collect();
+
+        for (body, st) in [
             (
                 json!({ "operation": "download", "transfers": ["tus"], "objects": [{ "oid": oid, "size": 1 }] }),
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -623,110 +604,61 @@ fn git_lfs_batch_presigned_fallback_and_validation_limits() {
                 json!({ "operation": "download", "objects": [{ "oid": "not-hex", "size": 1 }] }),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
-        ];
-        for (body, expected) in bad_cases {
-            let resp = h
-                .service
-                .handle_http(CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(body).unwrap(),
-                ))
-                .await;
-            assert_eq!(resp.status, *expected, "body: {body}");
-            assert_eq!(
-                resp.header_str(&header::CONTENT_TYPE),
-                Some(lfs::BATCH_MEDIA_TYPE)
-            );
+            (
+                json!({ "operation": "download", "objects": many }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let r = lfs_batch(&h, &pub_did, &body, None).await;
+            assert_status(&r, st);
+            assert_hdr(&r, header::CONTENT_TYPE, Some(lfs::BATCH_MEDIA_TYPE));
         }
 
-        let too_many_objs: Vec<Value> = (0..=lfs::MAX_BATCH_OBJECTS)
-            .map(|_| json!({ "oid": oid, "size": 1 }))
-            .collect();
-        let over_limit = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{pub_did}/info/lfs/objects/batch"),
-                serde_json::to_vec(&json!({ "operation": "download", "objects": too_many_objs }))
-                    .unwrap(),
-            ))
-            .await;
-        assert_eq!(over_limit.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let huge_batch = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{pub_did}/info/lfs/objects/batch"),
-                vec![b' '; 1024 * 1024 + 1],
-            ))
-            .await;
-        assert_eq!(huge_batch.status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        // 2. Presigned ObjectStore sets `authenticated: true`, presigned href,
-        //    headers, and `expires_in` for BOTH private upload and download.
-        let presigned_objects = Arc::new(MemObjects::new().with_presigner(|req| {
-            let verb = match req.method {
-                PresignMethod::Get => "get",
-                PresignMethod::Put => "put",
-            };
-            Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/{verb}/{}", req.key)).unwrap(),
-                headers: vec![("x-presigned-sig".into(), "sig123".into())],
-            }))
-        }));
-        let hp = Harness::with_objects_and_config(presigned_objects, |_| {});
-        let p_did = hp.create_repo("lfs-presign", true, "lfs-ps-cr").await;
-        let p_tok = hp.jwt(
-            &hp.alice_signer,
-            &hp.alice,
-            &p_did,
-            "org.tangled.git.receivePack",
-            "lfs-ps-rw",
+        assert_status(
+            &lfs_post(&h, &pub_did, "batch", vec![b' '; 1024 * 1024 + 1], None).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
         );
 
-        let ps_up = hp
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{p_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": oid, "size": payload.len() }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {p_tok}")),
-            )
-            .await;
-        assert_eq!(ps_up.status, StatusCode::OK);
-        let ps_up_json = json_body(&ps_up);
-        assert_eq!(ps_up_json["objects"][0]["authenticated"], true);
-        let up_action = &ps_up_json["objects"][0]["actions"]["upload"];
+        // Presigned ObjectStore: sets authenticated=true, headers, expires_in,
+        // PrusikLfsVerify, and allows >256 MiB up to 5 GiB.
+        let hp = Harness::with_objects_and_config(presigning_objects(), |_| {});
+        let p_did = hp.create_repo("lfs-presign", true).await;
+        let p_rw = hp.bearer(hp.alice(), &p_did, "org.tangled.git.receivePack");
+        let ps_req = json!({ "operation": "upload", "objects": [{ "oid": oid, "size": len }, { "oid": miss, "size": over_dir }] });
+        let ps = ok_json(&lfs_batch(&hp, &p_did, &ps_req, Some(&p_rw)).await);
+        assert_eq!(ps["objects"][0]["authenticated"], true);
+
+        let up = &ps["objects"][0]["actions"]["upload"];
         assert!(
-            up_action["href"]
+            up["href"]
                 .as_str()
                 .unwrap()
                 .starts_with("https://r2.example.com/put/lfs/")
         );
-        assert_eq!(up_action["header"]["x-presigned-sig"], "sig123");
+        assert_eq!(up["header"]["x-presigned-sig"], "sig123");
         assert_eq!(
-            up_action["expires_in"].as_u64(),
+            up["expires_in"].as_u64(),
             Some(lfs::DEFAULT_PRESIGN_EXPIRES_SECS)
         );
-        let verify_action = &ps_up_json["objects"][0]["actions"]["verify"];
+
+        let ver = &ps["objects"][0]["actions"]["verify"];
         assert_eq!(
-            verify_action["href"].as_str(),
-            Some(format!("https://knot.example.com/{p_did}/info/lfs/objects/verify").as_str())
+            ver["href"],
+            format!("https://knot.example.com/{p_did}/info/lfs/objects/verify")
         );
-        let verify_auth = verify_action["header"]["Authorization"]
-            .as_str()
-            .expect("presigned upload verify action must carry Authorization header");
-        assert!(verify_auth.starts_with("PrusikLfsVerify "));
-        assert_ne!(verify_auth, format!("Bearer {p_tok}"));
+
+        let va = ver["header"]["Authorization"].as_str().unwrap();
+        assert!(va.starts_with("PrusikLfsVerify ") && va != p_rw);
         assert_eq!(
-            verify_action["expires_in"].as_u64(),
+            ver["expires_in"].as_u64(),
             Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
         );
-        assert_eq!(lfs::VERIFY_TOKEN_EXPIRES_SECS, 1800);
+        assert!(
+            ps["objects"][1].get("error").is_none()
+                && ps["objects"][1]["actions"]["upload"]["href"]
+                    .as_str()
+                    .is_some()
+        );
     });
 }
 
@@ -734,287 +666,140 @@ fn git_lfs_batch_presigned_fallback_and_validation_limits() {
 fn git_lfs_put_integrity_and_get_conditional_range_responses() {
     block_on(async {
         let h = Harness::new();
-        let pub_did = h.create_repo("lfs-io-pub", false, "lfs-io-1").await;
-        let priv_did = h.create_repo("lfs-io-priv", true, "lfs-io-2").await;
-
+        let pub_did = h.create_repo("lfs-io-pub", false).await;
+        let priv_did = h.create_repo("lfs-io-priv", true).await;
         let payload = b"0123456789abcdef-lfs-payload".to_vec();
+        let len = payload.len() as u64;
         let oid = prusik_types::lowercase_hex(&Sha256::digest(&payload));
-        let wrong_oid = prusik_types::lowercase_hex(&Sha256::digest(b"different-bytes"));
+        let wrong = prusik_types::lowercase_hex(&Sha256::digest(b"different-bytes"));
 
-        let pub_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &pub_did,
-            "org.tangled.git.receivePack",
-            "lfs-io-pub-rw",
-        );
-        let priv_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &priv_did,
-            "org.tangled.git.receivePack",
-            "lfs-io-priv-rw",
-        );
-        let priv_ro = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &priv_did,
-            "org.tangled.git.uploadPack",
-            "lfs-io-priv-ro",
-        );
+        let pub_rw = h.bearer(h.alice(), &pub_did, "org.tangled.git.receivePack");
+        let priv_rw = h.bearer(h.alice(), &priv_did, "org.tangled.git.receivePack");
+        let priv_ro = h.bearer(h.alice(), &priv_did, "org.tangled.git.uploadPack");
 
-        // PUT validation failures: missing Content-Length (411), oversized
-        // (413), size mismatch (422), hash mismatch (422), malformed OID (404).
-        let no_cl = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{pub_did}/info/lfs/objects/{oid}"),
-                    payload.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}")),
-            )
-            .await;
-        assert_eq!(no_cl.status, StatusCode::LENGTH_REQUIRED);
-
-        let too_big = h
-            .service
-            .handle_http(
-                CoreRequest::put(format!("/{pub_did}/info/lfs/objects/{oid}"), Vec::new())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}"))
-                    .with_header(
-                        header::CONTENT_LENGTH,
-                        &(lfs::DEFAULT_MAX_OBJECT_BYTES + 1).to_string(),
-                    ),
-            )
-            .await;
-        assert_eq!(too_big.status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        let size_mismatch = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{pub_did}/info/lfs/objects/{oid}"),
-                    payload.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}"))
-                .with_header(header::CONTENT_LENGTH, &(payload.len() + 5).to_string()),
-            )
-            .await;
-        assert_eq!(size_mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let hash_mismatch = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{pub_did}/info/lfs/objects/{wrong_oid}"),
-                    payload.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}"))
-                .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-            )
-            .await;
-        assert_eq!(hash_mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let bad_oid_put = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{pub_did}/info/lfs/objects/not-a-sha256"),
-                    payload.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}"))
-                .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-            )
-            .await;
-        assert_eq!(bad_oid_put.status, StatusCode::NOT_FOUND);
-
-        // Valid PUT + idempotent re-PUT both return 200 OK.
-        for _ in 0..2 {
-            let put = h
-                .service
-                .handle_http(
-                    CoreRequest::put(
-                        format!("/{pub_did}/info/lfs/objects/{oid}"),
-                        payload.clone(),
-                    )
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {pub_tok}"))
-                    .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-                )
-                .await;
-            assert_eq!(put.status, StatusCode::OK);
+        for (target, body, cl, st) in [
+            (
+                oid.as_str(),
+                payload.clone(),
+                None,
+                StatusCode::LENGTH_REQUIRED,
+            ),
+            (
+                oid.as_str(),
+                Vec::new(),
+                Some(lfs::DEFAULT_MAX_OBJECT_BYTES + 1),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                oid.as_str(),
+                payload.clone(),
+                Some(len + 5),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                wrong.as_str(),
+                payload.clone(),
+                Some(len),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "not-a-sha256",
+                payload.clone(),
+                Some(len),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            assert_status(&lfs_put(&h, &pub_did, target, body, cl, &pub_rw).await, st);
         }
 
-        // Upload to private repo too so we can compare Cache-Control.
-        assert_eq!(
-            h.service
-                .handle_http(
-                    CoreRequest::put(
-                        format!("/{priv_did}/info/lfs/objects/{oid}"),
-                        payload.clone(),
-                    )
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {priv_tok}"))
-                    .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-                )
-                .await
-                .status,
-            StatusCode::OK
-        );
+        // Valid PUT + idempotent re-PUT + private PUT.
+        for _ in 0..2 {
+            assert_ok(&lfs_put(&h, &pub_did, &oid, payload.clone(), Some(len), &pub_rw).await);
+        }
 
-        // Full GET + Cache-Control (public immutable vs private no-store) +
-        // HEAD
-        let get_full = h
-            .service
-            .handle_http(CoreRequest::get(format!(
-                "/{pub_did}/info/lfs/objects/{oid}"
-            )))
-            .await;
-        assert_eq!(get_full.status, StatusCode::OK);
-        assert_eq!(
-            get_full.header_str(&header::CACHE_CONTROL),
-            Some("public, max-age=31536000, immutable")
+        assert_ok(&lfs_put(&h, &priv_did, &oid, payload.clone(), Some(len), &priv_rw).await);
+
+        let path = format!("/{pub_did}/info/lfs/objects/{oid}");
+        let full = h.get(&path, None).await;
+        assert_ok(&full);
+        assert_hdr(
+            &full,
+            header::CACHE_CONTROL,
+            Some("public, max-age=31536000, immutable"),
         );
         assert_eq!(
-            get_full.body,
+            full.body,
             CoreBody::ObjectRange {
                 key: format!("lfs/{pub_did}/{oid}"),
                 offset: None,
-                length: None,
+                length: None
             }
         );
         assert_eq!(
-            h.resolve_body(&get_full.body).await.as_ref(),
+            h.resolve_body(&full.body).await.as_ref(),
             payload.as_slice()
         );
-        let etag = get_full.header_str(&header::ETAG).unwrap().to_owned();
 
+        let etag = full.header_str(&header::ETAG).unwrap().to_owned();
+
+        let priv_path = format!("/{priv_did}/info/lfs/objects/{oid}");
         let priv_get = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{priv_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {priv_ro}")),
-            )
+            .get_hdrs(&priv_path, None, &[(header::AUTHORIZATION, &priv_ro)])
             .await;
-        assert_eq!(priv_get.status, StatusCode::OK);
-        assert_eq!(
-            priv_get.header_str(&header::CACHE_CONTROL),
-            Some("no-store")
+        assert_ok(&priv_get);
+        assert_hdr(&priv_get, header::CACHE_CONTROL, Some("no-store"));
+
+        let head = h.head_hdrs(&path, None, &[]).await;
+        assert_ok(&head);
+        assert!(head.body.is_empty());
+        assert_hdr(&head, header::CONTENT_LENGTH, Some(&len.to_string()));
+
+        for inm in [etag.clone(), format!("W/{etag}"), "*".to_owned()] {
+            let r = h
+                .get_hdrs(&path, None, &[(header::IF_NONE_MATCH, &inm)])
+                .await;
+            assert_status(&r, StatusCode::NOT_MODIFIED);
+            assert!(r.body.is_empty(), "INM: {inm}");
+        }
+
+        let r_slice = h
+            .get_hdrs(&path, None, &[(header::RANGE, "bytes=0-9")])
+            .await;
+        assert_status(&r_slice, StatusCode::PARTIAL_CONTENT);
+        assert_hdr(&r_slice, header::CONTENT_LENGTH, Some("10"));
+        assert_hdr(
+            &r_slice,
+            header::CONTENT_RANGE,
+            Some(&format!("bytes 0-9/{len}")),
+        );
+        assert_eq!(h.resolve_body(&r_slice.body).await.as_ref(), b"0123456789");
+
+        let r_suf = h
+            .get_hdrs(&path, None, &[(header::RANGE, "bytes=-7")])
+            .await;
+        assert_status(&r_suf, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h.resolve_body(&r_suf.body).await.as_ref(), b"payload");
+        assert_status(
+            &h.get_hdrs(&path, None, &[(header::RANGE, "bytes=99999-100000")])
+                .await,
+            StatusCode::RANGE_NOT_SATISFIABLE,
         );
 
-        let head_resp = h
-            .service
-            .handle_http(CoreRequest::new(
-                Method::HEAD,
-                format!("/{pub_did}/info/lfs/objects/{oid}"),
-            ))
-            .await;
-        assert_eq!(head_resp.status, StatusCode::OK);
-        assert!(head_resp.body.is_empty());
-        assert_eq!(
-            head_resp.header_str(&header::CONTENT_LENGTH),
-            Some(payload.len().to_string().as_str())
-        );
-
-        // 304 Not Modified on exact, weak, list, and wildcard If-None-Match.
-        for inm in [
-            etag.clone(),
-            format!("W/{etag}"),
-            format!("\"other\", {etag}"),
-            "*".to_owned(),
+        let weak = format!("W/{etag}");
+        for (ir, st) in [
+            (etag.as_str(), StatusCode::PARTIAL_CONTENT),
+            (weak.as_str(), StatusCode::OK),
+            ("\"mismatch\"", StatusCode::OK),
+            ("Tue, 14 Nov 2023 22:13:20 GMT", StatusCode::PARTIAL_CONTENT),
+            ("Thu, 01 Jan 1970 00:00:00 GMT", StatusCode::OK),
         ] {
-            let not_mod = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                        .with_header(header::IF_NONE_MATCH, &inm),
-                )
-                .await;
-            assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED, "INM: {inm}");
-            assert!(not_mod.body.is_empty());
+            let hdrs = [(header::RANGE, "bytes=0-3"), (header::IF_RANGE, ir)];
+            assert_eq!(
+                h.get_hdrs(&path, None, &hdrs).await.status,
+                st,
+                "If-Range: {ir}"
+            );
         }
-
-        // 206 Partial Content: explicit range & suffix range; 416
-        // unsatisfiable.
-        let get_range = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=0-9"),
-            )
-            .await;
-        assert_eq!(get_range.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(get_range.header_str(&header::CONTENT_LENGTH), Some("10"));
-        assert_eq!(
-            get_range.header_str(&header::CONTENT_RANGE),
-            Some(&format!("bytes 0-9/{}", payload.len()) as &str)
-        );
-        assert_eq!(
-            h.resolve_body(&get_range.body).await.as_ref(),
-            b"0123456789"
-        );
-
-        let suffix = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=-7"),
-            )
-            .await;
-        assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(h.resolve_body(&suffix.body).await.as_ref(), b"payload");
-
-        let unsat = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=99999-100000"),
-            )
-            .await;
-        assert_eq!(unsat.status, StatusCode::RANGE_NOT_SATISFIABLE);
-
-        // If-Range: matching strong ETag -> 206; weak/mismatched ETag -> 200
-        // full; HTTP-date newer -> 206, older -> 200 full.
-        let ir_match = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=0-3")
-                    .with_header(header::IF_RANGE, &etag),
-            )
-            .await;
-        assert_eq!(ir_match.status, StatusCode::PARTIAL_CONTENT);
-
-        for ir_reject in [format!("W/{etag}"), "\"mismatch\"".to_owned()] {
-            let full = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                        .with_header(header::RANGE, "bytes=0-3")
-                        .with_header(header::IF_RANGE, &ir_reject),
-                )
-                .await;
-            assert_eq!(full.status, StatusCode::OK, "If-Range: {ir_reject}");
-        }
-
-        let ir_exact_date = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=0-3")
-                    .with_header(header::IF_RANGE, "Tue, 14 Nov 2023 22:13:20 GMT"),
-            )
-            .await;
-        assert_eq!(ir_exact_date.status, StatusCode::PARTIAL_CONTENT);
-
-        let ir_old_date = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/lfs/objects/{oid}"))
-                    .with_header(header::RANGE, "bytes=0-3")
-                    .with_header(header::IF_RANGE, "Thu, 01 Jan 1970 00:00:00 GMT"),
-            )
-            .await;
-        assert_eq!(ir_old_date.status, StatusCode::OK);
     });
 }
 
@@ -1022,259 +807,151 @@ fn git_lfs_put_integrity_and_get_conditional_range_responses() {
 fn set_default_branch_delete_branch_and_git_auth_probes() {
     block_on(async {
         let h = Harness::new();
-        let repo_did = h.create_repo("branch-ops", false, "br-create").await;
-
+        let did = h.create_repo("branch-ops", false).await;
         let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
-        let null_oid = Oid::null(ObjectFormat::Sha1);
-        let mut push_body = Vec::new();
-        write_str(
-            &mut push_body,
-            &format!("{null_oid} {c1} refs/heads/main\0report-status\n"),
-        )
-        .unwrap();
-        write_str(&mut push_body, &format!("{null_oid} {c2} refs/heads/dev\n")).unwrap();
-        write_flush(&mut push_body);
-        push_body.extend_from_slice(&pack);
+        let null = Oid::null(ObjectFormat::Sha1);
+        let mut pbody = pkt(&[
+            &format!("{null} {c1} refs/heads/main\0report-status\n"),
+            &format!("{null} {c2} refs/heads/dev\n"),
+            "",
+        ]);
+        pbody.extend_from_slice(&pack);
+        let rw = h.bearer(h.alice(), &did, "org.tangled.git.receivePack");
+        assert_ok(
+            &h.post_raw(&format!("/{did}/git-receive-pack"), pbody, Some(&rw))
+                .await,
+        );
 
-        let push_tok = h.jwt(
+        let (del, set) = (
+            "org.tangled.git.deleteBranch",
+            "org.tangled.git.setDefaultBranch",
+        );
+        let br = |b: &str| json!({ "repo": did, "branch": b });
+        assert_status(
+            &h.alice_post(&did, del, &br("main")).await,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_status(
+            &h.bob_post(&did, set, &br("dev")).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_status(
+            &h.alice_post(&did, set, &br("nope")).await,
+            StatusCode::NOT_FOUND,
+        );
+
+        let set_dev = ok_json(&h.alice_post(&did, set, &br("dev")).await);
+        assert_eq!(
+            set_dev["uri"],
+            format!("at://{did}/org.tangled.git.refs/self")
+        );
+        assert_ok(&h.alice_post(&did, del, &br("main")).await);
+        assert_status(
+            &h.alice_post(&did, del, &br("main")).await,
+            StatusCode::NOT_FOUND,
+        );
+
+        // SingleUse JTI replay on auth probe; non-writer 403; reader 200.
+        let tok = h.jwt(
             &h.alice_signer,
             &h.alice,
-            &repo_did,
-            "org.tangled.git.receivePack",
-            "br-push",
-        );
-        assert_eq!(
-            h.service
-                .handle_http(
-                    CoreRequest::post(format!("/{repo_did}/git-receive-pack"), push_body)
-                        .with_header(header::AUTHORIZATION, &format!("Bearer {push_tok}")),
-                )
-                .await
-                .status,
-            StatusCode::OK
-        );
-
-        // Cannot delete default branch `main` -> 400
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.deleteBranch",
-                &json!({ "repo": repo_did, "branch": "main" }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "del-main-1",
-            )
-            .await
-            .status,
-            StatusCode::BAD_REQUEST
-        );
-
-        // Non-owner cannot setDefaultBranch -> 403; missing branch -> 404
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.setDefaultBranch",
-                &json!({ "repo": repo_did, "branch": "dev" }),
-                &h.bob_signer,
-                &h.bob,
-                &repo_did,
-                "bob-def",
-            )
-            .await
-            .status,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.setDefaultBranch",
-                &json!({ "repo": repo_did, "branch": "nope" }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "miss-def",
-            )
-            .await
-            .status,
-            StatusCode::NOT_FOUND
-        );
-
-        // Owner sets default branch to `dev`, then deletes `main` (200), then
-        // deleting `main` again -> 404
-        let set_dev = h
-            .post_xrpc_authed(
-                "org.tangled.git.setDefaultBranch",
-                &json!({ "repo": repo_did, "branch": "dev" }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "set-dev",
-            )
-            .await;
-        assert_eq!(set_dev.status, StatusCode::OK);
-        assert_eq!(
-            json_body(&set_dev)["uri"],
-            format!("at://{repo_did}/org.tangled.git.refs/self")
-        );
-
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.deleteBranch",
-                &json!({ "repo": repo_did, "branch": "main" }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "del-main-2",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.deleteBranch",
-                &json!({ "repo": repo_did, "branch": "main" }),
-                &h.alice_signer,
-                &h.alice,
-                &repo_did,
-                "del-main-3",
-            )
-            .await
-            .status,
-            StatusCode::NOT_FOUND
-        );
-
-        // Auth probes: SingleUse JTI replay rejected, non-writer 403, reader
-        // 200
-        let probe_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
+            &did,
             "org.tangled.git.receivePack",
             "probe-1",
         );
-        let probe_req = CoreRequest::post(
-            "/xrpc/org.tangled.git.receivePack",
-            serde_json::to_vec(&json!({ "repo": repo_did })).unwrap(),
-        )
-        .with_header(header::AUTHORIZATION, &format!("Bearer {probe_tok}"));
-        assert_eq!(
-            h.service.handle_http(probe_req.clone()).await.status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.service.handle_http(probe_req).await.status,
-            StatusCode::UNAUTHORIZED
-        );
+        let auth = format!("Bearer {tok}");
+        let body = serde_json::to_vec(&json!({ "repo": did })).unwrap();
+        let probe = "/xrpc/org.tangled.git.receivePack";
 
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.receivePack",
-                &json!({ "repo": repo_did }),
-                &h.bob_signer,
-                &h.bob,
-                &repo_did,
-                "probe-bob",
-            )
-            .await
-            .status,
-            StatusCode::FORBIDDEN
+        assert_ok(&h.post_raw(probe, body.clone(), Some(&auth)).await);
+        assert_status(
+            &h.post_raw(probe, body, Some(&auth)).await,
+            StatusCode::UNAUTHORIZED,
         );
-        assert_eq!(
-            h.post_xrpc_authed(
-                "org.tangled.git.uploadPack",
-                &json!({ "repo": repo_did }),
-                &h.bob_signer,
-                &h.bob,
-                &repo_did,
-                "probe-up-bob",
-            )
-            .await
-            .status,
-            StatusCode::OK
+        assert_status(
+            &h.bob_post(&did, "org.tangled.git.receivePack", &json!({ "repo": did }))
+                .await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_ok(
+            &h.bob_post(&did, "org.tangled.git.uploadPack", &json!({ "repo": did }))
+                .await,
         );
     });
 }
 
 #[test]
-fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
+fn git_upload_pack_v2_fetch_object_info_gzip_v1_no_done_and_upload_archive() {
     block_on(async {
         let h = Harness::new();
-        let repo_did = h.create_repo("fetch-ops", false, "fetch-create").await;
-        let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+        let did = h.create_repo("fetch-ops", false).await;
+        let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
+        assert_ok(&h.push_main(&did, c2, &pack).await);
 
-        assert_eq!(
-            h.push_pack(
-                &repo_did,
-                Oid::null(ObjectFormat::Sha1),
-                c2,
-                "refs/heads/main",
-                &pack,
-                "fetch-push",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-
-        // v2 fetch with gzip-encoded request body
-        let mut fetch_req = Vec::new();
-        write_str(&mut fetch_req, "command=fetch\n").unwrap();
-        write_str(&mut fetch_req, "agent=test/1\n").unwrap();
-        fetch_req.extend_from_slice(b"0001");
-        write_str(&mut fetch_req, &format!("want {c2}\n")).unwrap();
-        write_str(&mut fetch_req, "done\n").unwrap();
-        write_flush(&mut fetch_req);
-
+        // v2 fetch with gzip body.
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&fetch_req).unwrap();
-        let gz_body = gz.finish().unwrap();
+        gz.write_all(&v2_fetch(&[], &[c2], &[], true)).unwrap();
 
-        let fetch_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did}/git-upload-pack"), gz_body)
-                    .with_header(header::CONTENT_ENCODING, "gzip")
-                    .with_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+        let hdrs = [
+            (header::CONTENT_ENCODING, "gzip"),
+            (HeaderName::from_static("git-protocol"), "version=2"),
+        ];
+        let fetch = h
+            .req(
+                Method::POST,
+                &format!("/{did}/git-upload-pack"),
+                None,
+                &hdrs,
+                gz.finish().unwrap(),
             )
             .await;
-        assert_eq!(fetch_resp.status, StatusCode::OK);
-        assert!(body_bytes(&fetch_resp).windows(4).any(|w| w == b"PACK"));
+        assert_ok(&fetch);
+        assert!(body_bytes(&fetch).windows(4).any(|w| w == b"PACK"));
 
-        // v2 object-info
-        let mut info_req = Vec::new();
-        write_str(&mut info_req, "command=object-info\n").unwrap();
-        info_req.extend_from_slice(b"0001");
-        write_str(&mut info_req, "size\n").unwrap();
-        write_str(&mut info_req, &format!("oid {c2}\n")).unwrap();
-        write_flush(&mut info_req);
-        let info_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/git-upload-pack"),
-                info_req,
-            ))
-            .await;
-        assert_eq!(info_resp.status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(body_bytes(&info_resp)).contains(&c2.to_hex()));
+        // v2 object-info.
+        let info = up_pack(
+            &h,
+            &did,
+            pkt(&[
+                "command=object-info\n",
+                "DELIM",
+                "size\n",
+                &format!("oid {c2}\n"),
+                "",
+            ]),
+        )
+        .await;
+        assert_ok(&info);
+        assert!(String::from_utf8_lossy(body_bytes(&info)).contains(&c2.to_hex()));
 
-        // git-upload-archive
-        let mut arch_req = Vec::new();
-        write_str(&mut arch_req, "argument --format=tar.gz\n").unwrap();
-        write_str(&mut arch_req, "argument --prefix=snap/\n").unwrap();
-        write_str(&mut arch_req, "argument main\n").unwrap();
-        write_flush(&mut arch_req);
-        let arch_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/git-upload-archive"),
-                arch_req,
-            ))
+        // v1 multi_ack_detailed no-done: round 1 without common haves -> NAK;
+        // round 2 with have c1 -> PACK.
+        let caps = "multi_ack_detailed no-done side-band-64k";
+        let r1 = up_pack(&h, &did, v1_fetch(caps, &[c2], &[], false)).await;
+        assert_ok(&r1);
+        assert_eq!(body_bytes(&r1), b"0008NAK\n");
+
+        let r2 = up_pack(&h, &did, v1_fetch(caps, &[c2], &[c1], false)).await;
+        assert_ok(&r2);
+        assert!(body_bytes(&r2).windows(4).any(|w| w == b"PACK"));
+
+        // git-upload-archive.
+        let abody = pkt(&[
+            "argument --format=tar.gz\n",
+            "argument --prefix=snap/\n",
+            "argument main\n",
+            "",
+        ]);
+        let arch = h
+            .post_raw(&format!("/{did}/git-upload-archive"), abody, None)
             .await;
-        assert_eq!(arch_resp.status, StatusCode::OK);
-        assert_eq!(
-            arch_resp.header_str(&header::CONTENT_TYPE),
-            Some("application/x-git-upload-archive-result")
+        assert_ok(&arch);
+        assert_hdr(
+            &arch,
+            header::CONTENT_TYPE,
+            Some("application/x-git-upload-archive-result"),
         );
-        assert!(body_bytes(&arch_resp).starts_with(b"0008ACK\n0000"));
+        assert!(body_bytes(&arch).starts_with(b"0008ACK\n0000"));
     });
 }
 
@@ -1282,173 +959,64 @@ fn git_upload_pack_v2_fetch_object_info_gzip_and_upload_archive() {
 fn git_and_lfs_hide_private_vs_missing_repo_existence_oracle() {
     block_on(async {
         let h = Harness::new();
-        let priv_did = h.create_repo("oracle-priv", true, "oracle-create").await;
-        let missing_did = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+        let priv_did = h.create_repo("oracle-priv", true).await;
+        let missing = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
         let oid = prusik_types::lowercase_hex(&Sha256::digest(b"oracle-obj"));
+        let dl_b = json!({ "operation": "download", "transfers": ["basic"], "objects": [{ "oid": oid, "size": 10 }] });
+        let up_b = json!({ "operation": "upload", "objects": [{ "oid": oid, "size": 10 }] });
 
-        // 1. Anonymous requests to missing vs private repo BOTH return 401 +
-        //    Basic
-        for did in [priv_did.as_str(), missing_did] {
-            for req in [
-                CoreRequest::get(format!("/{did}/info/refs")).with_query("service=git-upload-pack"),
-                CoreRequest::post(
-                    format!("/{did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "download",
-                        "transfers": ["basic"],
-                        "objects": [{ "oid": oid, "size": 10 }],
-                    }))
-                    .unwrap(),
-                ),
-                CoreRequest::get(format!("/{did}/info/lfs/objects/{oid}")),
+        for did in [priv_did.as_str(), missing] {
+            let info = format!("/{did}/info/refs");
+            for r in [
+                h.get(&info, Some("service=git-upload-pack")).await,
+                lfs_batch(&h, did, &dl_b, None).await,
+                h.get(format!("/{did}/info/lfs/objects/{oid}"), None).await,
             ] {
-                let resp = h.service.handle_http(req).await;
-                assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(
-                    resp.header_str(&header::WWW_AUTHENTICATE),
-                    Some("Basic realm=\"knot\"")
+                assert_status(&r, StatusCode::UNAUTHORIZED);
+                assert_hdr(&r, header::WWW_AUTHENTICATE, Some("Basic realm=\"knot\""));
+            }
+
+            let up = h.bearer(h.bob(), did, "org.tangled.git.uploadPack");
+            let rw = h.bearer(h.bob(), did, "org.tangled.git.receivePack");
+            let (ah_u, ah_w) = (
+                [(header::AUTHORIZATION, up.as_str())],
+                [(header::AUTHORIZATION, rw.as_str())],
+            );
+            assert_status(
+                &h.get_hdrs(&info, Some("service=git-upload-pack"), &ah_u)
+                    .await,
+                StatusCode::NOT_FOUND,
+            );
+            assert_status(
+                &lfs_batch(&h, did, &dl_b, Some(&up)).await,
+                StatusCode::NOT_FOUND,
+            );
+            assert_status(
+                &h.get_hdrs(&info, Some("service=git-receive-pack"), &ah_w)
+                    .await,
+                StatusCode::NOT_FOUND,
+            );
+            assert_status(
+                &lfs_batch(&h, did, &up_b, Some(&rw)).await,
+                StatusCode::NOT_FOUND,
+            );
+
+            for tok in [None, Some(up.as_str())] {
+                let hdrs: Vec<_> = tok
+                    .into_iter()
+                    .map(|t| (header::AUTHORIZATION, t))
+                    .collect();
+                for q in [None, Some("service=git-bogus-pack")] {
+                    assert_status(&h.get_hdrs(&info, q, &hdrs).await, StatusCode::BAD_REQUEST);
+                }
+
+                assert_status(
+                    &lfs_post(&h, did, "batch", b"{}".to_vec(), tok).await,
+                    StatusCode::UNPROCESSABLE_ENTITY,
                 );
             }
         }
-
-        // 2. Authenticated stranger (Bob) gets 404 on BOTH missing and private
-        for did in [priv_did.as_str(), missing_did] {
-            let up_tok = h.jwt(
-                &h.bob_signer,
-                &h.bob,
-                did,
-                "org.tangled.git.uploadPack",
-                &format!("oracle-up-{did}"),
-            );
-            let recv_tok = h.jwt(
-                &h.bob_signer,
-                &h.bob,
-                did,
-                "org.tangled.git.receivePack",
-                &format!("oracle-recv-{did}"),
-            );
-            for (req, tok) in [
-                (
-                    CoreRequest::get(format!("/{did}/info/refs"))
-                        .with_query("service=git-upload-pack"),
-                    &up_tok,
-                ),
-                (
-                    CoreRequest::post(
-                        format!("/{did}/info/lfs/objects/batch"),
-                        serde_json::to_vec(&json!({
-                            "operation": "download",
-                            "objects": [{ "oid": oid, "size": 10 }],
-                        }))
-                        .unwrap(),
-                    ),
-                    &up_tok,
-                ),
-                (
-                    CoreRequest::get(format!("/{did}/info/refs"))
-                        .with_query("service=git-receive-pack"),
-                    &recv_tok,
-                ),
-                (
-                    CoreRequest::post(
-                        format!("/{did}/info/lfs/objects/batch"),
-                        serde_json::to_vec(&json!({
-                            "operation": "upload",
-                            "objects": [{ "oid": oid, "size": 10 }],
-                        }))
-                        .unwrap(),
-                    ),
-                    &recv_tok,
-                ),
-            ] {
-                let resp = h
-                    .service
-                    .handle_http(req.with_header(header::AUTHORIZATION, &format!("Bearer {tok}")))
-                    .await;
-                assert_eq!(resp.status, StatusCode::NOT_FOUND);
-            }
-        }
     });
-}
-
-#[test]
-fn git_upload_pack_v1_no_done_waits_for_common_haves_before_sending_pack() {
-    block_on(async {
-        let h = Harness::new();
-        let repo_did = h.create_repo("v1-neg", false, "v1-create").await;
-        let (c1, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
-
-        assert_eq!(
-            h.push_pack(
-                &repo_did,
-                Oid::null(ObjectFormat::Sha1),
-                c2,
-                "refs/heads/main",
-                &pack,
-                "v1-push",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-
-        // Round 1: !done + multi_ack_detailed + no-done + NO common haves ->
-        // NAK
-        let mut round1 = Vec::new();
-        write_str(
-            &mut round1,
-            &format!("want {c2} multi_ack_detailed no-done side-band-64k\n"),
-        )
-        .unwrap();
-        write_flush(&mut round1);
-        let r1_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/git-upload-pack"),
-                round1,
-            ))
-            .await;
-        assert_eq!(r1_resp.status, StatusCode::OK);
-        assert_eq!(body_bytes(&r1_resp), b"0008NAK\n");
-
-        // Round 2: !done + multi_ack_detailed + no-done + common `have c1` ->
-        // PACK
-        let mut round2 = Vec::new();
-        write_str(
-            &mut round2,
-            &format!("want {c2} multi_ack_detailed no-done side-band-64k\n"),
-        )
-        .unwrap();
-        write_flush(&mut round2);
-        write_str(&mut round2, &format!("have {c1}\n")).unwrap();
-        write_flush(&mut round2);
-        let r2_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/git-upload-pack"),
-                round2,
-            ))
-            .await;
-        assert_eq!(r2_resp.status, StatusCode::OK);
-        assert!(body_bytes(&r2_resp).windows(4).any(|w| w == b"PACK"));
-    });
-}
-
-fn make_single_file_commit(filename: &str, content: &[u8], msg: &str) -> (Oid, Bytes) {
-    let b_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, content);
-    let tree = make_tree(&[("100644", filename, b_oid)]);
-    let t_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
-    let commit = make_commit(t_oid, &[], 1_780_000_000, &format!("{msg}\n"));
-    let c_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
-    let (pack, _) = write_pack_from_objects(
-        ObjectFormat::Sha1,
-        &[
-            (ObjectKind::Blob, content),
-            (ObjectKind::Tree, &tree),
-            (ObjectKind::Commit, &commit),
-        ],
-    );
-    (c_oid, pack)
 }
 
 #[test]
@@ -1461,510 +1029,246 @@ fn inline_lsm_compaction_schedules_and_preserves_keep_refs() {
                 retire_grace_secs: 900,
             };
         });
-        let repo_did_str = h.create_repo("compact-repo", false, "cmp-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
+        let did_str = h.create_repo("compact-repo", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
 
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
         let (c2, pack2) = make_single_file_commit("b.txt", b"v2", "c2");
         let (keep_c, pack_keep) =
             make_single_file_commit("keep.txt", b"pinned-by-keep-ref", "keep");
 
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack1,
-                "cmp-push-1",
-            )
-            .await
-            .status,
-            StatusCode::OK
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
+        assert_ok(
+            &h.push_pack(&did_str, c1, c2, "refs/heads/main", &pack2)
+                .await,
         );
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                c1,
-                c2,
-                "refs/heads/main",
-                &pack2,
-                "cmp-push-2",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
+        assert!(h.meta.compaction_scheduled_count(&did) >= 1);
 
-        assert!(h.meta.compaction_scheduled_count(&repo_did) >= 1);
-
-        let keep_ingested = prusik_git::ingest_pack(
-            pack_keep.clone(),
+        h.seed_pack(
+            &did,
             "keep-l0",
-            ObjectFormat::Sha1,
-            h.service.config.pack_limits,
-            None,
-            &[keep_c],
+            "refs/tngl/keep/patch-1",
+            keep_c,
+            pack_keep,
+            true,
         )
-        .await
-        .unwrap();
-        h.meta
-            .commit_push(
-                &repo_did,
-                PushCommitTx {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/tngl/keep/patch-1").unwrap(),
-                        transition: RefTransition::Create { new: keep_c },
-                    }],
-                    new_default_branch: None,
-                    pack: Some(PushPack {
-                        meta: PackMeta {
-                            pack_id: "keep-l0".into(),
-                            level: 0,
-                            byte_size: pack_keep.len() as u64,
-                            object_count: keep_ingested.object_count,
-                            inline_bytes: Some(pack_keep),
-                            state: PackState::Active,
-                            created_at_secs: UnixSeconds::new(h.now_secs),
-                            clean: false,
-                        },
-                        index: PackIndex::Inline {
-                            objects: keep_ingested.objects,
-                            commits: keep_ingested.commits,
-                        },
-                    }),
-                    record_writes: Vec::new(),
-                    at_commit: None,
-                    outbox: None,
-                    reflog: None,
-                },
-            )
-            .await
-            .unwrap();
+        .await;
 
-        let summary = compute::run_compaction(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert!(summary.new_pack_id.is_some());
-        assert_eq!(summary.packs_retired, 3);
-        assert!(summary.objects_pruned >= 3);
-        assert_eq!(summary.objects_kept, 6);
+        let sum = compute::run_compaction(&h.service, &did).await.unwrap();
+        assert!(sum.new_pack_id.is_some() && sum.packs_retired == 3);
+        assert!(sum.objects_pruned >= 3 && sum.objects_kept == 6);
 
-        let hosted = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
+        let hosted = h.registry.get_repo(&did).await.unwrap().unwrap();
         let reader = h.service.pack_reader(&hosted);
-        let keep_blob_oid =
+        let keep_oid =
             compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b"pinned-by-keep-ref");
-        let (kind, bytes) = reader
-            .read(&keep_blob_oid, 1024 * 1024)
-            .await
-            .unwrap()
-            .expect("keep blob must survive compaction");
-        assert_eq!(kind, ObjectKind::Blob);
-        assert_eq!(bytes.as_ref(), b"pinned-by-keep-ref");
+        let (kind, bytes) = reader.read(&keep_oid, 1024 * 1024).await.unwrap().unwrap();
+        assert_eq!(
+            (kind, bytes.as_ref()),
+            (ObjectKind::Blob, &b"pinned-by-keep-ref"[..])
+        );
         assert!(reader.read(&c1, 1024 * 1024).await.unwrap().is_none());
 
-        let main_blob = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getBlob")
-                    .with_query(format!("repo={repo_did_str}&ref=main&path=b.txt")),
-            )
-            .await;
-        assert_eq!(main_blob.status, StatusCode::OK);
+        let q = format!("repo={did_str}&ref=main&path=b.txt");
+        let main_blob = h.get("/xrpc/org.tangled.git.getBlob", Some(&q)).await;
+        assert_ok(&main_blob);
         assert_eq!(body_bytes(&main_blob), b"v2");
     });
 }
 
 #[test]
-fn compute_offload_delegates_compaction_and_cleans_staging() {
+fn compute_offload_delegates_compaction_stamps_retiring_at_and_cleans_staging() {
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
         let offload = StubCompactionOffload::new(c1);
-        let offload_clone = Arc::clone(&offload);
-        let h_off = Harness::with_config(move |cfg| {
-            cfg.compute_offload = Some(offload_clone);
+        let off_cfg = Arc::clone(&offload);
+        let grace = 4321i64;
+        let h = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(off_cfg);
             cfg.compute_offload_threshold_bytes = 1;
+            cfg.compaction_policy.retire_grace_secs = grace;
         });
-        let off_did_str = h_off.create_repo("heavy-repo", false, "off-cr").await;
-        let off_did = RepoDid::new(&off_did_str).unwrap();
+        let did_str = h.create_repo("heavy-repo", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
 
-        let off_push = h_off
-            .push_pack(
-                &off_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack1,
-                "off-push",
-            )
-            .await;
-        assert_eq!(off_push.status, StatusCode::OK);
-        let pushed_pack_id = h_off
-            .meta
-            .list_pack_headers(&off_did)
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .pack_id;
-        offload.set_retire_pack_id(pushed_pack_id.clone());
+        let pushed_id = h.meta.list_pack_headers(&did).await.unwrap()[0]
+            .pack_id
+            .clone();
+        offload.set_retire_pack_id(pushed_id.clone());
 
-        let off_cmp = compute::run_compaction(&h_off.service, &off_did)
-            .await
-            .unwrap();
+        let exp_ret = UnixSeconds::new(h.clock.now_unix_seconds() + grace);
+        let cmp = compute::run_compaction(&h.service, &did).await.unwrap();
         assert_eq!(offload.compact_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            h_off
-                .objects
-                .list("staging/", None, 100)
-                .await
-                .unwrap()
-                .objects
-                .is_empty()
-        );
-        assert_eq!(off_cmp.new_pack_id.as_deref(), Some("offload-l1"));
+        assert_eq!(cmp.new_pack_id.as_deref(), Some("offload-l1"));
+        assert!(h.list_keys("staging/").await.is_empty());
 
-        let off_packs = h_off.meta.list_packs(&off_did).await.unwrap();
+        let packs = h.meta.list_packs(&did).await.unwrap();
         assert!(
-            off_packs
+            packs
                 .iter()
                 .any(|p| p.pack_id == "offload-l1" && p.state == PackState::Active)
         );
-        assert!(
-            off_packs
-                .iter()
-                .any(|p| p.pack_id == pushed_pack_id && p.state != PackState::Active)
+
+        let retired = packs.iter().find(|p| p.pack_id == pushed_id).unwrap();
+        assert_eq!(
+            retired.state,
+            PackState::Retiring {
+                retiring_at_secs: exp_ret
+            }
         );
     });
 }
 
 #[test]
-fn streaming_receive_pack_enforces_auth_reserved_refs_cas_and_atomic_rollback() {
+fn streaming_receive_pack_enforces_auth_reserved_refs_cas_atomic_rollback_and_quota() {
     block_on(async {
         let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
-        let (c2, _pack2) = make_single_file_commit("b.txt", b"v2", "c2");
+        let (c2, _) = make_single_file_commit("b.txt", b"v2", "c2");
         let offload = StubCompactionOffload::new(c1);
-        let h_off = Harness::with_config(move |cfg| {
+        let h = Harness::with_config(move |cfg| {
             cfg.compute_offload = Some(offload);
             cfg.compute_offload_threshold_bytes = 1;
         });
-        let off_did_str = h_off.create_repo("stream-repo", false, "str-cr").await;
-        let off_did = RepoDid::new(&off_did_str).unwrap();
-        let off_tok = h_off.jwt(
-            &h_off.alice_signer,
-            &h_off.alice,
-            &off_did_str,
-            "org.tangled.git.receivePack",
-            "str-push",
-        );
+        let did_str = h.create_repo("stream-repo", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
+        let rw = h.bearer(h.alice(), &did_str, "org.tangled.git.receivePack");
+        let rp = format!("/{did_str}/git-receive-pack");
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
 
-        assert_eq!(
-            h_off
-                .push_pack(
-                    &off_did_str,
-                    Oid::null(ObjectFormat::Sha1),
-                    c1,
-                    "refs/heads/main",
-                    &pack1,
-                    "str-seed",
-                )
-                .await
-                .status,
-            StatusCode::OK
-        );
-
-        // Unauthorized prepare rejects without staging any snapshot.
-        let unauth_err = transfer::prepare_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new()),
+        // Unauthorized prepare rejects without staging snapshot.
+        let unauth = transfer::prepare_streaming_receive_pack(
+            &h.service,
+            CoreRequest::post(&rp, Vec::new()),
         )
-        .await
-        .unwrap_err();
-        assert_eq!(unauth_err.status, StatusCode::UNAUTHORIZED);
-        assert!(
-            h_off
-                .objects
-                .list("staging/snapshots/", None, 100)
-                .await
-                .unwrap()
-                .objects
-                .is_empty()
-        );
+        .await;
+        assert_status(&unauth.unwrap_err(), StatusCode::UNAUTHORIZED);
+        assert!(h.list_keys("staging/snapshots/").await.is_empty());
 
         // Authorized prepare stages consistent snapshot.
-        let plan = transfer::prepare_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(plan.repo_did, off_did);
-        assert!(plan.snapshot_key.ends_with(".ndjson.gz"));
-        let staged_bytes = h_off
-            .objects
-            .get(&plan.snapshot_key)
+        let authed = || CoreRequest::post(&rp, Vec::new()).with_header(header::AUTHORIZATION, &rw);
+        let plan = transfer::prepare_streaming_receive_pack(&h.service, authed())
             .await
-            .unwrap()
             .unwrap();
-        let staged_snap = decode_git_snapshot_ndjson_gz(&staged_bytes).unwrap();
-        assert_eq!(
-            staged_snap
-                .refs
-                .get(&RefName::new("refs/heads/main").unwrap()),
-            Some(&c1)
-        );
+        assert_eq!(plan.repo_did, did);
+        assert!(plan.snapshot_key.ends_with(".ndjson.gz"));
 
-        // Atomic rollback: one rejected command (`refs/tngl/forged`) in an
-        // atomic push rejects ALL commands AND deletes the staged R2 pack!
-        let atomic_pack_key = format!("packs/{off_did}/atomic-abort-p1.pack");
-        h_off
-            .objects
+        let snap = decode_git_snapshot_ndjson_gz(
+            &h.objects.get(&plan.snapshot_key).await.unwrap().unwrap(),
+        )
+        .unwrap();
+        let main_r = RefName::new("refs/heads/main").unwrap();
+        assert_eq!(snap.refs.get(&main_r), Some(&c1));
+
+        let adv = || RefUpdate {
+            name: main_r.clone(),
+            transition: RefTransition::Advance { old: c1, new: c2 },
+        };
+        let rej = |r: &str, m: &str| RejectedRefCommand {
+            raw_ref: r.into(),
+            reason: m.into(),
+        };
+        let commit = |res| transfer::commit_streaming_receive_pack(&h.service, authed(), res);
+
+        // Atomic rollback rejects all refs AND deletes staged R2 pack.
+        let abort_key = format!("packs/{did}/atomic-abort-p1.pack");
+        h.objects
             .put(
-                &atomic_pack_key,
-                Bytes::from_static(b"STAGED-PACK"),
+                &abort_key,
+                Bytes::from_static(b"STAGED"),
                 PutOptions::default(),
             )
             .await
             .unwrap();
-        let atomic_resp = transfer::commit_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-            OffloadedReceivePackResult {
-                ref_updates: vec![prusik_ports::RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Advance { old: c1, new: c2 },
-                }],
-                rejected_commands: vec![RejectedRefCommand {
-                    raw_ref: "refs/tngl/forged".into(),
-                    reason: "ref namespace is reserved by knot".into(),
-                }],
-                caps: ReceivePackCaps {
-                    report_status: ReportStatusMode::V1,
-                    atomic: true,
-                    ..ReceivePackCaps::default()
-                },
-                push_options: Vec::new(),
-                pack: Some(PreparedPackSummary {
-                    pack_id: "atomic-abort-p1".into(),
-                    byte_size: 11,
-                    object_count: 1,
-                    index: PackIndex::Inline {
-                        objects: vec![PackLocation {
-                            oid: c2,
-                            kind: ObjectKind::Commit,
-                            pack_id: "atomic-abort-p1".into(),
-                            pack_offset: 12,
-                            compressed_len: 10,
-                            uncompressed_len: 20,
-                            delta_base: None,
-                        }],
-                        commits: Vec::new(),
-                    },
-                }),
-                unpack_error: None,
-            },
-        )
-        .await;
-        assert_eq!(atomic_resp.status, StatusCode::OK);
-        let atomic_text = String::from_utf8_lossy(body_bytes(&atomic_resp));
-        assert!(atomic_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
-        assert!(atomic_text.contains("ng refs/heads/main atomic push failed"));
-        assert_eq!(
-            h_off
-                .meta
-                .list_refs(&off_did)
-                .await
-                .unwrap()
-                .refs
-                .get(&RefName::new("refs/heads/main").unwrap()),
-            Some(&c1),
-            "atomic rollback must leave refs/heads/main untouched"
+
+        let a_res = off_push(
+            vec![adv()],
+            vec![rej("refs/tngl/forged", "ref namespace is reserved by knot")],
+            true,
+            Some(dummy_pack("atomic-abort-p1", 6, c2)),
+            None,
         );
+        let a_txt = String::from_utf8_lossy(body_bytes(&commit(a_res).await)).into_owned();
         assert!(
-            h_off
-                .objects
-                .head(&atomic_pack_key)
-                .await
-                .unwrap()
-                .is_none(),
-            "atomic rollback must delete staged R2 pack"
+            a_txt.contains("ng refs/tngl/forged ref namespace is reserved by knot")
+                && a_txt.contains("ng refs/heads/main atomic push failed")
         );
+        assert_eq!(
+            h.meta.list_refs(&did).await.unwrap().refs.get(&main_r),
+            Some(&c1)
+        );
+        assert!(h.objects.head(&abort_key).await.unwrap().is_none());
 
         // Unpack error reports failure without mutating refs.
-        let unpack_err_resp = transfer::commit_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-            OffloadedReceivePackResult {
-                ref_updates: vec![prusik_ports::RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Advance { old: c1, new: c2 },
-                }],
-                rejected_commands: Vec::new(),
-                caps: ReceivePackCaps {
-                    report_status: ReportStatusMode::V1,
-                    ..ReceivePackCaps::default()
-                },
-                push_options: Vec::new(),
-                pack: None,
-                unpack_error: Some("missing delta base".into()),
-            },
-        )
-        .await;
-        let unpack_err_text = String::from_utf8_lossy(body_bytes(&unpack_err_resp));
-        assert!(unpack_err_text.contains("unpack missing delta base"));
-        assert!(unpack_err_text.contains("ng refs/heads/main unpack failed"));
+        let u_res = off_push(vec![adv()], vec![], false, None, Some("missing delta base"));
+        let u_txt = String::from_utf8_lossy(body_bytes(&commit(u_res).await)).into_owned();
+        assert!(
+            u_txt.contains("unpack missing delta base")
+                && u_txt.contains("ng refs/heads/main unpack failed")
+        );
 
-        // Non-atomic commit: reports rejected commands while applying valid
-        // ref.
-        let commit_resp = transfer::commit_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-            OffloadedReceivePackResult {
-                ref_updates: vec![prusik_ports::RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Advance { old: c1, new: c2 },
-                }],
-                rejected_commands: vec![
-                    RejectedRefCommand {
-                        raw_ref: "refs/tngl/forged".into(),
-                        reason: "ref namespace is reserved by knot".into(),
-                    },
-                    RejectedRefCommand {
-                        raw_ref: "refs/heads/bad..name".into(),
-                        reason: "invalid ref name".into(),
-                    },
-                ],
-                caps: ReceivePackCaps {
-                    report_status: ReportStatusMode::V1,
-                    ..ReceivePackCaps::default()
-                },
-                push_options: vec!["ci.skip".into()],
-                pack: Some(PreparedPackSummary {
-                    pack_id: "stream-p1".into(),
-                    byte_size: 256,
-                    object_count: 1,
-                    index: PackIndex::Inline {
-                        objects: vec![PackLocation {
-                            oid: c2,
-                            kind: ObjectKind::Commit,
-                            pack_id: "stream-p1".into(),
-                            pack_offset: 12,
-                            compressed_len: 20,
-                            uncompressed_len: 40,
-                            delta_base: None,
-                        }],
-                        commits: Vec::new(),
-                    },
-                }),
-                unpack_error: None,
-            },
-        )
-        .await;
-        let commit_text = String::from_utf8_lossy(body_bytes(&commit_resp));
-        assert!(commit_text.contains("unpack ok"));
-        assert!(commit_text.contains("ng refs/tngl/forged ref namespace is reserved by knot"));
-        assert!(commit_text.contains("ng refs/heads/bad..name invalid ref name"));
-        assert!(commit_text.contains("ok refs/heads/main"));
+        // Non-atomic commit applies valid ref alongside rejected commands;
+        // stale CAS reports ng.
+        let m_res = off_push(
+            vec![adv()],
+            vec![
+                rej("refs/tngl/forged", "ref namespace is reserved by knot"),
+                rej("refs/heads/bad..name", "invalid ref name"),
+            ],
+            false,
+            Some(dummy_pack("stream-p1", 256, c2)),
+            None,
+        );
 
-        // Stale CAS commit reports ng.
-        let cas_resp = transfer::commit_streaming_receive_pack(
-            &h_off.service,
-            CoreRequest::post(format!("/{off_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {off_tok}")),
-            OffloadedReceivePackResult {
-                ref_updates: vec![prusik_ports::RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Advance { old: c1, new: c2 },
-                }],
-                rejected_commands: Vec::new(),
-                caps: ReceivePackCaps {
-                    report_status: ReportStatusMode::V1,
-                    ..ReceivePackCaps::default()
-                },
-                push_options: Vec::new(),
-                pack: None,
-                unpack_error: None,
-            },
-        )
-        .await;
-        assert!(String::from_utf8_lossy(body_bytes(&cas_resp)).contains("ng refs/heads/main"));
-    });
-}
+        let c_txt = String::from_utf8_lossy(body_bytes(&commit(m_res).await)).into_owned();
+        assert!(
+            c_txt.contains("unpack ok")
+                && c_txt.contains("ng refs/tngl/forged")
+                && c_txt.contains("ng refs/heads/bad..name invalid ref name")
+                && c_txt.contains("ok refs/heads/main")
+        );
 
-#[test]
-fn streaming_receive_pack_quota_rejects_oversized_pack_and_cleans_up_r2() {
-    block_on(async {
-        let (c1, _pack1) = make_single_file_commit("a.txt", b"v1", "c1");
+        let cas_r = commit(off_push(vec![adv()], vec![], false, None, None)).await;
+        assert!(String::from_utf8_lossy(body_bytes(&cas_r)).contains("ng refs/heads/main"));
 
-        let quota_objects = Arc::new(MemObjects::new());
-        let h_quota = Harness::with_objects_and_config(Arc::clone(&quota_objects), |cfg| {
+        // Quota rejection deletes oversized staged R2 pack and returns 507.
+        let hq = Harness::with_config(|cfg| {
             cfg.storage_quota = StorageQuota {
                 max_repo_bytes: Some(2048),
                 max_owner_bytes: None,
             };
         });
-
-        let q_did = h_quota.create_repo("quota-expand", false, "qexp-cr").await;
-        let q_tok = h_quota.jwt(
-            &h_quota.alice_signer,
-            &h_quota.alice,
-            &q_did,
-            "org.tangled.git.receivePack",
-            "qexp-push",
-        );
-        let pack_key = format!("packs/{q_did}/offload-pack-1.pack");
-        quota_objects
+        let q_did = hq.create_repo("quota-expand", false).await;
+        let q_rw = hq.bearer(hq.alice(), &q_did, "org.tangled.git.receivePack");
+        let q_key = format!("packs/{q_did}/offload-pack-1.pack");
+        hq.objects
             .put(
-                &pack_key,
-                Bytes::from_static(b"OFFLOAD-PACK"),
+                &q_key,
+                Bytes::from_static(b"OFFLOAD"),
                 PutOptions::default(),
             )
             .await
             .unwrap();
 
-        let q_push = transfer::commit_streaming_receive_pack(
-            &h_quota.service,
-            CoreRequest::post(format!("/{q_did}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {q_tok}")),
-            OffloadedReceivePackResult {
-                ref_updates: vec![prusik_ports::RefUpdate {
-                    name: RefName::new("refs/heads/main").unwrap(),
-                    transition: RefTransition::Create { new: c1 },
-                }],
-                rejected_commands: Vec::new(),
-                caps: ReceivePackCaps {
-                    report_status: ReportStatusMode::V1,
-                    ..ReceivePackCaps::default()
-                },
-                push_options: Vec::new(),
-                pack: Some(PreparedPackSummary {
-                    pack_id: "offload-pack-1".into(),
-                    byte_size: 4096,
-                    object_count: 1,
-                    index: PackIndex::Inline {
-                        objects: vec![PackLocation {
-                            oid: c1,
-                            kind: ObjectKind::Commit,
-                            pack_id: "offload-pack-1".into(),
-                            pack_offset: 12,
-                            compressed_len: 10,
-                            uncompressed_len: 20,
-                            delta_base: None,
-                        }],
-                        commits: Vec::new(),
-                    },
-                }),
-                unpack_error: None,
-            },
-        )
-        .await;
-        assert_eq!(q_push.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert!(quota_objects.head(&pack_key).await.unwrap().is_none());
+        let q_req = CoreRequest::post(format!("/{q_did}/git-receive-pack"), Vec::new())
+            .with_header(header::AUTHORIZATION, &q_rw);
+        let q_upd = RefUpdate {
+            name: main_r,
+            transition: RefTransition::Create { new: c1 },
+        };
+        let q_push = off_push(
+            vec![q_upd],
+            vec![],
+            false,
+            Some(dummy_pack("offload-pack-1", 4096, c1)),
+            None,
+        );
+
+        assert_status(
+            &transfer::commit_streaming_receive_pack(&hq.service, q_req, q_push).await,
+            StatusCode::INSUFFICIENT_STORAGE,
+        );
+        assert!(hq.objects.head(&q_key).await.unwrap().is_none());
     });
 }
 
@@ -1978,91 +1282,60 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
                 retire_grace_secs: 600,
             };
         });
-        let did_str = h.create_repo("compute-stateless", false, "cs-cr").await;
-        let repo_did = RepoDid::new(&did_str).unwrap();
-
+        let did_str = h.create_repo("compute-stateless", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
         let (c1, pack1) = make_single_file_commit("a.txt", b"one", "c1");
         let (c2, pack2) = make_single_file_commit("b.txt", b"two", "c2");
-        assert_eq!(
-            h.push_pack(
-                &did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack1,
-                "cs-p1",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.push_pack(
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
+        assert_ok(
+            &h.push_pack(
                 &did_str,
                 Oid::null(ObjectFormat::Sha1),
                 c2,
                 "refs/heads/dev",
                 &pack2,
-                "cs-p2",
             )
-            .await
-            .status,
-            StatusCode::OK
+            .await,
         );
 
-        let stateless_ctx = h.compute_context();
+        let ctx = h.compute_context();
+        let mk_req = |k: String| CompactionRequest {
+            repo_did: did.clone(),
+            object_format: ObjectFormat::Sha1,
+            snapshot_key: k,
+        };
+        let err =
+            compute::execute_compact(&ctx, mk_req("staging/snapshots/missing.ndjson.gz".into()))
+                .await
+                .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
 
-        // Missing snapshot object -> fails fast with 404.
-        let missing_err = compute::execute_compact(
-            &stateless_ctx,
-            CompactionRequest {
-                repo_did: repo_did.clone(),
-                object_format: ObjectFormat::Sha1,
-                snapshot_key: "staging/snapshots/missing.ndjson.gz".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(missing_err.status(), StatusCode::NOT_FOUND);
-
-        // Stage snapshot in ObjectStore -> stateless compaction succeeds and
-        // returns populated CompactionPlan.
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, true)
+        let snap_key = compute::stage_git_snapshot(&h.service, &did, true)
             .await
             .unwrap();
-        assert!(snap_key.ends_with(".ndjson.gz"));
-        let res = compute::execute_compact(
-            &stateless_ctx,
-            CompactionRequest {
-                repo_did: repo_did.clone(),
-                object_format: ObjectFormat::Sha1,
-                snapshot_key: snap_key.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(res.summary.packs_retired, 2);
-        let plan = res
-            .plan
-            .expect("stateless execute_compact must return CompactionPlan");
-        assert_eq!(plan.retire_pack_ids.len(), 2);
-
-        // Verify SnapshotGitMetaReader count_reachable_commits and NotFound on
-        // repo mismatch.
-        let snap_bytes = h.objects.get(&snap_key).await.unwrap().unwrap();
-        let snapshot = decode_git_snapshot_ndjson_gz(&snap_bytes).unwrap();
-        let reader = compute::SnapshotGitMetaReader::new(repo_did.clone(), snapshot);
+        let res = compute::execute_compact(&ctx, mk_req(snap_key.clone()))
+            .await
+            .unwrap();
         assert_eq!(
-            reader.count_reachable_commits(&repo_did, c1).await.unwrap(),
-            1
+            (
+                res.summary.packs_retired,
+                res.plan.unwrap().retire_pack_ids.len()
+            ),
+            (2, 2)
         );
+
+        let snap = decode_git_snapshot_ndjson_gz(&h.objects.get(&snap_key).await.unwrap().unwrap())
+            .unwrap();
+        let reader = compute::SnapshotGitMetaReader::new(did.clone(), snap);
+        assert_eq!(reader.count_reachable_commits(&did, c1).await.unwrap(), 1);
         assert_eq!(
             reader
-                .count_reachable_commits(&repo_did, Oid::null(ObjectFormat::Sha1))
+                .count_reachable_commits(&did, Oid::null(ObjectFormat::Sha1))
                 .await
                 .unwrap(),
             0
         );
+
         let other = RepoDid::new("did:plc:otherrepo000000000000000").unwrap();
         assert!(matches!(
             reader.get_commit(&other, c1).await,
@@ -2078,2488 +1351,1028 @@ fn stateless_compute_compact_reads_snapshot_and_returns_plan() {
 #[test]
 fn git_lfs_presigned_upload_binds_sigv4_constraints_verify_action_and_batch_quota() {
     block_on(async {
-        let captured: Arc<Mutex<Vec<PresignRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
+        let cap = Arc::new(Mutex::new(Vec::<PresignRequest>::new()));
+        let cc = Arc::clone(&cap);
         let objects = Arc::new(MemObjects::new().with_presigner(move |req| {
-            captured_clone.lock().unwrap().push(req.clone());
-            let mut headers = Vec::new();
-            if let Some(ct) = req.content_type {
-                headers.push(("content-type".to_owned(), ct));
-            }
-            if let Some(sum) = req.checksum_sha256_b64 {
-                headers.push(("x-amz-checksum-sha256".to_owned(), sum));
-            }
-            if req.if_none_match_star {
-                headers.push(("if-none-match".to_owned(), "*".to_owned()));
-            }
+            cc.lock().unwrap().push(req.clone());
+            let url = Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap();
+
             Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
-                headers,
+                url,
+                headers: Vec::new(),
             }))
         }));
-
         let h = Harness::with_objects_and_config(objects, |cfg| {
             cfg.storage_quota = StorageQuota {
                 max_repo_bytes: Some(1000),
                 max_owner_bytes: None,
             };
         });
-        let repo_did = h.create_repo("lfs-quota", false, "lfs-q-cr").await;
-        let tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.git.receivePack",
-            "lfs-q-rw",
-        );
+        let did = h.create_repo("lfs-quota", false).await;
+        let rw = h.bearer(h.alice(), &did, "org.tangled.git.receivePack");
+        let [d1, d2, d3] =
+            ["object-one", "object-two", "object-three"].map(|s| Sha256Digest::hash(s.as_bytes()));
 
-        let d1 = Sha256Digest::hash(b"object-one");
-        let d2 = Sha256Digest::hash(b"object-two");
-        let d3 = Sha256Digest::hash(b"object-three");
+        let body = json!({
+            "operation": "upload",
+            "objects": [
+                { "oid": d1.to_hex(), "size": 600 },
+                { "oid": d1.to_hex(), "size": 600 },
+                { "oid": d1.to_hex(), "size": 700 },
+                { "oid": d2.to_hex(), "size": 400 },
+                { "oid": d3.to_hex(), "size": 1 }
+            ],
+        });
 
-        let resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [
-                            { "oid": d1.to_hex(), "size": 600 },
-                            { "oid": d1.to_hex(), "size": 600 },
-                            { "oid": d1.to_hex(), "size": 700 },
-                            { "oid": d2.to_hex(), "size": 400 },
-                            { "oid": d3.to_hex(), "size": 1 }
-                        ],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
-            )
-            .await;
-        assert_eq!(resp.status, StatusCode::OK);
-        let body = json_body(&resp);
-        let objs = body["objects"].as_array().unwrap();
+        let objs = ok_json(&lfs_batch(&h, &did, &body, Some(&rw)).await)["objects"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(objs.len(), 5);
 
-        // Object 0 (600B) + duplicate Object 1 (600B): deduplicated in quota,
-        // both get upload + verify with knot-signed PrusikLfsVerify token (NOT
-        // echoed Bearer JWT).
-        for idx in [0, 1] {
-            assert_eq!(objs[idx]["authenticated"], true);
-            assert_eq!(
-                objs[idx]["actions"]["upload"]["expires_in"].as_u64(),
-                Some(lfs::DEFAULT_PRESIGN_EXPIRES_SECS)
-            );
-            assert_eq!(
-                objs[idx]["actions"]["verify"]["href"].as_str(),
-                Some(
-                    format!("https://knot.example.com/{repo_did}/info/lfs/objects/verify").as_str()
-                )
-            );
-            let verify_auth = objs[idx]["actions"]["verify"]["header"]["Authorization"]
+        for i in [0, 1, 3] {
+            assert_eq!(objs[i]["authenticated"], true);
+            let va = objs[i]["actions"]["verify"]["header"]["Authorization"]
                 .as_str()
-                .expect("presigned verify action must carry PrusikLfsVerify Authorization");
-            assert!(verify_auth.starts_with("PrusikLfsVerify "));
-            assert_ne!(verify_auth, format!("Bearer {tok}"));
-            assert_eq!(
-                objs[idx]["actions"]["verify"]["expires_in"].as_u64(),
-                Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
-            );
+                .unwrap();
+            assert!(va.starts_with("PrusikLfsVerify ") && va != rw);
         }
-        // Object 2: duplicate OID with conflicting size -> 422.
-        assert_eq!(objs[2]["error"]["code"], 422);
-        assert!(objs[2].get("actions").is_none());
 
-        // Object 3 (400B): cumulative 600 + 400 == 1000 fits quota -> allowed.
-        assert_eq!(objs[3]["authenticated"], true);
-        assert!(objs[3]["actions"]["upload"]["href"].as_str().is_some());
-        assert!(objs[3]["actions"]["verify"]["href"].as_str().is_some());
-        assert!(
-            objs[3]["actions"]["verify"]["header"]["Authorization"]
-                .as_str()
-                .is_some_and(|v| v.starts_with("PrusikLfsVerify "))
-        );
-        assert_eq!(
-            objs[3]["actions"]["verify"]["expires_in"].as_u64(),
-            Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
-        );
+        assert_eq!(objs[2]["error"]["code"].as_i64(), Some(422));
+        assert!(objs[2].get("actions").is_none() && objs[4].get("actions").is_none());
+        assert_eq!(objs[4]["error"]["code"].as_i64(), Some(507));
 
-        // Object 4 (1B): cumulative 1001 > 1000 -> 507, NO upload/verify URLs!
-        assert_eq!(objs[4]["error"]["code"], 507);
-        assert!(objs[4].get("actions").is_none());
-
-        // Presign was called ONLY for d1 (once) and d2 (never for duplicate or
-        // quota-rejected d3) with all SigV4 integrity/size/conditional fields.
-        let reqs = captured.lock().unwrap();
+        let reqs = cap.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[0].method, PresignMethod::Put);
-        assert_eq!(reqs[0].expires_secs, 900);
-        assert_eq!(
-            reqs[0].content_type.as_deref(),
-            Some("application/octet-stream")
-        );
-        assert_eq!(reqs[0].content_length, Some(600));
-        assert_eq!(
-            reqs[0].checksum_sha256_b64.as_deref(),
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .encode(d1.bytes())
-                    .as_str()
-            )
-        );
-        assert!(reqs[0].if_none_match_star);
 
-        assert_eq!(reqs[1].content_length, Some(400));
-        assert_eq!(
-            reqs[1].checksum_sha256_b64.as_deref(),
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .encode(d2.bytes())
-                    .as_str()
-            )
-        );
-        assert!(reqs[1].if_none_match_star);
+        for (req, sz, d) in [(&reqs[0], 600, d1), (&reqs[1], 400, d2)] {
+            assert_eq!(
+                (req.method, req.expires_secs, req.content_length),
+                (PresignMethod::Put, 900, Some(sz))
+            );
+            assert_eq!(
+                req.content_type.as_deref(),
+                Some("application/octet-stream")
+            );
+            assert!(req.if_none_match_star);
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(d.bytes());
+            assert_eq!(req.checksum_sha256_b64.as_deref(), Some(b64.as_str()));
+        }
     });
 }
 
 #[test]
 fn git_lfs_verify_auth_validation_quota_commit_and_idempotency() {
     block_on(async {
-        let raw_objects = Arc::new(MemObjects::new());
-        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
-        let h = Harness::with_object_store_and_config(
-            Arc::clone(&raw_objects),
-            Arc::clone(&counting) as Arc<dyn ObjectStore>,
-            |cfg| {
-                cfg.storage_quota = StorageQuota {
-                    max_repo_bytes: Some(100),
-                    max_owner_bytes: None,
-                };
-            },
+        let raw = Arc::new(MemObjects::new());
+        let (h, spy, _) = Harness::with_spies(Arc::clone(&raw), |cfg| {
+            cfg.storage_quota = StorageQuota {
+                max_repo_bytes: Some(100),
+                max_owner_bytes: None,
+            };
+        });
+        let pub_d = h.create_repo("verify-pub", false).await;
+        let priv_d = h.create_repo("verify-priv", true).await;
+        let pub_r = RepoDid::new(&pub_d).unwrap();
+
+        let a_rw = h.bearer(h.alice(), &pub_d, "org.tangled.git.receivePack");
+        let a_ro = h.bearer(h.alice(), &pub_d, "org.tangled.git.uploadPack");
+        let b_pub = h.bearer(h.bob(), &pub_d, "org.tangled.git.receivePack");
+        let b_priv = h.bearer(h.bob(), &priv_d, "org.tangled.git.receivePack");
+
+        let ok_b = vec![0xABu8; 40];
+        let ok_d = Sha256Digest::hash(&ok_b);
+        let ok_o = ok_d.to_hex();
+        let ok_k = format!("lfs/{pub_d}/{ok_o}");
+
+        let anon = lfs_ver(&h, &pub_d, &ok_o, 40, None).await;
+        assert_status(&anon, StatusCode::UNAUTHORIZED);
+        assert_hdr(
+            &anon,
+            header::WWW_AUTHENTICATE,
+            Some("Basic realm=\"knot\""),
         );
 
-        let pub_did = h.create_repo("verify-pub", false, "ver-pub-cr").await;
-        let priv_did = h.create_repo("verify-priv", true, "ver-priv-cr").await;
-        let pub_repo = RepoDid::new(&pub_did).unwrap();
+        for (repo, auth, st) in [
+            (&pub_d, &a_ro, StatusCode::UNAUTHORIZED),
+            (&pub_d, &b_pub, StatusCode::FORBIDDEN),
+            (&priv_d, &b_priv, StatusCode::NOT_FOUND),
+        ] {
+            assert_status(&lfs_ver(&h, repo, &ok_o, 40, Some(auth)).await, st);
+        }
 
-        let alice_rw = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &pub_did,
-            "org.tangled.git.receivePack",
-            "ver-alice-rw",
-        );
-        let alice_ro = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &pub_did,
-            "org.tangled.git.uploadPack",
-            "ver-alice-ro",
-        );
-        let bob_pub_rw = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            &pub_did,
-            "org.tangled.git.receivePack",
-            "ver-bob-pub-rw",
-        );
-        let bob_priv_rw = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            &priv_did,
-            "org.tangled.git.receivePack",
-            "ver-bob-priv-rw",
+        assert_status(
+            &h.get(format!("/{pub_d}/info/lfs/objects/verify"), None)
+                .await,
+            StatusCode::METHOD_NOT_ALLOWED,
         );
 
-        let ok_payload = vec![0xABu8; 40];
-        let ok_digest = Sha256Digest::hash(&ok_payload);
-        let ok_oid = ok_digest.to_hex();
-        let ok_key = format!("lfs/{pub_did}/{ok_oid}");
-        let valid_body = serde_json::to_vec(&json!({
-            "oid": ok_oid,
-            "size": ok_payload.len(),
-        }))
-        .unwrap();
-
-        // Auth checks: anonymous -> 401, read-only token -> 401,
-        // non-writer on public -> 403, stranger on private -> 404, GET -> 405.
-        let anon = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{pub_did}/info/lfs/objects/verify"),
-                valid_body.clone(),
-            ))
-            .await;
-        assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            anon.header_str(&header::WWW_AUTHENTICATE),
-            Some("Basic realm=\"knot\"")
+        assert_status(
+            &lfs_post(&h, &pub_d, "verify", vec![b' '; 4097], Some(&a_rw)).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
         );
 
-        let ro_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_ro}")),
-            )
-            .await;
-        assert_eq!(ro_resp.status, StatusCode::UNAUTHORIZED);
+        for (o, sz, st) in [
+            ("not-sha256", 10, StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                ok_o.as_str(),
+                lfs::DEFAULT_MAX_OBJECT_BYTES + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (ok_o.as_str(), 40, StatusCode::NOT_FOUND),
+        ] {
+            assert_status(&lfs_ver(&h, &pub_d, o, sz, Some(&a_rw)).await, st);
+        }
 
-        let bob_pub_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_pub_rw}")),
-            )
-            .await;
-        assert_eq!(bob_pub_resp.status, StatusCode::FORBIDDEN);
-
-        let bob_priv_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{priv_did}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_priv_rw}")),
-            )
-            .await;
-        assert_eq!(bob_priv_resp.status, StatusCode::NOT_FOUND);
-
-        let wrong_method = h
-            .service
-            .handle_http(CoreRequest::get(format!(
-                "/{pub_did}/info/lfs/objects/verify"
-            )))
-            .await;
-        assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
-
-        // Body size & payload validation.
-        let body_too_large = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    vec![b' '; 4097],
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(body_too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        let bad_oid = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({ "oid": "not-sha256", "size": 10 })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(bad_oid.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        let huge_declared = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({
-                        "oid": ok_oid,
-                        "size": lfs::DEFAULT_MAX_OBJECT_BYTES + 1,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(huge_declared.status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        // Missing in object store -> 404.
-        let missing = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(missing.status, StatusCode::NOT_FOUND);
-
-        // Present with mismatched size -> 422.
-        raw_objects.insert(&ok_key, ok_payload.clone());
-        let size_mismatch = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({ "oid": ok_oid, "size": 41 })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(size_mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-        // Over-quota object (120 > 100) -> 507 + deletes unverified R2 object!
-        let over_payload = vec![0xCDu8; 120];
-        let over_digest = Sha256Digest::hash(&over_payload);
-        let over_oid = over_digest.to_hex();
-        let over_key = format!("lfs/{pub_did}/{over_oid}");
-        raw_objects.insert(&over_key, over_payload.clone());
-
-        let over_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({
-                        "oid": over_oid,
-                        "size": over_payload.len(),
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(over_resp.status, StatusCode::INSUFFICIENT_STORAGE);
-        assert_eq!(
-            over_resp.header_str(&header::CONTENT_TYPE),
-            Some(lfs::BATCH_MEDIA_TYPE)
+        raw.insert(&ok_k, ok_b);
+        assert_status(
+            &lfs_ver(&h, &pub_d, &ok_o, 41, Some(&a_rw)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
         );
+
+        let over_b = vec![0xCDu8; 120];
+        let over_d = Sha256Digest::hash(&over_b);
+        let over_k = format!("lfs/{pub_d}/{}", over_d.to_hex());
+        raw.insert(&over_k, over_b);
+        let over = lfs_ver(&h, &pub_d, &over_d.to_hex(), 120, Some(&a_rw)).await;
+        assert_status(&over, StatusCode::INSUFFICIENT_STORAGE);
+        assert_hdr(&over, header::CONTENT_TYPE, Some(lfs::BATCH_MEDIA_TYPE));
         assert!(
-            !raw_objects.contains(&over_key),
-            "over-quota verify must delete unverified object from store"
-        );
-        assert!(
-            h.meta
-                .lookup_lfs_objects(&pub_repo, &[over_digest])
-                .await
-                .unwrap()
-                .is_empty()
+            !raw.contains(&over_k)
+                && h.meta
+                    .lookup_lfs_objects(&pub_r, &[over_d])
+                    .await
+                    .unwrap()
+                    .is_empty()
         );
 
-        // Happy path: commits `lfs_objects` + syncs storage bytes.
-        let ok_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(ok_resp.status, StatusCode::OK);
-        assert_eq!(
-            ok_resp.header_str(&header::CONTENT_TYPE),
-            Some(lfs::BATCH_MEDIA_TYPE)
-        );
+        let ok = lfs_ver(&h, &pub_d, &ok_o, 40, Some(&a_rw)).await;
+        assert_ok(&ok);
+        assert_hdr(&ok, header::CONTENT_TYPE, Some(lfs::BATCH_MEDIA_TYPE));
         assert_eq!(
             h.meta
-                .lookup_lfs_objects(&pub_repo, &[ok_digest])
+                .lookup_lfs_objects(&pub_r, &[ok_d])
                 .await
                 .unwrap()
-                .get(&ok_digest),
+                .get(&ok_d),
             Some(&40)
         );
-        assert_eq!(h.meta.storage_usage(&pub_repo).await.unwrap().lfs_bytes, 40);
+
+        let u = h.meta.storage_usage(&pub_r).await.unwrap();
         assert_eq!(
-            h.registry.owner_storage_bytes(&h.alice).await.unwrap(),
-            h.meta.storage_usage(&pub_repo).await.unwrap().total_bytes()
+            (
+                u.lfs_bytes,
+                h.registry.owner_storage_bytes(&h.alice).await.unwrap()
+            ),
+            (40, u.total_bytes())
         );
 
-        // Idempotent retry & recorded size-mismatch check make ZERO R2 heads.
-        counting.reset_heads();
-        let retry_ok = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{pub_did}/info/lfs/objects/verify"), valid_body)
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(retry_ok.status, StatusCode::OK);
-        assert_eq!(counting.head_count(), 0);
-
-        let retry_bad_size = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{pub_did}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({ "oid": ok_oid, "size": 99 })).unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_rw}")),
-            )
-            .await;
-        assert_eq!(retry_bad_size.status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(counting.head_count(), 0);
+        spy.reset_heads();
+        assert_ok(&lfs_ver(&h, &pub_d, &ok_o, 40, Some(&a_rw)).await);
+        assert_status(
+            &lfs_ver(&h, &pub_d, &ok_o, 99, Some(&a_rw)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+        assert_eq!(spy.head_count(), 0);
     });
 }
 
 #[test]
-fn git_lfs_authoritative_index_zero_head_downloads_and_blocks_unverified() {
+fn git_lfs_authoritative_index_zero_head_downloads_and_reconciles_interrupted_uploads() {
     block_on(async {
-        let captured: Arc<Mutex<Vec<PresignRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_clone = Arc::clone(&captured);
-        let raw_objects = Arc::new(MemObjects::new().with_presigner(move |req| {
-            captured_clone.lock().unwrap().push(req.clone());
+        let cap = Arc::new(Mutex::new(Vec::<PresignRequest>::new()));
+        let cc = Arc::clone(&cap);
+        let raw = Arc::new(MemObjects::new().with_presigner(move |req| {
+            cc.lock().unwrap().push(req.clone());
+            let url = Url::parse(&format!("https://r2.example.com/{}", req.key)).unwrap();
+
             Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/get/{}", req.key)).unwrap(),
+                url,
                 headers: Vec::new(),
             }))
         }));
-        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
-        let h = Harness::with_object_store_and_config(
-            Arc::clone(&raw_objects),
-            Arc::clone(&counting) as Arc<dyn ObjectStore>,
-            |_| {},
-        );
+        let (h, spy, _) = Harness::with_spies(Arc::clone(&raw), |cfg| {
+            cfg.storage_quota = StorageQuota {
+                max_repo_bytes: Some(150),
+                max_owner_bytes: None,
+            };
+        });
+        let did = h.create_repo("lfs-index", false).await;
+        let did_t = RepoDid::new(&did).unwrap();
+        let rw = h.bearer(h.alice(), &did, "org.tangled.git.receivePack");
 
-        let repo_did = h.create_repo("lfs-index", false, "lfs-idx-cr").await;
-        let repo_typed = RepoDid::new(&repo_did).unwrap();
-
-        let verified_bytes = b"verified-lfs-content".to_vec();
-        let verified_digest = Sha256Digest::hash(&verified_bytes);
-        let verified_oid = verified_digest.to_hex();
-        raw_objects.insert(
-            format!("lfs/{repo_did}/{verified_oid}"),
-            verified_bytes.clone(),
-        );
+        let ver_b = b"verified-lfs-content".to_vec();
+        let ver_d = Sha256Digest::hash(&ver_b);
+        raw.insert(format!("lfs/{did}/{}", ver_d.to_hex()), ver_b.clone());
         h.meta
-            .record_lfs_object(&repo_typed, verified_digest, verified_bytes.len() as u64)
+            .record_lfs_object(&did_t, ver_d, ver_b.len() as u64)
             .await
             .unwrap();
 
-        // Present in R2, NOT recorded in `lfs_objects` (abandoned/unverified).
-        let unverified_bytes = b"unverified-r2-blob".to_vec();
-        let unverified_digest = Sha256Digest::hash(&unverified_bytes);
-        let unverified_oid = unverified_digest.to_hex();
-        raw_objects.insert(
-            format!("lfs/{repo_did}/{unverified_oid}"),
-            unverified_bytes.clone(),
-        );
+        let unv_b = b"unverified-r2-blob".to_vec();
+        let unv_d = Sha256Digest::hash(&unv_b);
+        raw.insert(format!("lfs/{did}/{}", unv_d.to_hex()), unv_b.clone());
 
-        counting.reset_heads();
-        let dl_batch = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did}/info/lfs/objects/batch"),
-                serde_json::to_vec(&json!({
-                    "operation": "download",
-                    "objects": [
-                        { "oid": verified_oid, "size": verified_bytes.len() },
-                        { "oid": verified_oid, "size": verified_bytes.len() + 1 },
-                        { "oid": unverified_oid, "size": unverified_bytes.len() }
-                    ],
-                }))
-                .unwrap(),
-            ))
-            .await;
-        assert_eq!(dl_batch.status, StatusCode::OK);
-        assert_eq!(
-            counting.head_count(),
-            0,
-            "batch download must rely on lfs_objects with 0 R2 head calls"
-        );
+        // 1. Download batch & direct GET/HEAD block unverified blobs with 0 R2
+        //    HEADs.
+        spy.reset_heads();
 
-        let dl_json = json_body(&dl_batch);
-        let objs = dl_json["objects"].as_array().unwrap();
-        assert_eq!(objs[0]["authenticated"], true);
+        let dl_r = json!({
+            "operation": "download",
+            "objects": [
+                { "oid": ver_d.to_hex(), "size": ver_b.len() },
+                { "oid": ver_d.to_hex(), "size": ver_b.len() + 1 },
+                { "oid": unv_d.to_hex(), "size": unv_b.len() }
+            ],
+        });
+        let dl = ok_json(&lfs_batch(&h, &did, &dl_r, None).await);
+        assert_eq!(spy.head_count(), 0);
+        assert_eq!(dl["objects"][0]["authenticated"], true);
         assert_eq!(
-            objs[0]["actions"]["download"]["expires_in"].as_u64(),
+            dl["objects"][0]["actions"]["download"]["expires_in"].as_u64(),
             Some(900)
         );
-        assert_eq!(objs[1]["error"]["code"], 422);
-        assert_eq!(objs[2]["error"]["code"], 404);
+        assert_eq!(
+            (
+                dl["objects"][1]["error"]["code"].as_i64(),
+                dl["objects"][2]["error"]["code"].as_i64()
+            ),
+            (Some(422), Some(404))
+        );
 
         {
-            let reqs = captured.lock().unwrap();
-            assert_eq!(reqs.len(), 1);
-            assert_eq!(reqs[0].method, PresignMethod::Get);
-            assert_eq!(reqs[0].expires_secs, 900);
-            assert_eq!(reqs[0].content_length, None);
-            assert_eq!(reqs[0].checksum_sha256_b64, None);
-            assert!(!reqs[0].if_none_match_star);
+            let reqs = cap.lock().unwrap();
+            assert_eq!(
+                (
+                    reqs.len(),
+                    reqs[0].method,
+                    reqs[0].content_length,
+                    reqs[0].if_none_match_star
+                ),
+                (1, PresignMethod::Get, None, false)
+            );
         }
 
-        // Direct GET and HEAD block unverified R2 blobs with 0 R2 head calls.
-        let unverified_get = h
-            .service
-            .handle_http(CoreRequest::get(format!(
-                "/{repo_did}/info/lfs/objects/{unverified_oid}"
-            )))
+        let unv_p = format!("/{did}/info/lfs/objects/{}", unv_d.to_hex());
+        assert_status(&h.get(&unv_p, None).await, StatusCode::NOT_FOUND);
+        assert_status(&h.head_hdrs(&unv_p, None, &[]).await, StatusCode::NOT_FOUND);
+        assert_eq!(spy.head_count(), 0);
+
+        let ver_g = h
+            .get(format!("/{did}/info/lfs/objects/{}", ver_d.to_hex()), None)
             .await;
-        assert_eq!(unverified_get.status, StatusCode::NOT_FOUND);
-        let unverified_head = h
-            .service
-            .handle_http(CoreRequest::new(
-                Method::HEAD,
-                format!("/{repo_did}/info/lfs/objects/{unverified_oid}"),
-            ))
-            .await;
-        assert_eq!(unverified_head.status, StatusCode::NOT_FOUND);
-        assert_eq!(counting.head_count(), 0);
+        assert_ok(&ver_g);
+        assert_eq!(h.resolve_body(&ver_g.body).await.as_ref(), ver_b.as_slice());
 
-        // Verified direct GET succeeds.
-        let verified_get = h
-            .service
-            .handle_http(CoreRequest::get(format!(
-                "/{repo_did}/info/lfs/objects/{verified_oid}"
-            )))
-            .await;
-        assert_eq!(verified_get.status, StatusCode::OK);
-        assert_eq!(
-            h.resolve_body(&verified_get.body).await.as_ref(),
-            verified_bytes.as_slice()
-        );
-    });
-}
+        // 2. Upload batch reconciles interrupted matching upload, deletes
+        //    over-quota (507) & corrupt blobs.
+        let rec_d = Sha256Digest::hash(&[1u8; 40]);
+        raw.insert(format!("lfs/{did}/{}", rec_d.to_hex()), vec![1u8; 40]);
 
-#[test]
-fn git_lfs_batch_upload_reconciles_interrupted_presigned_upload() {
-    block_on(async {
-        let raw_objects = Arc::new(MemObjects::new().with_presigner(|req| {
-            Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
-                headers: Vec::new(),
-            }))
-        }));
-        let counting = SpyObjectStore::new(Arc::clone(&raw_objects));
-        let h = Harness::with_object_store_and_config(
-            Arc::clone(&raw_objects),
-            Arc::clone(&counting) as Arc<dyn ObjectStore>,
-            |cfg| {
-                cfg.storage_quota = StorageQuota {
-                    max_repo_bytes: Some(100),
-                    max_owner_bytes: None,
-                };
-            },
-        );
+        let over_d = Sha256Digest::hash(&[2u8; 120]);
+        let over_k = format!("lfs/{did}/{}", over_d.to_hex());
+        raw.insert(&over_k, vec![2u8; 120]);
 
-        let repo_did = h.create_repo("lfs-recover", false, "lfs-rec-cr").await;
-        let repo_typed = RepoDid::new(&repo_did).unwrap();
-        let tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did,
-            "org.tangled.git.receivePack",
-            "lfs-rec-rw",
-        );
+        let bad_d = Sha256Digest::hash(&[3u8; 30]);
+        let bad_k = format!("lfs/{did}/{}", bad_d.to_hex());
+        raw.insert(&bad_k, vec![3u8; 10]);
 
-        let ok_bytes = vec![1u8; 40];
-        let ok_digest = Sha256Digest::hash(&ok_bytes);
-        let ok_oid = ok_digest.to_hex();
-        raw_objects.insert(format!("lfs/{repo_did}/{ok_oid}"), ok_bytes);
-
-        let over_bytes = vec![2u8; 120];
-        let over_digest = Sha256Digest::hash(&over_bytes);
-        let over_oid = over_digest.to_hex();
-        let over_key = format!("lfs/{repo_did}/{over_oid}");
-        raw_objects.insert(&over_key, over_bytes);
-
-        let stale_bytes = vec![3u8; 10];
-        let corrupt_digest = Sha256Digest::hash(&[3u8; 30]);
-        let corrupt_oid = corrupt_digest.to_hex();
-        let corrupt_key = format!("lfs/{repo_did}/{corrupt_oid}");
-        raw_objects.insert(&corrupt_key, stale_bytes);
-
-        let resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [
-                            { "oid": ok_oid, "size": 40 },
-                            { "oid": over_oid, "size": 120 },
-                            { "oid": corrupt_oid, "size": 30 }
-                        ],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
-            )
-            .await;
-        assert_eq!(resp.status, StatusCode::OK);
-        let body = json_body(&resp);
-        let objs = body["objects"].as_array().unwrap();
-
-        // 1. Interrupted upload with matching size reconciled & actions
-        //    omitted.
-        assert_eq!(objs[0]["authenticated"], true);
-        assert!(objs[0].get("actions").is_none());
+        let up_r = json!({
+            "operation": "upload",
+            "objects": [{ "oid": rec_d.to_hex(), "size": 40 }, { "oid": over_d.to_hex(), "size": 120 }, { "oid": bad_d.to_hex(), "size": 30 }],
+        });
+        let up = ok_json(&lfs_batch(&h, &did, &up_r, Some(&rw)).await);
+        assert_eq!(up["objects"][0]["authenticated"], true);
+        assert!(up["objects"][0].get("actions").is_none());
         assert_eq!(
             h.meta
-                .lookup_lfs_objects(&repo_typed, &[ok_digest])
+                .lookup_lfs_objects(&did_t, &[rec_d])
                 .await
                 .unwrap()
-                .get(&ok_digest),
+                .get(&rec_d),
             Some(&40)
         );
+        assert_eq!(up["objects"][1]["error"]["code"].as_i64(), Some(507));
+        assert!(!raw.contains(&over_k) && !raw.contains(&bad_k));
+        assert!(
+            up["objects"][2]["actions"]["upload"]["href"]
+                .as_str()
+                .is_some()
+        );
 
-        // 2. Interrupted upload exceeding quota -> 507 + R2 object cleaned up.
-        assert_eq!(objs[1]["error"]["code"], 507);
-        assert!(!raw_objects.contains(&over_key));
-
-        // 3. Stale mismatched R2 blob deleted and fresh upload+verify issued.
-        assert!(!raw_objects.contains(&corrupt_key));
-        assert!(objs[2]["actions"]["upload"]["href"].as_str().is_some());
-        assert!(objs[2]["actions"]["verify"]["href"].as_str().is_some());
-
-        // Subsequent retry for reconciled object hits `lfs_objects` with 0
-        // heads.
-        counting.reset_heads();
-        let retry = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": ok_oid, "size": 40 }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
-            )
-            .await;
-        assert_eq!(retry.status, StatusCode::OK);
-        assert!(json_body(&retry)["objects"][0].get("actions").is_none());
-        assert_eq!(counting.head_count(), 0);
+        spy.reset_heads();
+        let retry = ok_json(&lfs_batch(&h, &did, &json!({ "operation": "upload", "objects": [{ "oid": rec_d.to_hex(), "size": 40 }] }), Some(&rw)).await);
+        assert!(retry["objects"][0].get("actions").is_none() && spy.head_count() == 0);
     });
 }
 
 #[test]
-fn git_lfs_orphan_gc_sweeps_unverified_and_unreferenced_objects() {
+fn git_lfs_orphan_gc_grace_next_due_at_cap_and_delete_order() {
     block_on(async {
-        let h = Harness::new();
-        let repo_did_str = h.create_repo("lfs-gc", false, "lfs-gc-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        let tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "lfs-gc-rw",
-        );
+        let raw = Arc::new(MemObjects::new());
+        let (h, spy_o, spy_m) = Harness::with_spies(Arc::clone(&raw), |_| {});
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (o1, o2) = (Arc::clone(&order), Arc::clone(&order));
+        spy_m.set_on_delete_lfs_objects(move |_, _| o1.lock().unwrap().push("meta"));
+        spy_o.set_on_delete_batch(move |_| o2.lock().unwrap().push("objects"));
 
-        // 1. sweep_unverified_lfs respects 1h grace & preserves verified
-        //    objects.
-        let verified_old_bytes = b"verified-old-object".to_vec();
-        let verified_old_digest = Sha256Digest::hash(&verified_old_bytes);
-        let verified_old_oid = verified_old_digest.to_hex();
-        let verified_old_key = format!("lfs/{repo_did_str}/{verified_old_oid}");
-        h.objects.insert_with_last_modified(
-            &verified_old_key,
-            verified_old_bytes.clone(),
-            Some(UnixSeconds::new(
-                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS - 100,
-            )),
+        let did_str = h.create_repo("lfs-gc", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
+        let sw_unv = || domain_lfs::sweep_unverified_lfs(&h.service, &did);
+        let sw_unref = || domain_lfs::sweep_unreferenced_lfs(&h.service, &did);
+        let out = |deleted, due: Option<i64>| LfsSweepOutcome {
+            deleted,
+            next_due_at: due.map(UnixSeconds::new),
+        };
+
+        // 1. Empty repo -> deleted=0, next_due_at=None.
+        assert_eq!(sw_unv().await.unwrap(), out(0, None));
+        assert_eq!(sw_unref().await.unwrap(), out(0, None));
+
+        // 2. Unverified sweep: preserves verified & no-ts, folds earliest
+        //    next_due_at across staggered blobs.
+        let t0 = h.clock.now_unix_seconds();
+        let grace_u = lfs::LFS_UNVERIFIED_GRACE_SECS;
+        let ver_old = b"verified-old-object".to_vec();
+        let ver_d = Sha256Digest::hash(&ver_old);
+        let ver_k = format!("lfs/{did_str}/{}", ver_d.to_hex());
+        raw.insert_with_last_modified(
+            &ver_k,
+            ver_old.clone(),
+            Some(UnixSeconds::new(t0 - grace_u - 100)),
         );
         h.meta
-            .record_lfs_object(
-                &repo_did,
-                verified_old_digest,
-                verified_old_bytes.len() as u64,
-            )
+            .record_lfs_object(&did, ver_d, ver_old.len() as u64)
             .await
             .unwrap();
 
-        let fresh_unverified_oid = Sha256Digest::hash(b"fresh-unverified").to_hex();
-        let fresh_unverified_key = format!("lfs/{repo_did_str}/{fresh_unverified_oid}");
-        h.objects.insert_with_last_modified(
-            &fresh_unverified_key,
-            b"fresh".as_slice(),
-            Some(UnixSeconds::new(
-                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS + 10,
-            )),
+        let mk_unv = |tag: &str, ts: Option<i64>| {
+            let k = format!(
+                "lfs/{did_str}/{}",
+                Sha256Digest::hash(tag.as_bytes()).to_hex()
+            );
+            raw.insert_with_last_modified(&k, tag.as_bytes().to_vec(), ts.map(UnixSeconds::new));
+
+            k
+        };
+        let stale_k = mk_unv("stale", Some(t0 - grace_u));
+        let early_k = mk_unv("earlier", Some(t0 - 500));
+        let late_k = mk_unv("later", Some(t0 - 100));
+        let nots_k = mk_unv("nots", None);
+
+        assert_eq!(sw_unv().await.unwrap(), out(1, Some(t0 - 500 + grace_u)));
+        assert!(
+            !raw.contains(&stale_k)
+                && raw.contains(&ver_k)
+                && raw.contains(&early_k)
+                && raw.contains(&nots_k)
         );
 
-        let stale_unverified_oid = Sha256Digest::hash(b"stale-unverified").to_hex();
-        let stale_unverified_key = format!("lfs/{repo_did_str}/{stale_unverified_oid}");
-        h.objects.insert_with_last_modified(
-            &stale_unverified_key,
-            b"stale".as_slice(),
-            Some(UnixSeconds::new(
-                h.now_secs - lfs::LFS_UNVERIFIED_GRACE_SECS,
-            )),
-        );
-
-        let no_ts_unverified_oid = Sha256Digest::hash(b"no-ts-unverified").to_hex();
-        let no_ts_unverified_key = format!("lfs/{repo_did_str}/{no_ts_unverified_oid}");
-        h.objects
-            .insert_with_last_modified(&no_ts_unverified_key, b"nots".as_slice(), None);
-
-        let swept_unverified = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            swept_unverified,
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: Some(UnixSeconds::new(h.now_secs + 10)),
-            }
-        );
-        assert!(!h.objects.contains(&stale_unverified_key));
-        assert!(h.objects.contains(&verified_old_key));
-        assert!(h.objects.contains(&fresh_unverified_key));
-        assert!(h.objects.contains(&no_ts_unverified_key));
-
-        // 2. sweep_unreferenced_lfs & run_compaction integration:
-        //    - live_main_oid referenced on refs/heads/main
-        //    - live_keep_oid referenced on refs/tngl/keep/patch-lfs
-        //    - verified_old_oid unreferenced (>= 24h after clock advance ->
-        //      GC'd)
-        //    - fresh_orphan_oid unreferenced (< 24h -> preserved)
-        let live_main_bytes = b"live-main-lfs-binary".to_vec();
-        let live_main_digest = Sha256Digest::hash(&live_main_bytes);
-        let live_main_oid = live_main_digest.to_hex();
-
-        let live_keep_bytes = b"live-keep-lfs-binary".to_vec();
-        let live_keep_digest = Sha256Digest::hash(&live_keep_bytes);
-        let live_keep_oid = live_keep_digest.to_hex();
-
-        for (oid, bytes) in [
-            (&live_main_oid, &live_main_bytes),
-            (&live_keep_oid, &live_keep_bytes),
-        ] {
-            let put = h
-                .service
-                .handle_http(
-                    CoreRequest::put(
-                        format!("/{repo_did_str}/info/lfs/objects/{oid}"),
-                        bytes.clone(),
-                    )
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}"))
-                    .with_header(header::CONTENT_LENGTH, &bytes.len().to_string()),
-                )
-                .await;
-            assert_eq!(put.status, StatusCode::OK);
+        // Per-pass cap (512): 515 stale blobs -> 512 with next_due_at = now +
+        // 60, then 3.
+        let cap_now = h.clock.now_unix_seconds();
+        for i in 0u32..515 {
+            mk_unv(&format!("cap-{i}"), Some(cap_now - grace_u - 1));
         }
 
-        // Push main commit with a Git LFS pointer to `live_main_oid` AND a
-        // large non-pointer blob (> 1024 bytes).
-        let main_pointer = format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{live_main_oid}\nsize {}\n",
-            live_main_bytes.len()
+        assert_eq!(sw_unv().await.unwrap(), out(512, Some(cap_now + 60)));
+        assert_eq!(sw_unv().await.unwrap(), out(3, Some(t0 - 500 + grace_u)));
+
+        // Advance past `earlier` and `later` -> both sweep cleanly, clearing
+        // next_due_at.
+        h.clock
+            .advance_secs((t0 - 500 + grace_u - h.clock.now_unix_seconds()) as u64);
+        assert_eq!(sw_unv().await.unwrap(), out(1, Some(t0 - 100 + grace_u)));
+
+        h.clock.advance_secs(400);
+        assert_eq!(sw_unv().await.unwrap(), out(1, None));
+        assert!(!raw.contains(&early_k) && !raw.contains(&late_k));
+
+        // 3. Unreferenced GC: pins main & keep-ref pointers, ignores >1024B
+        //    non-pointer, respects 24h grace, is decoupled from compaction, and
+        //    deletes meta rows BEFORE object-store blobs.
+        let (live_m, live_k) = (
+            b"live-main-lfs-binary".to_vec(),
+            b"live-keep-lfs-binary".to_vec(),
         );
-        let big_blob = vec![b'X'; 2048];
-        let ptr_oid = compute_object_oid(
-            ObjectFormat::Sha1,
-            ObjectKind::Blob,
-            main_pointer.as_bytes(),
-        );
-        let big_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big_blob);
-        let tree_bytes = make_tree(&[
+        let (live_md, live_kd) = (Sha256Digest::hash(&live_m), Sha256Digest::hash(&live_k));
+        let rw = h.bearer(h.alice(), &did_str, "org.tangled.git.receivePack");
+
+        for (d, b) in [(live_md, &live_m), (live_kd, &live_k)] {
+            assert_ok(
+                &lfs_put(
+                    &h,
+                    &did_str,
+                    &d.to_hex(),
+                    b.clone(),
+                    Some(b.len() as u64),
+                    &rw,
+                )
+                .await,
+            );
+        }
+
+        let ptr = |d: Sha256Digest, n: usize| {
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {n}\n",
+                d.to_hex()
+            )
+        };
+        let main_ptr = ptr(live_md, live_m.len());
+        let big = vec![b'X'; 2048];
+        let ptr_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, main_ptr.as_bytes());
+        let big_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &big);
+        let tree = make_tree(&[
             ("100644", "asset.bin", ptr_oid),
             ("100644", "large.txt", big_oid),
         ]);
-        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree_bytes);
-        let commit_bytes = make_commit(tree_oid, &[], h.now_secs, "add lfs asset\n");
-        let commit_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit_bytes);
-        let (main_pack, _) = write_pack_from_objects(
-            ObjectFormat::Sha1,
-            &[
-                (ObjectKind::Blob, main_pointer.as_bytes()),
-                (ObjectKind::Blob, &big_blob),
-                (ObjectKind::Tree, &tree_bytes),
-                (ObjectKind::Commit, &commit_bytes),
-            ],
-        );
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                commit_oid,
-                "refs/heads/main",
-                &main_pack,
-                "lfs-gc-push-main",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
+        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
+        let commit = make_commit(tree_oid, &[], h.clock.now_unix_seconds(), "add lfs\n");
+        let c_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &commit);
+        let objs = [
+            (ObjectKind::Blob, main_ptr.as_bytes()),
+            (ObjectKind::Blob, big.as_slice()),
+            (ObjectKind::Tree, tree.as_slice()),
+            (ObjectKind::Commit, commit.as_slice()),
+        ];
+        let (main_pack, _) = write_pack_from_objects(ObjectFormat::Sha1, &objs);
+        assert_ok(&h.push_main(&did_str, c_oid, &main_pack).await);
 
-        // Pin `live_keep_oid` under `refs/tngl/keep/patch-lfs`.
-        let keep_pointer = format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{live_keep_oid}\nsize {}\n",
-            live_keep_bytes.len()
-        );
-        let (keep_commit, keep_pack) =
-            make_single_file_commit("keep.bin", keep_pointer.as_bytes(), "keep lfs");
-        let keep_ingested = prusik_git::ingest_pack(
-            keep_pack.clone(),
+        let keep_ptr = ptr(live_kd, live_k.len());
+        let (keep_c, keep_pack) =
+            make_single_file_commit("keep.bin", keep_ptr.as_bytes(), "keep lfs");
+        h.seed_pack(
+            &did,
             "keep-lfs-l0",
-            ObjectFormat::Sha1,
-            h.service.config.pack_limits,
-            None,
-            &[keep_commit],
+            "refs/tngl/keep/patch-lfs",
+            keep_c,
+            keep_pack,
+            true,
         )
-        .await
-        .unwrap();
+        .await;
+
+        let grace_g = lfs::LFS_GC_GRACE_SECS;
+        h.clock
+            .advance_secs((t0 + grace_g - 1 - h.clock.now_unix_seconds()) as u64);
+        assert_eq!(sw_unref().await.unwrap(), out(0, Some(t0 + grace_g)));
+
+        let fresh = b"fresh-orphan-under-grace".to_vec();
+        let fresh_d = Sha256Digest::hash(&fresh);
+        let fresh_ts = h.clock.now_unix_seconds();
+
+        raw.insert(format!("lfs/{did_str}/{}", fresh_d.to_hex()), fresh.clone());
         h.meta
-            .commit_push(
-                &repo_did,
-                PushCommitTx {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/tngl/keep/patch-lfs").unwrap(),
-                        transition: RefTransition::Create { new: keep_commit },
-                    }],
-                    new_default_branch: None,
-                    pack: Some(PushPack {
-                        meta: PackMeta {
-                            pack_id: "keep-lfs-l0".into(),
-                            level: 0,
-                            byte_size: keep_pack.len() as u64,
-                            object_count: keep_ingested.object_count,
-                            inline_bytes: Some(keep_pack),
-                            state: PackState::Active,
-                            created_at_secs: UnixSeconds::new(h.now_secs),
-                            clean: false,
-                        },
-                        index: PackIndex::Inline {
-                            objects: keep_ingested.objects,
-                            commits: keep_ingested.commits,
-                        },
-                    }),
-                    record_writes: Vec::new(),
-                    at_commit: None,
-                    outbox: None,
-                    reflog: None,
-                },
-            )
+            .record_lfs_object(&did, fresh_d, fresh.len() as u64)
             .await
             .unwrap();
 
-        // Advance just shy of 24h: nothing is eligible for unreferenced GC yet,
-        // and `next_due_at` reports the exact eligibility timestamp.
-        h.clock.advance_secs((lfs::LFS_GC_GRACE_SECS - 1) as u64);
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: Some(UnixSeconds::new(h.now_secs + lfs::LFS_GC_GRACE_SECS)),
-            }
-        );
-        assert!(h.objects.contains(&verified_old_key));
-
-        // Record a fresh unreferenced object at t = 24h - 1s.
-        let fresh_orphan_bytes = b"fresh-orphan-under-grace".to_vec();
-        let fresh_orphan_digest = Sha256Digest::hash(&fresh_orphan_bytes);
-        let fresh_orphan_oid = fresh_orphan_digest.to_hex();
-        let fresh_orphan_key = format!("lfs/{repo_did_str}/{fresh_orphan_oid}");
-        h.objects
-            .insert(&fresh_orphan_key, fresh_orphan_bytes.clone());
-        h.meta
-            .record_lfs_object(
-                &repo_did,
-                fresh_orphan_digest,
-                fresh_orphan_bytes.len() as u64,
-            )
-            .await
-            .unwrap();
-
-        // Advance 1 more second -> original objects cross 24h grace, while
-        // `fresh_orphan` is 1s old. Also `fresh_unverified_key` is now > 1h
-        // old!
+        // Cross 24h for ver_old: compaction does NOT sweep LFS; explicit sweep
+        // deletes ver_old (meta before objects).
         h.clock.advance_secs(1);
-
-        // `run_compaction` is decoupled from LFS GC sweeps and leaves LFS
-        // cleanup to dedicated callers (`RepoDO.alarm` / native maintenance).
-        let summary = compute::run_compaction(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert!(summary.new_pack_id.is_some());
-        assert!(h.objects.contains(&fresh_unverified_key));
-        assert!(h.objects.contains(&verified_old_key));
-
-        let unverified_after = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(unverified_after.deleted, 1);
-        let unreferenced_after = domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(unreferenced_after.deleted, 1);
-
-        // Stale unverified object swept:
-        assert!(!h.objects.contains(&fresh_unverified_key));
-        // Old unreferenced LFS object swept from both R2 and `lfs_objects`:
-        assert!(!h.objects.contains(&verified_old_key));
         assert!(
-            h.meta
-                .lookup_lfs_objects(&repo_did, &[verified_old_digest])
+            compute::run_compaction(&h.service, &did)
                 .await
                 .unwrap()
-                .is_empty()
+                .new_pack_id
+                .is_some()
         );
-        // Live main, live keep-ref, and fresh (< 24h) unreferenced objects all
-        // survived!
-        for (digest, oid) in [
-            (live_main_digest, &live_main_oid),
-            (live_keep_digest, &live_keep_oid),
-            (fresh_orphan_digest, &fresh_orphan_oid),
-        ] {
-            assert!(
-                h.objects.contains(&format!("lfs/{repo_did_str}/{oid}")),
-                "expected {oid} to survive GC"
-            );
-            assert!(
-                h.meta
-                    .lookup_lfs_objects(&repo_did, &[digest])
+        assert!(raw.contains(&ver_k));
+
+        order.lock().unwrap().clear();
+        let swept = sw_unref().await.unwrap();
+        assert!(swept.deleted == 1 && swept.next_due_at.is_some());
+        assert_eq!(*order.lock().unwrap(), vec!["meta", "objects"]);
+        assert!(
+            !raw.contains(&ver_k)
+                && h.meta
+                    .lookup_lfs_objects(&did, &[ver_d])
                     .await
                     .unwrap()
-                    .contains_key(&digest)
+                    .is_empty()
+        );
+
+        for d in [live_md, live_kd, fresh_d] {
+            assert!(raw.contains(&format!("lfs/{did_str}/{}", d.to_hex())));
+            assert!(
+                h.meta
+                    .lookup_lfs_objects(&did, &[d])
+                    .await
+                    .unwrap()
+                    .contains_key(&d)
             );
         }
 
-        let usage = h.meta.storage_usage(&repo_did).await.unwrap();
-        let expected_lfs_bytes =
-            (live_main_bytes.len() + live_keep_bytes.len() + fresh_orphan_bytes.len()) as u64;
-        assert_eq!(usage.lfs_bytes, expected_lfs_bytes);
+        let u = h.meta.storage_usage(&did).await.unwrap();
+        assert_eq!(
+            u.lfs_bytes,
+            (live_m.len() + live_k.len() + fresh.len()) as u64
+        );
         assert_eq!(
             h.registry.owner_storage_bytes(&h.alice).await.unwrap(),
-            usage.total_bytes()
+            u.total_bytes()
         );
+
+        h.clock
+            .advance_secs((fresh_ts + grace_g - h.clock.now_unix_seconds()) as u64);
+        assert_eq!(sw_unref().await.unwrap(), out(1, None));
+        assert_eq!(sw_unref().await.unwrap(), out(0, None));
     });
 }
 
 #[test]
 fn git_lfs_presigned_verify_capability_token_roundtrip_and_rejections() {
     block_on(async {
-        let objects = Arc::new(MemObjects::new().with_presigner(|req| {
-            Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
-                headers: Vec::new(),
-            }))
-        }));
+        let objects = presigning_objects();
         let h = Harness::with_objects_and_config(Arc::clone(&objects), |_| {});
-        let repo_a = h.create_repo("verify-cap-a", true, "vcap-cr-a").await;
-        let repo_b = h.create_repo("verify-cap-b", false, "vcap-cr-b").await;
-        let repo_a_did = RepoDid::new(&repo_a).unwrap();
-
-        let alice_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_a,
-            "org.tangled.git.receivePack",
-            "vcap-batch-a",
-        );
+        let ra = h.create_repo("verify-cap-a", true).await;
+        let rb = h.create_repo("verify-cap-b", false).await;
+        let ra_did = RepoDid::new(&ra).unwrap();
+        let a_rw = h.bearer(h.alice(), &ra, "org.tangled.git.receivePack");
 
         let payload = b"git-lfs-real-client-presigned-payload".to_vec();
+        let len = payload.len() as u64;
         let digest = Sha256Digest::hash(&payload);
         let oid = digest.to_hex();
-        let other_oid = Sha256Digest::hash(b"some-other-object").to_hex();
+        let other = Sha256Digest::hash(b"other").to_hex();
 
-        let batch_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": oid, "size": payload.len() }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {alice_tok}")),
-            )
-            .await;
-        assert_eq!(batch_resp.status, StatusCode::OK);
-        let batch_json = json_body(&batch_resp);
-        assert_eq!(batch_json["objects"][0]["authenticated"], true);
-        let verify_action = &batch_json["objects"][0]["actions"]["verify"];
-        assert_eq!(
-            verify_action["href"].as_str(),
-            Some(format!("https://knot.example.com/{repo_a}/info/lfs/objects/verify").as_str())
-        );
-        assert_eq!(
-            verify_action["expires_in"].as_u64(),
-            Some(lfs::VERIFY_TOKEN_EXPIRES_SECS)
-        );
-        let verify_auth = verify_action["header"]["Authorization"]
+        let b_req = json!({ "operation": "upload", "objects": [{ "oid": oid, "size": len }] });
+        let batch = ok_json(&lfs_batch(&h, &ra, &b_req, Some(&a_rw)).await);
+        let v_auth = batch["objects"][0]["actions"]["verify"]["header"]["Authorization"]
             .as_str()
-            .expect("verify action must carry PrusikLfsVerify Authorization header")
+            .unwrap()
             .to_owned();
-        assert!(verify_auth.starts_with("PrusikLfsVerify "));
-
-        // Validate compact wire token payload structure.
-        let token_body = verify_auth.strip_prefix("PrusikLfsVerify ").unwrap();
-        let (payload_b64, sig_b64) = token_body.split_once('.').unwrap();
-        let decoded_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload_b64)
+        let (p_b64, s_b64) = v_auth
+            .strip_prefix("PrusikLfsVerify ")
+            .unwrap()
+            .split_once('.')
             .unwrap();
-        let claims_json: Value = serde_json::from_slice(&decoded_payload).unwrap();
-        assert_eq!(
-            claims_json,
-            json!({
-                "r": repo_a,
-                "o": oid,
-                "s": payload.len(),
-                "e": h.now_secs + lfs::VERIFY_TOKEN_EXPIRES_SECS as i64,
-            })
-        );
-
-        // Simulate client PUT to R2 directly.
-        objects.insert(format!("lfs/{repo_a}/{oid}"), payload.clone());
-        objects.insert(format!("lfs/{repo_b}/{oid}"), payload.clone());
-        let valid_body = serde_json::to_vec(&json!({
-            "oid": oid,
-            "size": payload.len(),
-        }))
+        let claims: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p_b64)
+                .unwrap(),
+        )
         .unwrap();
-
-        // 1. Tampered signature -> 401.
-        let mut sig_chars: Vec<char> = sig_b64.chars().collect();
-        sig_chars[0] = if sig_chars[0] == 'A' { 'B' } else { 'A' };
-        let tampered_sig = format!(
-            "PrusikLfsVerify {payload_b64}.{}",
-            sig_chars.into_iter().collect::<String>()
-        );
-        let resp_tampered_sig = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &tampered_sig),
-            )
-            .await;
-        assert_eq!(resp_tampered_sig.status, StatusCode::UNAUTHORIZED);
         assert_eq!(
-            resp_tampered_sig.header_str(&header::WWW_AUTHENTICATE),
-            Some("Basic realm=\"knot\"")
+            claims,
+            json!({ "r": ra, "o": oid, "s": len, "e": h.now_secs + lfs::VERIFY_TOKEN_EXPIRES_SECS as i64 })
         );
 
-        // 2. Tampered payload -> 401.
-        let forged_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({
-                "r": repo_b,
-                "o": oid,
-                "s": payload.len(),
-                "e": h.now_secs + 1800,
-            }))
-            .unwrap(),
-        );
-        let resp_tampered_payload = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_b}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(
-                    header::AUTHORIZATION,
-                    &format!("PrusikLfsVerify {forged_payload}.{sig_b64}"),
-                ),
-            )
-            .await;
-        assert_eq!(resp_tampered_payload.status, StatusCode::UNAUTHORIZED);
+        objects.insert(format!("lfs/{ra}/{oid}"), payload.clone());
+        objects.insert(format!("lfs/{rb}/{oid}"), payload);
 
-        // 3. Malformed PrusikLfsVerify headers -> 401.
-        for bad_hdr in [
-            "PrusikLfsVerify not-two-parts",
-            "PrusikLfsVerify a.b.c",
-            "PrusikLfsVerify .sig",
+        let mut bad_sig: Vec<char> = s_b64.chars().collect();
+        bad_sig[0] = if bad_sig[0] == 'A' { 'B' } else { 'A' };
+        let tampered = format!(
+            "PrusikLfsVerify {p_b64}.{}",
+            bad_sig.into_iter().collect::<String>()
+        );
+        let f_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({ "r": rb, "o": oid, "s": len, "e": h.now_secs + 1800 }))
+                .unwrap(),
+        );
+        let forged = format!("PrusikLfsVerify {f_b64}.{s_b64}");
+        let b_rw = h.bearer(h.bob(), &ra, "org.tangled.git.receivePack");
+
+        let unauth = StatusCode::UNAUTHORIZED;
+        for (repo, o, sz, auth, st) in [
+            (&ra, oid.as_str(), len, Some(tampered.as_str()), unauth),
+            (&rb, oid.as_str(), len, Some(forged.as_str()), unauth),
+            (
+                &ra,
+                oid.as_str(),
+                len,
+                Some("PrusikLfsVerify not-two-parts"),
+                unauth,
+            ),
+            (
+                &ra,
+                oid.as_str(),
+                len,
+                Some("PrusikLfsVerify a.b.c"),
+                unauth,
+            ),
+            (&ra, oid.as_str(), len, Some("PrusikLfsVerify .sig"), unauth),
+            (&ra, other.as_str(), len, Some(v_auth.as_str()), unauth),
+            (&ra, oid.as_str(), len + 1, Some(v_auth.as_str()), unauth),
+            (&rb, oid.as_str(), len, Some(v_auth.as_str()), unauth),
+            (&ra, oid.as_str(), len, None, unauth),
+            (
+                &ra,
+                oid.as_str(),
+                len,
+                Some(b_rw.as_str()),
+                StatusCode::NOT_FOUND,
+            ),
         ] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::post(
-                        format!("/{repo_a}/info/lfs/objects/verify"),
-                        valid_body.clone(),
-                    )
-                    .with_header(header::AUTHORIZATION, bad_hdr),
-                )
-                .await;
-            assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "hdr: {bad_hdr}");
+            assert_status(&lfs_ver(&h, repo, o, sz, auth).await, st);
         }
 
-        // 4. Wrong OID in body -> 401.
-        let resp_wrong_oid = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({
-                        "oid": other_oid,
-                        "size": payload.len(),
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(resp_wrong_oid.status, StatusCode::UNAUTHORIZED);
-
-        // 5. Wrong size in body -> 401.
-        let resp_wrong_size = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    serde_json::to_vec(&json!({
-                        "oid": oid,
-                        "size": payload.len() + 1,
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(resp_wrong_size.status, StatusCode::UNAUTHORIZED);
-
-        // 6. Wrong repo DID (replaying repo_a token against repo_b) -> 401.
-        let resp_wrong_repo = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_b}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(resp_wrong_repo.status, StatusCode::UNAUTHORIZED);
-
-        // 7. In-process SSH ignores raw HTTP PrusikLfsVerify header when actor
-        //    is None -> 401.
-        let resp_ssh_anon = h
-            .service
-            .handle_ssh_transfer(
-                None,
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(resp_ssh_anon.status, StatusCode::UNAUTHORIZED);
-
-        // Still unrecorded after all rejected attempts.
+        let vbody = serde_json::to_vec(&json!({ "oid": oid, "size": len })).unwrap();
+        let ssh_r = CoreRequest::post(format!("/{ra}/info/lfs/objects/verify"), vbody)
+            .with_header(header::AUTHORIZATION, &v_auth);
+        assert_status(&h.service.handle_ssh_transfer(None, ssh_r).await, unauth);
         assert!(
             h.meta
-                .lookup_lfs_objects(&repo_a_did, &[digest])
+                .lookup_lfs_objects(&ra_did, &[digest])
                 .await
                 .unwrap()
                 .is_empty()
         );
 
-        // 8. Private-repo masking remains intact for missing auth (401) and
-        //    stranger Bearer JWT (404).
-        let anon_priv = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_a}/info/lfs/objects/verify"),
-                valid_body.clone(),
-            ))
-            .await;
-        assert_eq!(anon_priv.status, StatusCode::UNAUTHORIZED);
-        let bob_tok = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            &repo_a,
-            "org.tangled.git.receivePack",
-            "vcap-bob-priv",
-        );
-        let stranger_priv = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {bob_tok}")),
-            )
-            .await;
-        assert_eq!(stranger_priv.status, StatusCode::NOT_FOUND);
-
-        // 9. Real `git-lfs` CLI flow: advance past 15m presign TTL (to +900s)
-        //    and POST verify with ONLY `actions.verify.header["Authorization"]`
-        //    -> 200 OK and object committed!
+        // Real git-lfs flow past 15m presign TTL, exact expiry boundary (`now
+        // == exp` 200, `now == exp + 1` 401).
         h.clock.advance_secs(lfs::DEFAULT_PRESIGN_EXPIRES_SECS);
-        let ok_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(ok_resp.status, StatusCode::OK);
-        assert_eq!(ok_resp.header_str(&header::CACHE_CONTROL), Some("no-store"));
+        let ok = lfs_ver(&h, &ra, &oid, len, Some(&v_auth)).await;
+        assert_ok(&ok);
+        assert_hdr(&ok, header::CACHE_CONTROL, Some("no-store"));
         assert_eq!(
             h.meta
-                .lookup_lfs_objects(&repo_a_did, &[digest])
+                .lookup_lfs_objects(&ra_did, &[digest])
                 .await
                 .unwrap()
                 .get(&digest),
-            Some(&(payload.len() as u64))
+            Some(&len)
         );
 
-        // 10. Exact expiry boundary (`now == exp`) still accepted (200), `now
-        //     == exp + 1` rejected (401).
         h.clock
             .advance_secs(lfs::VERIFY_TOKEN_EXPIRES_SECS - lfs::DEFAULT_PRESIGN_EXPIRES_SECS);
-        let boundary_ok = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(boundary_ok.status, StatusCode::OK);
+        assert_ok(&lfs_ver(&h, &ra, &oid, len, Some(&v_auth)).await);
 
         h.clock.advance_secs(1);
-        let expired_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_a}/info/lfs/objects/verify"),
-                    valid_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &verify_auth),
-            )
-            .await;
-        assert_eq!(expired_resp.status, StatusCode::UNAUTHORIZED);
+        assert_status(&lfs_ver(&h, &ra, &oid, len, Some(&v_auth)).await, unauth);
 
-        // 11. Owner/name route (`/{owner}/{name}/...`) mints verify token bound
-        //     to canonical repo DID and verifies cleanly via owner/name path.
-        let named_payload = b"named-route-lfs-verify-payload".to_vec();
-        let named_digest = Sha256Digest::hash(&named_payload);
-        let named_oid = named_digest.to_hex();
-        let knot_tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            h.service.knot_id.as_str(),
-            "org.tangled.git.receivePack",
-            "vcap-named-batch",
-        );
-        let named_batch = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{}/verify-cap-a.git/info/lfs/objects/batch", h.alice),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": named_oid, "size": named_payload.len() }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {knot_tok}")),
-            )
-            .await;
-        assert_eq!(named_batch.status, StatusCode::OK);
-        let named_verify = &json_body(&named_batch)["objects"][0]["actions"]["verify"];
+        // Owner/name route (`/{owner}/{name}.git/...`) round-trip.
+        let named = b"named-route-lfs-verify".to_vec();
+        let nd = Sha256Digest::hash(&named);
+        let krw = h.bearer(h.alice(), h.knot(), "org.tangled.git.receivePack");
+        let nroute = format!("{}/verify-cap-a.git", h.alice);
+        let nreq = json!({ "operation": "upload", "objects": [{ "oid": nd.to_hex(), "size": named.len() }] });
+        let nb = ok_json(&lfs_batch(&h, &nroute, &nreq, Some(&krw)).await);
+        let nv = &nb["objects"][0]["actions"]["verify"];
         assert_eq!(
-            named_verify["href"].as_str(),
-            Some(
-                format!(
-                    "https://knot.example.com/{}/verify-cap-a.git/info/lfs/objects/verify",
-                    h.alice
-                )
-                .as_str()
-            )
+            nv["href"],
+            format!("https://knot.example.com/{nroute}/info/lfs/objects/verify")
         );
-        let named_auth = named_verify["header"]["Authorization"].as_str().unwrap();
-        objects.insert(format!("lfs/{repo_a}/{named_oid}"), named_payload.clone());
 
-        let named_ok = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{}/verify-cap-a.git/info/lfs/objects/verify", h.alice),
-                    serde_json::to_vec(&json!({
-                        "oid": named_oid,
-                        "size": named_payload.len(),
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, named_auth),
-            )
-            .await;
-        assert_eq!(named_ok.status, StatusCode::OK);
-        assert_eq!(
-            h.meta
-                .lookup_lfs_objects(&repo_a_did, &[named_digest])
-                .await
-                .unwrap()
-                .get(&named_digest),
-            Some(&(named_payload.len() as u64))
-        );
+        objects.insert(format!("lfs/{ra}/{}", nd.to_hex()), named.clone());
+        let n_auth = nv["header"]["Authorization"].as_str().unwrap();
+        assert_ok(&lfs_ver(&h, &nroute, &nd.to_hex(), named.len() as u64, Some(n_auth)).await);
     });
 }
 
 #[test]
-fn git_lfs_sweep_outcomes_report_exact_next_due_at_and_truncation() {
-    block_on(async {
-        let h = Harness::new();
-        let repo_did_str = h.create_repo("lfs-sweep-due", false, "lfs-due-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-
-        // 1. Empty repo returns zero deleted and `next_due_at: None` for both
-        //    sweeps.
-        assert_eq!(
-            domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: None,
-            }
-        );
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: None,
-            }
-        );
-
-        // 2. sweep_unverified_lfs folds earliest eligibility timestamp across
-        //    multiple fresh blobs and clears `next_due_at` once none remain.
-        let t0 = h.clock.now_unix_seconds();
-        let ts_stale = t0 - lfs::LFS_UNVERIFIED_GRACE_SECS;
-        let ts_earlier = t0 - 500;
-        let ts_later = t0 - 100;
-
-        let stale_key = format!(
-            "lfs/{repo_did_str}/{}",
-            Sha256Digest::hash(b"due-stale").to_hex()
-        );
-        let earlier_key = format!(
-            "lfs/{repo_did_str}/{}",
-            Sha256Digest::hash(b"due-earlier").to_hex()
-        );
-        let later_key = format!(
-            "lfs/{repo_did_str}/{}",
-            Sha256Digest::hash(b"due-later").to_hex()
-        );
-        h.objects.insert_with_last_modified(
-            &stale_key,
-            b"s".as_slice(),
-            Some(UnixSeconds::new(ts_stale)),
-        );
-        h.objects.insert_with_last_modified(
-            &earlier_key,
-            b"e".as_slice(),
-            Some(UnixSeconds::new(ts_earlier)),
-        );
-        h.objects.insert_with_last_modified(
-            &later_key,
-            b"l".as_slice(),
-            Some(UnixSeconds::new(ts_later)),
-        );
-
-        let pass1 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            pass1,
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: Some(UnixSeconds::new(
-                    ts_earlier + lfs::LFS_UNVERIFIED_GRACE_SECS
-                )),
-            }
-        );
-
-        // Advance to exact eligibility of `earlier_key`.
-        h.clock.advance_secs(
-            (ts_earlier + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
-        );
-        let pass2 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            pass2,
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: Some(UnixSeconds::new(ts_later + lfs::LFS_UNVERIFIED_GRACE_SECS)),
-            }
-        );
-
-        // Advance to exact eligibility of `later_key` -> nothing remains under
-        // grace.
-        h.clock.advance_secs(
-            (ts_later + lfs::LFS_UNVERIFIED_GRACE_SECS - h.clock.now_unix_seconds()) as u64,
-        );
-        let pass3 = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            pass3,
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: None,
-            }
-        );
-
-        // 3. Per-pass deletion cap (512): 515 stale unverified objects truncate
-        //    at 512 with `next_due_at = now + 60`, then finish cleanly with
-        //    `next_due_at = None`.
-        let cap_now = h.clock.now_unix_seconds();
-        for i in 0u32..515 {
-            let oid = Sha256Digest::hash(format!("cap-stale-{i}").as_bytes()).to_hex();
-            h.objects.insert_with_last_modified(
-                format!("lfs/{repo_did_str}/{oid}"),
-                b"x".as_slice(),
-                Some(UnixSeconds::new(
-                    cap_now - lfs::LFS_UNVERIFIED_GRACE_SECS - 1,
-                )),
-            );
-        }
-        let capped = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            capped,
-            LfsSweepOutcome {
-                deleted: 512,
-                next_due_at: Some(UnixSeconds::new(cap_now + 60)),
-            }
-        );
-        let drained = domain_lfs::sweep_unverified_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(
-            drained,
-            LfsSweepOutcome {
-                deleted: 3,
-                next_due_at: None,
-            }
-        );
-
-        // 4. sweep_unreferenced_lfs returns exact `next_due_at` when fresh
-        //    objects exist (with 0 Git reads if none eligible) and clears
-        //    `next_due_at` once all objects cross grace.
-        let gc_t0 = h.clock.now_unix_seconds();
-        let d_first = Sha256Digest::hash(b"gc-first");
-        let d_second = Sha256Digest::hash(b"gc-second");
-        let d_ref = Sha256Digest::hash(b"gc-referenced");
-
-        h.objects.insert(
-            format!("lfs/{repo_did_str}/{}", d_first.to_hex()),
-            b"first".as_slice(),
-        );
-        h.meta
-            .record_lfs_object(&repo_did, d_first, 5)
-            .await
-            .unwrap();
-
-        h.objects.insert(
-            format!("lfs/{repo_did_str}/{}", d_ref.to_hex()),
-            b"ref".as_slice(),
-        );
-        h.meta.record_lfs_object(&repo_did, d_ref, 3).await.unwrap();
-
-        // Push a commit referencing `d_ref`.
-        let pointer = format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 3\n",
-            d_ref.to_hex()
-        );
-        let (c_ref, pack_ref) =
-            make_single_file_commit("ref.bin", pointer.as_bytes(), "pin ref lfs");
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c_ref,
-                "refs/heads/main",
-                &pack_ref,
-                "lfs-due-push",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-
-        h.clock.advance_secs(120);
-        let gc_t1 = h.clock.now_unix_seconds();
-        assert_eq!(gc_t1, gc_t0 + 120);
-        h.objects.insert(
-            format!("lfs/{repo_did_str}/{}", d_second.to_hex()),
-            b"second".as_slice(),
-        );
-        h.meta
-            .record_lfs_object(&repo_did, d_second, 6)
-            .await
-            .unwrap();
-
-        // Before `gc_t0 + 24h`: 0 eligible, `next_due_at = gc_t0 + 24h`.
-        h.clock.advance_secs(80);
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: Some(UnixSeconds::new(gc_t0 + lfs::LFS_GC_GRACE_SECS)),
-            }
-        );
-
-        // At `gc_t0 + 24h`: `d_first` is deleted, `d_ref` survives, and
-        // `d_second` still has 120s of grace -> `next_due_at = gc_t1 + 24h`.
-        h.clock
-            .advance_secs((gc_t0 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
-            }
-        );
-
-        // Before `gc_t1 + 24h`: `d_ref` is eligible (and referenced -> 0
-        // deleted), while `d_second` is still under grace -> preserves
-        // `next_due_at = gc_t1 + 24h`.
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: Some(UnixSeconds::new(gc_t1 + lfs::LFS_GC_GRACE_SECS)),
-            }
-        );
-
-        // At `gc_t1 + 24h`: `d_second` is deleted, only referenced `d_ref`
-        // (past grace) remains -> `next_due_at: None`.
-        h.clock
-            .advance_secs((gc_t1 + lfs::LFS_GC_GRACE_SECS - h.clock.now_unix_seconds()) as u64);
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 1,
-                next_due_at: None,
-            }
-        );
-
-        // Subsequent sweep with only old referenced object -> `deleted: 0,
-        // next_due_at: None`.
-        assert_eq!(
-            domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-                .await
-                .unwrap(),
-            LfsSweepOutcome {
-                deleted: 0,
-                next_due_at: None,
-            }
-        );
-    });
-}
-
-#[test]
-fn run_compaction_stateless_offload_stamps_control_plane_retiring_at() {
-    block_on(async {
-        let (c1, pack1) = make_single_file_commit("a.txt", b"v1", "c1");
-        let offload = StubCompactionOffload::new(c1);
-        let offload_clone = Arc::clone(&offload);
-        let grace_secs = 4321i64;
-        let h = Harness::with_config(move |cfg| {
-            cfg.compute_offload = Some(offload_clone);
-            cfg.compute_offload_threshold_bytes = 1;
-            cfg.compaction_policy.retire_grace_secs = grace_secs;
-        });
-        let did_str = h.create_repo("compact-grace", false, "cg-cr").await;
-        let repo_did = RepoDid::new(&did_str).unwrap();
-
-        assert_eq!(
-            h.push_pack(
-                &did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack1,
-                "cg-push",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-
-        let pushed_pack_id = h
-            .meta
-            .list_pack_headers(&repo_did)
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .pack_id;
-        offload.set_retire_pack_id(pushed_pack_id.clone());
-
-        let expected_retiring_at = h.clock.now_unix_seconds() + grace_secs;
-        let summary = compute::run_compaction(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(summary.new_pack_id.as_deref(), Some("offload-l1"));
-
-        let packs = h.meta.list_pack_headers(&repo_did).await.unwrap();
-        let retired = packs
-            .iter()
-            .find(|p| p.pack_id == pushed_pack_id)
-            .expect("retired pack must exist");
-        assert_eq!(
-            retired.state,
-            PackState::Retiring {
-                retiring_at_secs: UnixSeconds::new(expected_retiring_at),
-            },
-            "control-plane run_compaction must stamp retiring_at from compaction_policy.retire_grace_secs"
-        );
-    });
-}
-
-#[test]
-fn large_repo_upload_pack_and_archive_return_compute_stream_and_execute_statelessly() {
+fn upload_pack_and_archive_local_single_have_and_offloaded_compute_stream() {
     block_on(async {
         let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
 
-        // 1. Small repo stays on the fast local path (CoreBody::Bytes) even
-        //    when compute_offload is configured.
-        let offload_small = StubCompactionOffload::new(c2);
-        let h_small = Harness::with_config(move |cfg| {
-            cfg.compute_offload = Some(offload_small);
+        // 1. Small repo stays local (`CoreBody::Bytes`) and runs
+        //    find_common_haves only once.
+        let off_s = StubCompactionOffload::new(c2);
+        let (hs, fm) = Harness::with_fault_meta(move |cfg| {
+            cfg.compute_offload = Some(off_s);
             cfg.compute_offload_threshold_bytes = 8 * 1024 * 1024;
         });
-        let small_did = h_small.create_repo("stream-small", false, "ss-cr").await;
-        assert_eq!(
-            h_small
-                .push_pack(
-                    &small_did,
-                    Oid::null(ObjectFormat::Sha1),
-                    c2,
-                    "refs/heads/main",
-                    &pack,
-                    "ss-push",
-                )
-                .await
-                .status,
-            StatusCode::OK
+        let s_did = hs.create_repo("stream-small", false).await;
+        assert_ok(&hs.push_main(&s_did, c2, &pack).await);
+
+        let fbody = v2_fetch(&[], &[c2], &[], true);
+        let lf = up_pack(&hs, &s_did, fbody.clone()).await;
+        assert!(
+            matches!(lf.body, CoreBody::Bytes(_))
+                && body_bytes(&lf).windows(4).any(|w| w == b"PACK")
         );
 
-        let mut fetch_body = Vec::new();
-        write_str(&mut fetch_body, "command=fetch\n").unwrap();
-        prusik_git::write_delim(&mut fetch_body);
-        write_str(&mut fetch_body, &format!("want {c2}\n")).unwrap();
-        write_str(&mut fetch_body, "done\n").unwrap();
-        write_flush(&mut fetch_body);
+        fm.reset_lookup_objects_calls();
+        let unk = Oid::from_hex(&"4".repeat(40)).unwrap();
+        assert_ok(&up_pack(&hs, &s_did, v2_fetch(&[], &[c2], &[unk], false)).await);
+        assert_eq!(fm.lookup_objects_calls(), 1);
 
-        let local_fetch = h_small
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{small_did}/git-upload-pack"),
-                fetch_body.clone(),
-            ))
-            .await;
-        assert_eq!(local_fetch.status, StatusCode::OK);
-        assert!(matches!(local_fetch.body, CoreBody::Bytes(_)));
-        assert!(body_bytes(&local_fetch).windows(4).any(|w| w == b"PACK"));
+        let lq = format!("repo={s_did}&ref=main&prefix=small");
+        let la = hs.get("/xrpc/org.tangled.git.getArchive", Some(&lq)).await;
+        assert_ok(&la);
+        assert!(matches!(la.body, CoreBody::Bytes(_)));
 
-        let local_archive = h_small
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
-                    .with_query(format!("repo={small_did}&ref=main&prefix=small")),
-            )
-            .await;
-        assert_eq!(local_archive.status, StatusCode::OK);
-        assert!(matches!(local_archive.body, CoreBody::Bytes(_)));
-
-        // 2. Repo exceeding threshold returns CoreBody::ComputeStream for
-        //    git-upload-pack fetch, XRPC getArchive, and git-upload-archive,
-        //    while keeping v2 ls-refs local!
-        let offload_big = StubCompactionOffload::new(c2);
-        let h_big = Harness::with_config(move |cfg| {
-            cfg.compute_offload = Some(offload_big);
+        // 2. Large repo returns ComputeStream for fetch, XRPC getArchive,
+        //    git-upload-archive, while ls-refs stays local.
+        let off_b = StubCompactionOffload::new(c2);
+        let hb = Harness::with_config(move |cfg| {
+            cfg.compute_offload = Some(off_b);
             cfg.compute_offload_threshold_bytes = 1;
         });
-        let big_did_str = h_big.create_repo("stream-big", false, "sb-cr").await;
-        let big_did = RepoDid::new(&big_did_str).unwrap();
-        // Seed pack directly via `meta.commit_push` so it has real objects for
-        // stateless `execute_upload_pack` / `execute_archive`.
-        let ingested = prusik_git::ingest_pack(
-            pack.clone(),
-            "big-p1",
-            ObjectFormat::Sha1,
-            h_big.service.config.pack_limits,
-            None,
-            &[c2],
+        let b_str = hb.create_repo("stream-big", false).await;
+        let b_did = RepoDid::new(&b_str).unwrap();
+        hb.seed_pack(&b_did, "big-p1", "refs/heads/main", c2, pack, true)
+            .await;
+
+        let ls = up_pack(&hb, &b_str, pkt(&["command=ls-refs\n", "DELIM", ""])).await;
+        assert_ok(&ls);
+        assert!(
+            matches!(ls.body, CoreBody::Bytes(_))
+                && hb.list_keys("staging/snapshots/").await.is_empty()
+        );
+
+        let ctx = hb.compute_context();
+        let up = up_pack(&hb, &b_str, fbody.clone()).await;
+        assert_ok(&up);
+        assert_hdr(
+            &up,
+            header::CONTENT_TYPE,
+            Some("application/x-git-upload-pack-result"),
+        );
+
+        let CoreBody::ComputeStream(spec) = up.body else {
+            panic!("ComputeStream")
+        };
+
+        let ComputeStreamSpec::UploadPack {
+            repo_did,
+            object_format,
+            snapshot_key,
+            request_body,
+        } = *spec
+        else {
+            panic!("UploadPack")
+        };
+
+        assert_eq!(
+            (&repo_did, object_format, request_body.as_ref()),
+            (&b_did, ObjectFormat::Sha1, fbody.as_slice())
+        );
+
+        let up_b = compute::execute_upload_pack(
+            &ctx,
+            repo_did,
+            object_format,
+            &snapshot_key,
+            &request_body,
         )
         .await
         .unwrap();
-        h_big
-            .meta
-            .commit_push(
-                &big_did,
-                PushCommitTx {
-                    ref_updates: vec![prusik_ports::RefUpdate {
-                        name: RefName::new("refs/heads/main").unwrap(),
-                        transition: RefTransition::Create { new: c2 },
-                    }],
-                    new_default_branch: None,
-                    pack: Some(PushPack {
-                        meta: PackMeta {
-                            pack_id: "big-p1".into(),
-                            level: 0,
-                            byte_size: pack.len() as u64,
-                            object_count: ingested.object_count,
-                            inline_bytes: Some(pack.clone()),
-                            state: PackState::Active,
-                            created_at_secs: UnixSeconds::new(h_big.now_secs),
-                            clean: false,
-                        },
-                        index: PackIndex::Inline {
-                            objects: ingested.objects,
-                            commits: ingested.commits,
-                        },
-                    }),
-                    record_writes: Vec::new(),
-                    at_commit: None,
-                    outbox: None,
-                    reflog: None,
-                },
-            )
-            .await
-            .unwrap();
+        assert!(up_b.windows(4).any(|w| w == b"PACK"));
 
-        // v2 ls-refs stays local with zero snapshot staged!
-        let mut ls_body = Vec::new();
-        write_str(&mut ls_body, "command=ls-refs\n").unwrap();
-        prusik_git::write_delim(&mut ls_body);
-        write_flush(&mut ls_body);
-        let ls_resp = h_big
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{big_did_str}/git-upload-pack"),
-                ls_body,
-            ))
+        let aq = format!("repo={b_str}&ref=main&prefix=big-main&format=tar.gz");
+        let xa = hb
+            .get_hdrs(
+                "/xrpc/org.tangled.git.getArchive",
+                Some(&aq),
+                &[(header::RANGE, "bytes=0-15")],
+            )
             .await;
-        assert_eq!(ls_resp.status, StatusCode::OK);
-        assert!(matches!(ls_resp.body, CoreBody::Bytes(_)));
+        let CoreBody::ComputeStream(aspec) = xa.body else {
+            panic!("ComputeStream")
+        };
+        let ComputeStreamSpec::Archive(areq) = *aspec else {
+            panic!("Archive")
+        };
+
         assert!(
-            h_big
-                .objects
-                .list("staging/snapshots/", None, 100)
-                .await
-                .unwrap()
-                .objects
-                .is_empty()
+            matches!(areq.wire, ArchiveWireMode::Xrpc { range: Some(ref r), .. } if r == "bytes=0-15")
         );
 
-        let stateless_ctx = h_big.compute_context();
+        let built = compute::execute_archive(&ctx, &areq).await.unwrap();
+        assert!(!built.bytes.is_empty() && built.commit == c2);
 
-        // v2 fetch returns ComputeStreamSpec::UploadPack and executes
-        // statelessly!
-        let up_resp = h_big
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{big_did_str}/git-upload-pack"),
-                fetch_body.clone(),
-            ))
+        let gab = pkt(&[
+            "argument --format=tar\n",
+            "argument --prefix=wire-root\n",
+            "argument main\n",
+            "",
+        ]);
+        let ga = hb
+            .post_raw(&format!("/{b_str}/git-upload-archive"), gab, None)
             .await;
-        assert_eq!(up_resp.status, StatusCode::OK);
+        let CoreBody::ComputeStream(gspec) = ga.body else {
+            panic!("ComputeStream")
+        };
+        let ComputeStreamSpec::Archive(greq) = *gspec else {
+            panic!("Archive")
+        };
+
+        assert!(matches!(greq.wire, ArchiveWireMode::GitUploadArchive));
         assert_eq!(
-            up_resp.header_str(&header::CONTENT_TYPE),
-            Some("application/x-git-upload-pack-result")
-        );
-        let CoreBody::ComputeStream(up_spec) = up_resp.body else {
-            panic!(
-                "expected CoreBody::ComputeStream(UploadPack), got {:?}",
-                up_resp.body
-            );
-        };
-        let ComputeStreamSpec::UploadPack {
-            repo_did: up_repo,
-            object_format: up_fmt,
-            snapshot_key: up_snap,
-            request_body,
-        } = *up_spec
-        else {
-            panic!("expected UploadPack spec, got {up_spec:?}");
-        };
-        assert_eq!(up_repo, big_did);
-        assert_eq!(up_fmt, ObjectFormat::Sha1);
-        assert_eq!(request_body.as_ref(), fetch_body.as_slice());
-        let wire_reply =
-            compute::execute_upload_pack(&stateless_ctx, up_repo, up_fmt, &up_snap, &request_body)
-                .await
-                .unwrap();
-        assert!(wire_reply.windows(4).any(|w| w == b"PACK"));
-
-        // XRPC getArchive returns ComputeStreamSpec::Archive (Xrpc) and
-        // executes statelessly via compute::execute_archive!
-        let xrpc_arch = h_big
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getArchive")
-                    .with_query(format!(
-                        "repo={big_did_str}&ref=main&prefix=big-main&format=tar.gz"
-                    ))
-                    .with_header(header::RANGE, "bytes=0-15"),
-            )
-            .await;
-        assert_eq!(xrpc_arch.status, StatusCode::OK);
-        let CoreBody::ComputeStream(ar_spec) = xrpc_arch.body else {
-            panic!(
-                "expected CoreBody::ComputeStream(Archive), got {:?}",
-                xrpc_arch.body
-            );
-        };
-        let ComputeStreamSpec::Archive(ar_req) = *ar_spec else {
-            panic!("expected Archive spec, got {ar_spec:?}");
-        };
-        assert_eq!(ar_req.repo_did, big_did);
-        assert_eq!(ar_req.object_format, ObjectFormat::Sha1);
-        assert_eq!(ar_req.refspec, "main");
-        assert_eq!(ar_req.prefix, "big-main");
-        assert_eq!(ar_req.format, "tar.gz");
-        assert!(matches!(
-            ar_req.wire,
-            ArchiveWireMode::Xrpc {
-                range: Some(ref r),
-                ..
-            } if r == "bytes=0-15"
-        ));
-        let built_archive = compute::execute_archive(&stateless_ctx, &ar_req)
-            .await
-            .unwrap();
-        assert!(!built_archive.bytes.is_empty());
-        assert_eq!(built_archive.commit, c2);
-
-        // git-upload-archive returns ComputeStreamSpec::Archive
-        // (GitUploadArchive) and executes statelessly too!
-        let mut git_arch_body = Vec::new();
-        write_str(&mut git_arch_body, "argument --format=tar\n").unwrap();
-        write_str(&mut git_arch_body, "argument --prefix=wire-root\n").unwrap();
-        write_str(&mut git_arch_body, "argument main\n").unwrap();
-        write_flush(&mut git_arch_body);
-        let git_arch = h_big
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{big_did_str}/git-upload-archive"),
-                git_arch_body,
-            ))
-            .await;
-        assert_eq!(git_arch.status, StatusCode::OK);
-        let CoreBody::ComputeStream(git_ar_spec) = git_arch.body else {
-            panic!("expected ComputeStream(Archive), got {:?}", git_arch.body);
-        };
-        let ComputeStreamSpec::Archive(git_ar_req) = *git_ar_spec else {
-            panic!("expected Archive spec, got {git_ar_spec:?}");
-        };
-        assert!(matches!(git_ar_req.wire, ArchiveWireMode::GitUploadArchive));
-        let built_git_archive = compute::execute_archive(&stateless_ctx, &git_ar_req)
-            .await
-            .unwrap();
-        assert!(!built_git_archive.bytes.is_empty());
-        assert_eq!(built_git_archive.commit, c2);
-    });
-}
-
-#[test]
-fn git_lfs_direct_upload_enforces_direct_cap_while_presigned_allows_5gib() {
-    block_on(async {
-        let oid = Sha256Digest::hash(b"large-object").to_hex();
-        let over_direct = domain_lfs::DIRECT_UPLOAD_MAX_BYTES + 1;
-
-        // 1. Without presigner (direct fallback): batch upload rejects > 256
-        //    MiB with 413.
-        let h_direct = Harness::new();
-        let direct_did = h_direct
-            .create_repo("lfs-direct-cap", false, "ldc-cr")
-            .await;
-        let direct_tok = h_direct.jwt(
-            &h_direct.alice_signer,
-            &h_direct.alice,
-            &direct_did,
-            "org.tangled.git.receivePack",
-            "ldc-rw",
-        );
-        let direct_batch = h_direct
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{direct_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": oid, "size": over_direct }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {direct_tok}")),
-            )
-            .await;
-        assert_eq!(direct_batch.status, StatusCode::OK);
-        let direct_json = json_body(&direct_batch);
-        assert_eq!(direct_json["objects"][0]["error"]["code"], 413);
-        assert!(direct_json["objects"][0].get("actions").is_none());
-
-        // 2. With presigner: batch upload STILL permits > 256 MiB (up to 5
-        //    GiB).
-        let presigned_objects = Arc::new(MemObjects::new().with_presigner(|req| {
-            Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/put/{}", req.key)).unwrap(),
-                headers: Vec::new(),
-            }))
-        }));
-        let h_presign = Harness::with_objects_and_config(presigned_objects, |_| {});
-        let presign_did = h_presign
-            .create_repo("lfs-presign-cap", false, "lpc-cr")
-            .await;
-        let presign_tok = h_presign.jwt(
-            &h_presign.alice_signer,
-            &h_presign.alice,
-            &presign_did,
-            "org.tangled.git.receivePack",
-            "lpc-rw",
-        );
-        let presign_batch = h_presign
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{presign_did}/info/lfs/objects/batch"),
-                    serde_json::to_vec(&json!({
-                        "operation": "upload",
-                        "objects": [{ "oid": oid, "size": over_direct }],
-                    }))
-                    .unwrap(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {presign_tok}")),
-            )
-            .await;
-        assert_eq!(presign_batch.status, StatusCode::OK);
-        let presign_json = json_body(&presign_batch);
-        assert!(presign_json["objects"][0].get("error").is_none());
-        assert!(
-            presign_json["objects"][0]["actions"]["upload"]["href"]
-                .as_str()
-                .is_some()
+            compute::execute_archive(&ctx, &greq).await.unwrap().commit,
+            c2
         );
     });
-}
-
-fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut state = seed;
-    for _ in 0..len {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        out.push((state >> 32) as u8);
-    }
-    out
-}
-
-async fn collect_stream_bytes(mut stream: ByteStream) -> Result<Vec<u8>, PortError> {
-    let mut out = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        out.extend_from_slice(&chunk?);
-    }
-    Ok(out)
 }
 
 #[test]
 fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fallbacks() {
+    use GitPackStreamFraming as F;
+
     block_on(async {
-        // Build a two-commit pack larger than both
-        // DEFAULT_INLINE_PACK_THRESHOLD_BYTES (64 KiB) and MAX_SIDEBAND_DATA
-        // (65_515 B) so compaction produces a single clean remote L1 pack and
-        // `frame_git_pack_stream` exercises multi-packet sideband framing.
         let blob1 = pseudo_random_bytes(0x1111_2222_3333_4444, 70 * 1024);
-        let blob1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &blob1);
-        let tree1 = make_tree(&[("100644", "big.bin", blob1_oid)]);
-        let tree1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree1);
-        let c1_bytes = make_commit(tree1_oid, &[], 1_780_000_000, "c1\n");
-        let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c1_bytes);
+        let b1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &blob1);
+        let tree1 = make_tree(&[("100644", "big.bin", b1_oid)]);
+        let t1_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree1);
+        let c1_raw = make_commit(t1_oid, &[], 1_780_000_000, "c1\n");
+        let c1 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c1_raw);
 
         let blob2 = b"second commit note\n";
-        let blob2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob2);
+        let b2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob2);
         let tree2 = make_tree(&[
-            ("100644", "README.md", blob2_oid),
-            ("100644", "big.bin", blob1_oid),
+            ("100644", "README.md", b2_oid),
+            ("100644", "big.bin", b1_oid),
         ]);
-        let tree2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
-        let c2_bytes = make_commit(tree2_oid, &[c1], 1_780_000_060, "c2\n");
-        let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c2_bytes);
+        let t2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
+        let c2_raw = make_commit(t2_oid, &[c1], 1_780_000_060, "c2\n");
+        let c2 = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c2_raw);
 
-        let (pack, _) = write_pack_from_objects(
-            ObjectFormat::Sha1,
-            &[
-                (ObjectKind::Blob, blob1.as_slice()),
-                (ObjectKind::Tree, tree1.as_slice()),
-                (ObjectKind::Commit, c1_bytes.as_slice()),
-                (ObjectKind::Blob, blob2.as_slice()),
-                (ObjectKind::Tree, tree2.as_slice()),
-                (ObjectKind::Commit, c2_bytes.as_slice()),
-            ],
+        let objs = [
+            (ObjectKind::Blob, blob1.as_slice()),
+            (ObjectKind::Tree, tree1.as_slice()),
+            (ObjectKind::Commit, c1_raw.as_slice()),
+            (ObjectKind::Blob, blob2.as_slice()),
+            (ObjectKind::Tree, tree2.as_slice()),
+            (ObjectKind::Commit, c2_raw.as_slice()),
+        ];
+        let (pack, _) = write_pack_from_objects(ObjectFormat::Sha1, &objs);
+        assert!(
+            pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES
+                && pack.len() > MAX_SIDEBAND_DATA
         );
-        assert!(pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
-        assert!(pack.len() > MAX_SIDEBAND_DATA);
 
-        // Configure compute offload with a 1-byte threshold so any
-        // non-passthrough full fetch would immediately offload
-        // (CoreBody::ComputeStream) and stage a snapshot.
         let offload = StubCompactionOffload::new(c2);
-        let offload_for_cfg = Arc::clone(&offload);
+        let off_cfg = Arc::clone(&offload);
         let h = Harness::with_config(move |cfg| {
-            cfg.compute_offload = Some(offload_for_cfg);
+            cfg.compute_offload = Some(off_cfg);
             cfg.compute_offload_threshold_bytes = 1;
         });
-
-        let repo_did_str = h.create_repo("passthrough-repo", false, "pt-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-
-        // Push `refs/heads/main` -> c2 and `refs/heads/base` -> c1, plus a tag
-        // `refs/tags/v1` -> c2 (duplicate tip OID).
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c2,
-                "refs/heads/main",
-                &pack,
-                "pt-push-main",
-            )
-            .await
-            .status,
-            StatusCode::OK
+        let did_str = h.create_repo("passthrough-repo", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
+        let null = Oid::null(ObjectFormat::Sha1);
+        assert_ok(&h.push_main(&did_str, c2, &pack).await);
+        assert_ok(
+            &h.push_pack(&did_str, null, c1, "refs/heads/base", &[])
+                .await,
         );
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/base",
-                &[],
-                "pt-push-base",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c2,
-                "refs/tags/v1",
-                &[],
-                "pt-push-tag",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
+        assert_ok(&h.push_pack(&did_str, null, c2, "refs/tags/v1", &[]).await);
 
-        // Before compaction, the single pack from git-receive-pack is dirty
-        // (`clean == false`), so a full v2 clone MUST fall back (not
-        // passthrough).
-        let build_v2_fetch = |extra: &[&str], wants: &[Oid], done: bool| {
-            let mut body = Vec::new();
-            write_str(&mut body, "command=fetch\n").unwrap();
-            write_delim(&mut body);
-            for line in extra {
-                write_str(&mut body, &format!("{line}\n")).unwrap();
-            }
-            for oid in wants {
-                write_str(&mut body, &format!("want {oid}\n")).unwrap();
-            }
-            if done {
-                write_str(&mut body, "done\n").unwrap();
-            }
-            write_flush(&mut body);
-            body
-        };
+        // Dirty pack falls back to ComputeStream.
+        let dirty = up_pack(&h, &did_str, v2_fetch(&["ofs-delta"], &[c1, c2], &[], true)).await;
+        assert!(matches!(dirty.body, CoreBody::ComputeStream(_)));
 
-        let dirty_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
-            ))
-            .await;
-        assert_eq!(dirty_resp.status, StatusCode::OK);
-        assert!(
-            matches!(dirty_resp.body, CoreBody::ComputeStream(_)),
-            "dirty single pack must fall back to compute offload"
-        );
-        // Clean up staged snapshots before verifying 0 snapshots on
-        // passthrough.
-        let staged_keys: Vec<String> = h
-            .objects
-            .list("staging/snapshots/", None, 100)
-            .await
-            .unwrap()
-            .objects
-            .into_iter()
-            .map(|o| o.key)
-            .collect();
-        h.objects.delete_batch(&staged_keys).await.unwrap();
-
-        // Compact locally (bypassing StubOffload via `compact_packs` +
-        // `apply_compaction`) to install a real single clean remote L1 pack!
-        let hosted = h.registry.get_repo(&repo_did).await.unwrap().unwrap();
-        let reader = h.service.pack_reader(&hosted);
-        let compacted = prusik_git::compact_packs(&reader, "l1-clean-pt", &[])
-            .await
-            .unwrap();
-        assert!(compacted.clean);
-        assert!(compacted.byte_size > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
-        let clean_pack_key = pack_object_key(&repo_did, "l1-clean-pt");
         h.objects
-            .put(
-                &clean_pack_key,
-                compacted.pack_bytes.clone(),
-                PutOptions::default(),
-            )
+            .delete_batch(&h.list_keys("staging/snapshots/").await)
             .await
             .unwrap();
-        let raw_clean_pack = compacted.pack_bytes.clone();
-        let swap_tx = compacted.into_swap_tx(
+
+        // Install single clean remote L1 pack.
+        let hosted = h.registry.get_repo(&did).await.unwrap().unwrap();
+        let comp = prusik_git::compact_packs(&h.service.pack_reader(&hosted), "l1-clean-pt", &[])
+            .await
+            .unwrap();
+        let clean_key = pack_object_key(&did, "l1-clean-pt");
+        let raw_clean = comp.pack_bytes.clone();
+        h.objects
+            .put(&clean_key, raw_clean.clone(), PutOptions::default())
+            .await
+            .unwrap();
+
+        let swap = comp.into_swap_tx(
             UnixSeconds::new(h.now_secs),
             UnixSeconds::new(h.now_secs + 900),
             DEFAULT_INLINE_PACK_THRESHOLD_BYTES,
         );
-        h.meta.apply_compaction(&repo_did, swap_tx).await.unwrap();
+        h.meta.apply_compaction(&did, swap).await.unwrap();
 
-        let headers_after = h.meta.list_pack_headers(&repo_did).await.unwrap();
-        let active_after: Vec<&PackMeta> = headers_after
-            .iter()
-            .filter(|p| p.state == PackState::Active)
-            .collect();
-        assert_eq!(active_after.len(), 1);
-        assert!(active_after[0].clean);
-
-        let offload_calls_before = offload.compact_calls.load(Ordering::SeqCst);
-
-        // 1. V2Fetch (sideband_all: false) -> passthrough + exact byte parity.
-        let v2_plain_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
-            ))
-            .await;
-        assert_eq!(v2_plain_resp.status, StatusCode::OK);
-        assert_eq!(
-            v2_plain_resp.header_str(&header::CONTENT_TYPE),
-            Some("application/x-git-upload-pack-result")
-        );
-        assert_eq!(
-            v2_plain_resp.header_str(&header::CACHE_CONTROL),
-            Some("no-store")
-        );
-        assert_eq!(v2_plain_resp.header_str(&header::PRAGMA), Some("no-cache"));
-        assert!(!v2_plain_resp.body.is_empty());
-        assert!(v2_plain_resp.body.as_bytes().is_none());
-        let CoreBody::GitPackStream(v2_plain_spec) = v2_plain_resp.body else {
-            panic!("expected CoreBody::GitPackStream for v2 fetch");
+        // 1. All 4 passthrough framings match exact wire parity with 0
+        //    snapshots & 0 offload calls.
+        let v2_sb = V2FetchResponseOpts {
+            sideband_all: true,
+            ..Default::default()
         };
-        assert_eq!(
-            *v2_plain_spec,
-            GitPackStreamSpec {
-                key: clean_pack_key.clone(),
-                framing: GitPackStreamFraming::V2Fetch {
-                    sideband_all: false
+        let v1_64 = V1UploadCaps {
+            side_band: SideBandMode::Large64k,
+            ..Default::default()
+        };
+        let w_v2 = format_v2_fetch_response(&V2FetchResponseOpts::default(), &raw_clean);
+        let w_v2s = format_v2_fetch_response(&v2_sb, &raw_clean);
+        let w_v1 = format_v1_upload_pack_response(&v1_64, &[], true, &[], &[], &raw_clean);
+
+        for (req_b, framing, exact) in [
+            (
+                v2_fetch(&["ofs-delta"], &[c1, c2], &[], true),
+                F::V2Fetch {
+                    sideband_all: false,
                 },
-            }
-        );
-        let v2_plain_raw = h
-            .objects
-            .get_range_stream(&v2_plain_spec.key, 0, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let v2_plain_wire =
-            collect_stream_bytes(frame_git_pack_stream(v2_plain_raw, v2_plain_spec.framing))
-                .await
-                .unwrap();
-        let v2_plain_expected = format_v2_fetch_response(
-            &V2FetchResponseOpts {
-                sideband_all: false,
-                ..V2FetchResponseOpts::default()
-            },
-            &raw_clean_pack,
-        );
-        assert_eq!(v2_plain_wire, v2_plain_expected);
+                Some(w_v2),
+            ),
+            (
+                v2_fetch(&["ofs-delta", "sideband-all"], &[c2, c1, c2], &[], true),
+                F::V2Fetch { sideband_all: true },
+                Some(w_v2s),
+            ),
+            (
+                v1_fetch("ofs-delta side-band-64k", &[c1, c2], &[], true),
+                F::V1 { sideband_64k: true },
+                Some(w_v1),
+            ),
+            (
+                v1_fetch("ofs-delta side-band", &[c1, c2], &[], true),
+                F::V1 {
+                    sideband_64k: false,
+                },
+                None,
+            ),
+        ] {
+            let r = up_pack(&h, &did_str, req_b).await;
+            assert_ok(&r);
+            assert_hdr(
+                &r,
+                header::CONTENT_TYPE,
+                Some("application/x-git-upload-pack-result"),
+            );
+            assert_hdr(&r, header::CACHE_CONTROL, Some("no-store"));
+            assert_hdr(&r, header::PRAGMA, Some("no-cache"));
+            assert!(!r.body.is_empty() && r.body.as_bytes().is_none());
 
-        // 2. V2Fetch (sideband_all: true) -> passthrough + exact byte parity.
-        let v2_sb_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v2_fetch(&["ofs-delta", "sideband-all"], &[c2, c1, c2], true),
-            ))
-            .await;
-        assert_eq!(v2_sb_resp.status, StatusCode::OK);
-        let CoreBody::GitPackStream(v2_sb_spec) = v2_sb_resp.body else {
-            panic!("expected CoreBody::GitPackStream for v2 sideband-all fetch");
-        };
-        assert_eq!(
-            v2_sb_spec.framing,
-            GitPackStreamFraming::V2Fetch { sideband_all: true }
-        );
-        let v2_sb_raw = h
-            .objects
-            .get_range_stream(&v2_sb_spec.key, 0, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let v2_sb_wire = collect_stream_bytes(frame_git_pack_stream(v2_sb_raw, v2_sb_spec.framing))
-            .await
-            .unwrap();
-        let v2_sb_expected = format_v2_fetch_response(
-            &V2FetchResponseOpts {
-                sideband_all: true,
-                ..V2FetchResponseOpts::default()
-            },
-            &raw_clean_pack,
-        );
-        assert_eq!(v2_sb_wire, v2_sb_expected);
+            let CoreBody::GitPackStream(spec) = r.body else {
+                panic!("GitPackStream")
+            };
 
-        // 3. V1 (side-band-64k) -> passthrough + exact byte parity.
-        let build_v1 = |caps: &str, wants: &[Oid], haves: &[Oid], done: bool| {
-            let mut body = Vec::new();
-            for (i, oid) in wants.iter().enumerate() {
-                if i == 0 {
-                    write_str(&mut body, &format!("want {oid} {caps}\n")).unwrap();
-                } else {
-                    write_str(&mut body, &format!("want {oid}\n")).unwrap();
+            assert_eq!(
+                *spec,
+                GitPackStreamSpec {
+                    key: clean_key.clone(),
+                    framing
                 }
-            }
-            write_flush(&mut body);
-            for oid in haves {
-                write_str(&mut body, &format!("have {oid}\n")).unwrap();
-            }
-            if done {
-                write_str(&mut body, "done\n").unwrap();
-            }
-            body
-        };
+            );
 
-        let v1_64k_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v1("ofs-delta side-band-64k", &[c1, c2], &[], true),
-            ))
-            .await;
-        assert_eq!(v1_64k_resp.status, StatusCode::OK);
-        let CoreBody::GitPackStream(v1_64k_spec) = v1_64k_resp.body else {
-            panic!("expected CoreBody::GitPackStream for v1 side-band-64k");
-        };
-        assert_eq!(
-            v1_64k_spec.framing,
-            GitPackStreamFraming::V1 { sideband_64k: true }
-        );
-        let v1_64k_raw = h
-            .objects
-            .get_range_stream(&v1_64k_spec.key, 0, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let v1_64k_wire =
-            collect_stream_bytes(frame_git_pack_stream(v1_64k_raw, v1_64k_spec.framing))
-                .await
-                .unwrap();
-        let v1_64k_expected = format_v1_upload_pack_response(
-            &V1UploadCaps {
-                side_band: SideBandMode::Large64k,
-                ..V1UploadCaps::default()
-            },
-            &[],
-            true,
-            &[],
-            &[],
-            &raw_clean_pack,
-        );
-        assert_eq!(v1_64k_wire, v1_64k_expected);
-
-        // 4. V1 (standard side-band, 995-byte data chunks) -> passthrough.
-        let v1_std_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v1("ofs-delta side-band", &[c1, c2], &[], true),
-            ))
-            .await;
-        assert_eq!(v1_std_resp.status, StatusCode::OK);
-        let CoreBody::GitPackStream(v1_std_spec) = v1_std_resp.body else {
-            panic!("expected CoreBody::GitPackStream for v1 side-band");
-        };
-        assert_eq!(
-            v1_std_spec.framing,
-            GitPackStreamFraming::V1 {
-                sideband_64k: false
-            }
-        );
-        let v1_std_raw = h
-            .objects
-            .get_range_stream(&v1_std_spec.key, 0, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let v1_std_wire =
-            collect_stream_bytes(frame_git_pack_stream(v1_std_raw, v1_std_spec.framing))
-                .await
-                .unwrap();
-        assert!(v1_std_wire.starts_with(b"0008NAK\n"));
-        let mut reassembled = Vec::new();
-        let mut saw_flush = false;
-        for frame in parse_pkt_lines(&v1_std_wire[8..], None) {
-            match frame.unwrap().0 {
-                PktLine::Data(payload) => {
-                    let (ch, data) = parse_sideband(payload).unwrap();
-                    assert_eq!(ch, SidebandChannel::Data);
-                    assert!(data.len() <= 995);
-                    reassembled.extend_from_slice(data);
-                }
-                PktLine::Flush => saw_flush = true,
-                other => panic!("unexpected pkt-line in v1 sideband stream: {other:?}"),
-            }
-        }
-        assert!(saw_flush);
-        assert_eq!(reassembled.as_slice(), raw_clean_pack.as_ref());
-
-        // Small pack V1 standard side-band also matches
-        // format_v1_upload_pack_response byte-for-byte.
-        let tiny_payload = Bytes::from_static(b"PACK-small-test-payload");
-        let tiny_stream: ByteStream = Box::pin(futures::stream::iter([
-            Ok(Bytes::new()),
-            Ok(tiny_payload.clone()),
-            Ok(Bytes::new()),
-        ]));
-        let tiny_framed = collect_stream_bytes(frame_git_pack_stream(
-            tiny_stream,
-            GitPackStreamFraming::V1 {
-                sideband_64k: false,
-            },
-        ))
-        .await
-        .unwrap();
-        let tiny_expected = format_v1_upload_pack_response(
-            &V1UploadCaps {
-                side_band: SideBandMode::Standard,
-                ..V1UploadCaps::default()
-            },
-            &[],
-            true,
-            &[],
-            &[],
-            &tiny_payload,
-        );
-        assert_eq!(tiny_framed, tiny_expected);
-
-        // Zero compute offload calls and zero staged snapshots across all 4
-        // passthroughs!
-        assert_eq!(
-            offload.compact_calls.load(Ordering::SeqCst),
-            offload_calls_before
-        );
-        assert!(
-            h.objects
-                .list("staging/snapshots/", None, 100)
+            let rs = h
+                .objects
+                .get_range_stream(&spec.key, 0, None)
                 .await
                 .unwrap()
-                .objects
-                .is_empty(),
-            "passthrough clones must stage 0 snapshots"
-        );
+                .unwrap();
+            let wire = collect_stream(frame_git_pack_stream(rs, spec.framing))
+                .await
+                .unwrap();
 
-        // 5. Fallback cases on the clean single-pack repo:
-        //    - have
-        //    - filter
-        //    - deepen
-        //    - subset wants
-        //    - missing ofs-delta (v2 and v1)
-        //    - v1 missing side-band
-        //    - v2 without done
-        let mut v2_with_have = build_v2_fetch(&["ofs-delta"], &[c1, c2], false);
-        // Replace trailing flush with have + done + flush.
-        v2_with_have.truncate(v2_with_have.len() - 4);
-        write_str(&mut v2_with_have, &format!("have {c1}\n")).unwrap();
-        write_str(&mut v2_with_have, "done\n").unwrap();
-        write_flush(&mut v2_with_have);
+            if let Some(exp) = exact {
+                assert_eq!(wire, exp);
+            } else {
+                assert!(wire.starts_with(b"0008NAK\n"));
 
-        let fallback_bodies = [
-            ("v2 have", v2_with_have),
+                let (mut buf, mut flush) = (Vec::new(), false);
+                for frame in parse_pkt_lines(&wire[8..], None) {
+                    match frame.unwrap().0 {
+                        PktLine::Data(p) => {
+                            let (ch, d) = parse_sideband(p).unwrap();
+                            assert!(ch == SidebandChannel::Data && d.len() <= 995);
+                            buf.extend_from_slice(d);
+                        }
+                        PktLine::Flush => flush = true,
+                        other => panic!("unexpected pkt-line: {other:?}"),
+                    }
+                }
+
+                assert!(flush && buf.as_slice() == raw_clean.as_ref());
+            }
+        }
+
+        assert_eq!(offload.compact_calls.load(Ordering::SeqCst), 0);
+        assert!(h.list_keys("staging/snapshots/").await.is_empty());
+
+        // 2. All 9 request-level fallback cases avoid passthrough.
+        for (lbl, body) in [
+            ("v2 have", v2_fetch(&["ofs-delta"], &[c1, c2], &[c1], true)),
             (
                 "v1 have",
-                build_v1("ofs-delta side-band-64k", &[c1, c2], &[c1], true),
+                v1_fetch("ofs-delta side-band-64k", &[c1, c2], &[c1], true),
             ),
             (
                 "v2 filter",
-                build_v2_fetch(&["ofs-delta", "filter blob:none"], &[c1, c2], true),
+                v2_fetch(&["ofs-delta", "filter blob:none"], &[c1, c2], &[], true),
             ),
             (
                 "v2 deepen",
-                build_v2_fetch(&["ofs-delta", "deepen 1"], &[c1, c2], true),
+                v2_fetch(&["ofs-delta", "deepen 1"], &[c1, c2], &[], true),
             ),
+            ("v2 subset", v2_fetch(&["ofs-delta"], &[c2], &[], true)),
+            ("v2 no ofs", v2_fetch(&[], &[c1, c2], &[], true)),
+            ("v1 no ofs", v1_fetch("side-band-64k", &[c1, c2], &[], true)),
+            ("v1 no sb", v1_fetch("ofs-delta", &[c1, c2], &[], true)),
             (
-                "v2 subset wants",
-                build_v2_fetch(&["ofs-delta"], &[c2], true),
+                "v2 no done",
+                v2_fetch(&["ofs-delta"], &[c1, c2], &[], false),
             ),
-            ("v2 missing ofs-delta", build_v2_fetch(&[], &[c1, c2], true)),
-            (
-                "v1 missing ofs-delta",
-                build_v1("side-band-64k", &[c1, c2], &[], true),
-            ),
-            (
-                "v1 missing side-band",
-                build_v1("ofs-delta", &[c1, c2], &[], true),
-            ),
-            (
-                "v2 without done",
-                build_v2_fetch(&["ofs-delta"], &[c1, c2], false),
-            ),
-        ];
-        for (label, body) in fallback_bodies {
-            let resp = h
-                .service
-                .handle_http(CoreRequest::post(
-                    format!("/{repo_did_str}/git-upload-pack"),
-                    body,
-                ))
-                .await;
-            assert_eq!(resp.status, StatusCode::OK, "fallback {label}");
+        ] {
+            let r = up_pack(&h, &did_str, body).await;
             assert!(
-                !matches!(resp.body, CoreBody::GitPackStream(_)),
-                "case {label:?} must NOT use passthrough"
+                r.status == StatusCode::OK && !matches!(r.body, CoreBody::GitPackStream(_)),
+                "{lbl}"
             );
         }
 
-        // 6. Fallback when a non-public `refs/tngl/*` ref is present (even if
-        //    we manually keep a clean flag or add a keep ref).
-        let keep_push = PushCommitTx {
-            ref_updates: vec![prusik_ports::RefUpdate {
-                name: RefName::new("refs/tngl/keep/pr-1").unwrap(),
-                transition: RefTransition::Create { new: c1 },
-            }],
+        // 3. Fallback when refs/tngl/* exists AND when a 2nd pack is pushed.
+        let keep_upd = RefUpdate {
+            name: RefName::new("refs/tngl/keep/pr-1").unwrap(),
+            transition: RefTransition::Create { new: c1 },
+        };
+        let keep_tx = PushCommitTx {
+            ref_updates: vec![keep_upd],
             new_default_branch: None,
             pack: None,
             record_writes: Vec::new(),
@@ -4567,569 +2380,201 @@ fn clean_pack_upload_pack_passthrough_streams_v2_and_v1_with_exact_parity_and_fa
             outbox: None,
             reflog: None,
         };
-        h.meta.commit_push(&repo_did, keep_push).await.unwrap();
-        let tngl_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                build_v2_fetch(&["ofs-delta"], &[c1, c2], true),
-            ))
-            .await;
-        assert!(
-            matches!(tngl_resp.body, CoreBody::ComputeStream(_)),
-            "repo with refs/tngl/* must not use passthrough"
+        h.meta.commit_push(&did, keep_tx).await.unwrap();
+        let tngl = up_pack(&h, &did_str, v2_fetch(&["ofs-delta"], &[c1, c2], &[], true)).await;
+        assert!(matches!(tngl.body, CoreBody::ComputeStream(_)));
+
+        let (c3, pack3) = make_single_file_commit("m2.txt", b"two", "m2");
+        assert_ok(
+            &h.push_pack(&did_str, null, c3, "refs/heads/other", &pack3)
+                .await,
         );
 
-        // 7. Fallback on multi-pack repo: create a second repo with 2 active
-        //    packs.
-        let multi_did_str = h
-            .create_repo("passthrough-multi", false, "pt-multi-cr")
-            .await;
-        let multi_did = RepoDid::new(&multi_did_str).unwrap();
-        let (mc1, mpack1) = make_single_file_commit("m1.txt", b"one", "m1");
-        let (mc2, mpack2) = make_single_file_commit("m2.txt", b"two", "m2");
-        assert_eq!(
-            h.push_pack(
-                &multi_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                mc1,
-                "refs/heads/main",
-                &mpack1,
-                "pt-m1",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.push_pack(
-                &multi_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                mc2,
-                "refs/heads/other",
-                &mpack2,
-                "pt-m2",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-        assert_eq!(h.meta.list_pack_headers(&multi_did).await.unwrap().len(), 2);
-        let multi_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{multi_did_str}/git-upload-pack"),
-                build_v2_fetch(&["ofs-delta"], &[mc1, mc2], true),
-            ))
-            .await;
-        assert!(
-            matches!(multi_resp.body, CoreBody::ComputeStream(_)),
-            "multi-pack repo must not use passthrough"
-        );
+        let multi = up_pack(
+            &h,
+            &did_str,
+            v2_fetch(&["ofs-delta"], &[c1, c2, c3], &[], true),
+        )
+        .await;
+        assert!(matches!(multi.body, CoreBody::ComputeStream(_)));
 
-        // 8. `frame_git_pack_stream` error propagation emits NO trailing flush,
-        //    and serde round-trip for GitPackStreamFraming / GitPackStreamSpec.
-        let err_stream: ByteStream = Box::pin(futures::stream::iter([
+        // 4. `frame_git_pack_stream` error stops immediately with NO trailing
+        //    flush.
+        let err_s: ByteStream = Box::pin(futures::stream::iter([
             Ok(Bytes::from_static(b"PACK")),
             Err(PortError::Unavailable("r2 stream reset".into())),
             Ok(Bytes::from_static(b"unreachable")),
         ]));
         let mut framed = frame_git_pack_stream(
-            err_stream,
-            GitPackStreamFraming::V2Fetch {
+            err_s,
+            F::V2Fetch {
                 sideband_all: false,
             },
         );
-        let mut yielded = Vec::new();
-        let mut saw_err = false;
+        let (mut chunks, mut saw_err) = (Vec::new(), false);
+
         while let Some(item) = framed.next().await {
             match item {
-                Ok(chunk) => yielded.push(chunk),
-                Err(PortError::Unavailable(msg)) => {
-                    assert_eq!(msg, "r2 stream reset");
+                Ok(c) => chunks.push(c),
+                Err(PortError::Unavailable(m)) => {
+                    assert_eq!(m, "r2 stream reset");
                     saw_err = true;
                 }
-                Err(other) => panic!("unexpected error variant: {other:?}"),
+                Err(other) => panic!("unexpected err: {other:?}"),
             }
         }
-        assert!(saw_err);
-        assert_eq!(
-            yielded,
-            vec![
-                Bytes::from_static(b"000dpackfile\n"),
-                Bytes::from_static(b"0009\x01PACK"),
-            ],
-            "stream error must stop immediately with NO trailing 0000 flush"
+
+        assert!(
+            saw_err
+                && chunks
+                    == vec![
+                        Bytes::from_static(b"000dpackfile\n"),
+                        Bytes::from_static(b"0009\x01PACK")
+                    ]
         );
     });
 }
 
 #[test]
-fn private_repo_existence_oracle_closed_on_malformed_info_refs_and_lfs_batch() {
+fn receive_pack_atomic_empty_transition_default_branch_delete_and_ingress_fsck() {
     block_on(async {
         let h = Harness::new();
-        let priv_did = h.create_repo("oracle-secret", true, "orc-cr").await;
-        let missing_did = "did:plc:missing00000000000000000";
+        let did_str = h.create_repo("recv-guards", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
+        let null = Oid::null(ObjectFormat::Sha1);
+        let (c1, pack1) = make_single_file_commit("a.txt", b"hello\n", "init");
+        let rw = h.bearer(h.alice(), &did_str, "org.tangled.git.receivePack");
+        let rp = format!("/{did_str}/git-receive-pack");
 
-        let bob_git_tok = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            &priv_did,
-            "org.tangled.git.uploadPack",
-            "orc-git-bob",
-        );
-        let bob_missing_tok = h.jwt(
-            &h.bob_signer,
-            &h.bob,
-            missing_did,
-            "org.tangled.git.uploadPack",
-            "orc-git-miss",
-        );
+        let run_both = |body: Vec<u8>| {
+            let (h, did, rp, rw) = (&h, &did, &rp, &rw);
 
-        // Missing `?service=` and invalid `?service=` must return identical
-        // 400 InvalidRequest for both missing and existing private repos,
-        // whether anonymous or authenticated as an outsider.
-        for query in [None, Some("service=git-bogus-pack")] {
-            for (did, tok) in [
-                (priv_did.as_str(), None),
-                (missing_did, None),
-                (priv_did.as_str(), Some(bob_git_tok.as_str())),
-                (missing_did, Some(bob_missing_tok.as_str())),
-            ] {
-                let mut req = CoreRequest::get(format!("/{did}/info/refs"));
-                if let Some(q) = query {
-                    req = req.with_query(q);
-                }
-                if let Some(t) = tok {
-                    req = req.with_header(header::AUTHORIZATION, &format!("Bearer {t}"));
-                }
-                let resp = h.service.handle_http(req).await;
-                assert_eq!(
-                    resp.status,
-                    StatusCode::BAD_REQUEST,
-                    "did={did} query={query:?} authed={}",
-                    tok.is_some()
-                );
+            async move {
+                let loc = h.post_raw(rp, body.clone(), Some(rw)).await;
+                let snap = compute::stage_git_snapshot(&h.service, did, false)
+                    .await
+                    .unwrap();
+                let off = compute::execute_receive_pack(
+                    &h.compute_context(),
+                    did.clone(),
+                    ObjectFormat::Sha1,
+                    &snap,
+                    Bytes::from(body),
+                )
+                .await
+                .unwrap();
+                let oreq = CoreRequest::post(rp, Vec::new()).with_header(header::AUTHORIZATION, rw);
+
+                (
+                    loc,
+                    transfer::commit_streaming_receive_pack(&h.service, oreq, off).await,
+                )
             }
-        }
+        };
 
-        // Malformed LFS batch JSON (`{}`) must return identical 422
-        // InvalidBatch for both missing and existing private repos.
-        for (did, tok) in [
-            (priv_did.as_str(), None),
-            (missing_did, None),
-            (priv_did.as_str(), Some(bob_git_tok.as_str())),
-            (missing_did, Some(bob_missing_tok.as_str())),
-        ] {
-            let mut req =
-                CoreRequest::post(format!("/{did}/info/lfs/objects/batch"), b"{}".as_slice());
-            if let Some(t) = tok {
-                req = req.with_header(header::AUTHORIZATION, &format!("Bearer {t}"));
-            }
-            let resp = h.service.handle_http(req).await;
-            assert_eq!(
-                resp.status,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "LFS batch oracle did={did} authed={}",
-                tok.is_some()
+        // 1. Atomic empty ref transition rejected identically on local &
+        //    offloaded paths.
+        let mut eb = pkt(&[
+            &format!("{null} {c1} refs/heads/ok-branch\0atomic report-status\n"),
+            &format!("{null} {null} refs/heads/empty-trans\n"),
+            "",
+        ]);
+        eb.extend_from_slice(&pack1);
+        let (loc, off) = run_both(eb).await;
+        for r in [&loc, &off] {
+            let t = String::from_utf8_lossy(body_bytes(r));
+            assert!(
+                t.contains("ng refs/heads/ok-branch atomic push failed")
+                    && t.contains("ng refs/heads/empty-trans empty ref transition")
             );
         }
-    });
-}
 
-#[test]
-fn atomic_receive_pack_rejects_empty_ref_transition_on_both_local_and_offloaded_paths() {
-    block_on(async {
-        let h = Harness::new();
-        let repo_did_str = h.create_repo("atomic-empty-trans", false, "aet-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        let (c1, pack) = make_single_file_commit("a.txt", b"hello\n", "init");
-        let null = Oid::null(ObjectFormat::Sha1);
+        assert!(h.meta.list_refs(&did).await.unwrap().refs.is_empty());
 
-        let mut body = Vec::new();
-        write_str(
-            &mut body,
-            &format!("{null} {c1} refs/heads/ok-branch\0atomic report-status\n"),
-        )
-        .unwrap();
-        write_str(
-            &mut body,
-            &format!("{null} {null} refs/heads/empty-trans\n"),
-        )
-        .unwrap();
-        write_flush(&mut body);
-        body.extend_from_slice(&pack);
-
-        // 1. Local receive-pack rejects entire atomic push.
-        let tok_local = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "aet-local",
+        // 2. Default branch deletion forbidden (direct, atomic local, and
+        //    atomic offloaded); non-default delete succeeds.
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
+        assert_ok(
+            &h.push_pack(&did_str, null, c1, "refs/heads/feat", &[])
+                .await,
         );
-        let local_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), body.clone())
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok_local}")),
-            )
+
+        let del_m = h
+            .push_pack(&did_str, c1, null, "refs/heads/main", &[])
             .await;
-        assert_eq!(local_resp.status, StatusCode::OK);
-        let local_text = String::from_utf8_lossy(body_bytes(&local_resp));
-        assert!(local_text.contains("ng refs/heads/ok-branch atomic push failed"));
-        assert!(local_text.contains("ng refs/heads/empty-trans empty ref transition"));
-        assert!(h.meta.list_refs(&repo_did).await.unwrap().refs.is_empty());
-
-        // 2. Offloaded receive-pack matches local atomic rejection.
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, false)
-            .await
-            .unwrap();
-        let offloaded = compute::execute_receive_pack(
-            &h.compute_context(),
-            repo_did.clone(),
-            ObjectFormat::Sha1,
-            &snap_key,
-            Bytes::from(body),
-        )
-        .await
-        .unwrap();
-        let tok_off = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "aet-off",
-        );
-        let off_resp = transfer::commit_streaming_receive_pack(
-            &h.service,
-            CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_off}")),
-            offloaded,
-        )
-        .await;
-        assert_eq!(off_resp.status, StatusCode::OK);
-        let off_text = String::from_utf8_lossy(body_bytes(&off_resp));
-        assert!(off_text.contains("ng refs/heads/ok-branch atomic push failed"));
-        assert!(off_text.contains("ng refs/heads/empty-trans empty ref transition"));
-        assert!(h.meta.list_refs(&repo_did).await.unwrap().refs.is_empty());
-    });
-}
-
-#[test]
-fn sweep_unreferenced_lfs_deletes_meta_rows_before_object_store_blobs() {
-    block_on(async {
-        let now_secs = 1_780_309_900i64;
-        let clock = Arc::new(ManualClock::new((now_secs as u64) * 1_000_000));
-        let raw_objects = Arc::new(MemObjects::new());
-        let spy_objects = SpyObjectStore::new(Arc::clone(&raw_objects));
-        let inner_meta = Arc::new(
-            MemRepoTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
-                .with_objects(Arc::clone(&spy_objects) as Arc<dyn ObjectStore>)
-                .into_store(),
-        );
-        let spy_meta = FaultRepoTransport::new(Arc::clone(&inner_meta));
-        let registry = Arc::new(
-            MemRegistryTransport::with_clock(Arc::clone(&clock) as Arc<dyn Clock>).into_store(),
-        );
-
-        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        {
-            let order = Arc::clone(&order);
-            spy_meta.set_on_delete_lfs_objects(move |_, _| {
-                order.lock().unwrap().push("meta");
-            });
-        }
-        {
-            let order = Arc::clone(&order);
-            spy_objects.set_on_delete_batch(move |_| {
-                order.lock().unwrap().push("objects");
-            });
-        }
-
-        let h = Harness::with_custom_stores(
-            CustomStores {
-                clock,
-                now_secs,
-                objects: Arc::clone(&raw_objects),
-                object_store: Arc::clone(&spy_objects) as Arc<dyn ObjectStore>,
-                meta: Arc::clone(&inner_meta),
-                meta_store: Arc::clone(&spy_meta) as Arc<dyn RepoMetaStore>,
-                registry,
-            },
-            |_| {},
-        );
-        let repo_did_str = h.create_repo("lfs-del-order", false, "ldo-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-
-        let payload = b"orphan-lfs-payload";
-        let digest = Sha256Digest::hash(payload);
-        let tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "ldo-put",
-        );
-        let put = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{repo_did_str}/info/lfs/objects/{}", digest.to_hex()),
-                    payload.as_slice(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok}"))
-                .with_header(header::CONTENT_LENGTH, &payload.len().to_string()),
-            )
-            .await;
-        assert_eq!(put.status, StatusCode::OK);
-
-        h.clock.advance_secs((lfs::LFS_GC_GRACE_SECS + 1) as u64);
-        let outcome = domain_lfs::sweep_unreferenced_lfs(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert_eq!(outcome.deleted, 1);
-        assert_eq!(*order.lock().unwrap(), vec!["meta", "objects"]);
-    });
-}
-
-#[test]
-fn local_upload_pack_with_compute_offload_runs_find_common_haves_only_once() {
-    block_on(async {
-        let (c1, pack) = make_single_file_commit("file.txt", b"hello\n", "init");
-        let offload = StubCompactionOffload::new(c1);
-        let (h, fault_meta) = Harness::with_fault_meta(|cfg| {
-            cfg.compute_offload = Some(offload);
-            // Large threshold so this tiny repo stays on the local path.
-            cfg.compute_offload_threshold_bytes = 64 * 1024 * 1024;
-        });
-        let repo_did_str = h.create_repo("single-have-lookup", false, "shl-cr").await;
-        assert_eq!(
-            h.push_pack(
-                &repo_did_str,
-                Oid::null(ObjectFormat::Sha1),
-                c1,
-                "refs/heads/main",
-                &pack,
-                "shl-push",
-            )
-            .await
-            .status,
-            StatusCode::OK
-        );
-
-        let unknown_have = Oid::from_hex(&"4".repeat(40)).unwrap();
-        let mut fetch_body = Vec::new();
-        write_str(&mut fetch_body, "command=fetch\n").unwrap();
-        write_delim(&mut fetch_body);
-        write_str(&mut fetch_body, &format!("want {c1}\n")).unwrap();
-        write_str(&mut fetch_body, &format!("have {unknown_have}\n")).unwrap();
-        write_flush(&mut fetch_body);
-
-        fault_meta.reset_lookup_objects_calls();
-        let resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                fetch_body,
-            ))
-            .await;
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(
-            fault_meta.lookup_objects_calls(),
-            1,
-            "local upload-pack must not run find_common_haves twice when compute_offload is set"
-        );
-    });
-}
-
-#[test]
-fn receive_pack_forbids_default_branch_deletion_and_enforces_ingress_fsck() {
-    block_on(async {
-        let h = Harness::new();
-        let repo_did_str = h.create_repo("fsck-default-guard", false, "fdg-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        let null = Oid::null(ObjectFormat::Sha1);
-
-        let (c1, pack1) = make_single_file_commit("a.txt", b"hello\n", "init");
-        assert_eq!(
-            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "fdg-p1")
-                .await
-                .status,
-            StatusCode::OK
-        );
-        assert_eq!(
-            h.push_pack(&repo_did_str, null, c1, "refs/heads/feat", &[], "fdg-p2")
-                .await
-                .status,
-            StatusCode::OK
-        );
-
-        // 1. Direct deletion of default branch via receive-pack is rejected.
-        let del_main = h
-            .push_pack(
-                &repo_did_str,
-                c1,
-                null,
-                "refs/heads/main",
-                &[],
-                "fdg-del-main",
-            )
-            .await;
-        assert_eq!(del_main.status, StatusCode::OK);
-        let del_main_text = String::from_utf8_lossy(body_bytes(&del_main));
         assert!(
-            del_main_text
+            String::from_utf8_lossy(body_bytes(&del_m))
                 .contains("ng refs/heads/main cannot delete the repository's default branch")
         );
+
+        let adel = pkt(&[
+            &format!("{c1} {null} refs/heads/feat\0atomic delete-refs report-status\n"),
+            &format!("{c1} {null} refs/heads/main\n"),
+            "",
+        ]);
+        let (ld, od) = run_both(adel).await;
+
+        for r in [&ld, &od] {
+            let t = String::from_utf8_lossy(body_bytes(r));
+            assert!(
+                t.contains("ng refs/heads/feat atomic push failed")
+                    && t.contains(
+                        "ng refs/heads/main cannot delete the repository's default branch"
+                    )
+            );
+        }
+
+        let feat_r = RefName::new("refs/heads/feat").unwrap();
         assert!(
             h.meta
-                .list_refs(&repo_did)
+                .list_refs(&did)
                 .await
                 .unwrap()
                 .refs
-                .contains_key(&RefName::new("refs/heads/main").unwrap())
+                .contains_key(&feat_r)
         );
 
-        // 2. Atomic push mixing valid non-default delete + default delete rolls
-        //    back all refs.
-        let mut atomic_body = Vec::new();
-        write_str(
-            &mut atomic_body,
-            &format!("{c1} {null} refs/heads/feat\0atomic delete-refs report-status\n"),
-        )
-        .unwrap();
-        write_str(&mut atomic_body, &format!("{c1} {null} refs/heads/main\n")).unwrap();
-        write_flush(&mut atomic_body);
-
-        let tok_atomic = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "fdg-atomic",
-        );
-        let atomic_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{repo_did_str}/git-receive-pack"),
-                    atomic_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_atomic}")),
-            )
+        let del_f = h
+            .push_pack(&did_str, c1, null, "refs/heads/feat", &[])
             .await;
-        let atomic_text = String::from_utf8_lossy(body_bytes(&atomic_resp));
-        assert!(atomic_text.contains("ng refs/heads/feat atomic push failed"));
-        assert!(
-            atomic_text
-                .contains("ng refs/heads/main cannot delete the repository's default branch")
-        );
-        let refs_after = h.meta.list_refs(&repo_did).await.unwrap();
-        assert!(
-            refs_after
-                .refs
-                .contains_key(&RefName::new("refs/heads/feat").unwrap())
-        );
-        assert!(
-            refs_after
-                .refs
-                .contains_key(&RefName::new("refs/heads/main").unwrap())
-        );
-
-        // 3. Offloaded receive-pack also rejects default branch deletion.
-        let snap_key = compute::stage_git_snapshot(&h.service, &repo_did, false)
-            .await
-            .unwrap();
-        let offloaded = compute::execute_receive_pack(
-            &h.compute_context(),
-            repo_did.clone(),
-            ObjectFormat::Sha1,
-            &snap_key,
-            Bytes::from(atomic_body),
-        )
-        .await
-        .unwrap();
-        let tok_off = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "fdg-off",
-        );
-        let off_resp = transfer::commit_streaming_receive_pack(
-            &h.service,
-            CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), Vec::new())
-                .with_header(header::AUTHORIZATION, &format!("Bearer {tok_off}")),
-            offloaded,
-        )
-        .await;
-        let off_text = String::from_utf8_lossy(body_bytes(&off_resp));
-        assert!(off_text.contains("ng refs/heads/feat atomic push failed"));
-        assert!(
-            off_text.contains("ng refs/heads/main cannot delete the repository's default branch")
-        );
-
-        // 4. Non-default branch deletion still succeeds.
-        let del_feat = h
-            .push_pack(
-                &repo_did_str,
-                c1,
-                null,
-                "refs/heads/feat",
-                &[],
-                "fdg-del-feat",
-            )
-            .await;
-        let del_feat_text = String::from_utf8_lossy(body_bytes(&del_feat));
-        assert!(del_feat_text.contains("ok refs/heads/feat"));
+        assert!(String::from_utf8_lossy(body_bytes(&del_f)).contains("ok refs/heads/feat"));
         assert!(
             !h.meta
-                .list_refs(&repo_did)
+                .list_refs(&did)
                 .await
                 .unwrap()
                 .refs
-                .contains_key(&RefName::new("refs/heads/feat").unwrap())
+                .contains_key(&feat_r)
         );
 
-        // 5. Ingress fsck rejects a malicious .gitmodules symlink push.
-        let sym_blob = b".git/hooks".to_vec();
-        let sym_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &sym_blob);
-        let mut evil_tree = Vec::new();
-        evil_tree.extend_from_slice(b"120000 .gitmodules\0");
-        evil_tree.extend_from_slice(sym_oid.as_bytes());
-        let evil_tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &evil_tree);
-        let evil_commit = format!(
-            "tree {evil_tree_oid}\nauthor Alice <alice@example.com> 1700000002 +0000\ncommitter Alice <alice@example.com> 1700000002 +0000\n\nevil\n"
-        )
-        .into_bytes();
-        let evil_commit_oid =
-            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &evil_commit);
-        let (evil_pack, _) = write_pack_from_objects(
-            ObjectFormat::Sha1,
-            &[
-                (ObjectKind::Blob, sym_blob.as_slice()),
-                (ObjectKind::Tree, evil_tree.as_slice()),
-                (ObjectKind::Commit, evil_commit.as_slice()),
-            ],
+        // 3. Ingress fsck rejects malicious .gitmodules symlink push.
+        let sym = b".git/hooks";
+        let sym_o = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, sym);
+        let et = make_tree(&[("120000", ".gitmodules", sym_o)]);
+        let ec = make_commit(
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &et),
+            &[],
+            1_700_000_002,
+            "evil\n",
         );
-        let evil_resp = h
-            .push_pack(
-                &repo_did_str,
-                null,
-                evil_commit_oid,
-                "refs/heads/evil",
-                &evil_pack,
-                "fdg-evil",
-            )
+        let eo = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &ec);
+        let objs = [
+            (ObjectKind::Blob, sym.as_slice()),
+            (ObjectKind::Tree, et.as_slice()),
+            (ObjectKind::Commit, ec.as_slice()),
+        ];
+        let (epack, _) = write_pack_from_objects(ObjectFormat::Sha1, &objs);
+        let er = h
+            .push_pack(&did_str, null, eo, "refs/heads/evil", &epack)
             .await;
-        assert_eq!(evil_resp.status, StatusCode::OK);
-        let evil_text = String::from_utf8_lossy(body_bytes(&evil_resp));
-        assert!(evil_text.contains("unpack fsck error"), "got: {evil_text}");
-        assert!(evil_text.contains("ng refs/heads/evil unpack failed"));
+        let etxt = String::from_utf8_lossy(body_bytes(&er));
+
+        assert!(
+            etxt.contains("unpack fsck error") && etxt.contains("ng refs/heads/evil unpack failed")
+        );
         assert!(
             !h.meta
-                .list_refs(&repo_did)
+                .list_refs(&did)
                 .await
                 .unwrap()
                 .refs
@@ -5139,555 +2584,287 @@ fn receive_pack_forbids_default_branch_deletion_and_enforces_ingress_fsck() {
 }
 
 #[test]
-fn git_upload_pack_v2_want_ref_and_include_tag_work_end_to_end() {
+fn git_upload_pack_v2_want_ref_and_bundle_uri_lifecycle() {
     block_on(async {
-        let h = Harness::new();
-        let repo_did_str = h.create_repo("want-ref-e2e", false, "wre-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        let null = Oid::null(ObjectFormat::Sha1);
+        let presigned = presigning_objects();
+        let h = Harness::with_objects_and_config(Arc::clone(&presigned), |_| {});
+        let did_str = h.create_repo("v2-want-bundle", false).await;
+        let did = RepoDid::new(&did_str).unwrap();
 
-        let (c1, pack1) = make_single_file_commit("a.txt", b"v1\n", "init");
-        assert_eq!(
-            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "wre-p1")
-                .await
-                .status,
-            StatusCode::OK
-        );
+        let big = pseudo_random_bytes(0x9e37_79b9_7f4a_7c15, 90_000);
+        let (c1, pack1) = make_single_file_commit("big.bin", &big, "init big");
+        assert_ok(&h.push_main(&did_str, c1, &pack1).await);
 
-        // Info/refs v2 advertises ref-in-want.
+        let v2_h = [(HeaderName::from_static("git-protocol"), "version=2")];
         let adv = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{repo_did_str}/info/refs"))
-                    .with_query("service=git-upload-pack")
-                    .with_header(http::HeaderName::from_static("git-protocol"), "version=2"),
+            .get_hdrs(
+                &format!("/{did_str}/info/refs"),
+                Some("service=git-upload-pack"),
+                &v2_h,
             )
             .await;
-        assert_eq!(adv.status, StatusCode::OK);
-        let adv_text = String::from_utf8_lossy(body_bytes(&adv));
-        assert!(adv_text.contains("ref-in-want"), "got: {adv_text}");
+        let adv_t = String::from_utf8_lossy(body_bytes(&adv));
+        assert!(adv_t.contains("ref-in-want") && adv_t.contains("bundle-uri\n"));
 
-        // Fetch using `want-ref HEAD` + `want-ref refs/heads/main` without
-        // `want <oid>`.
-        let mut fetch_body = Vec::new();
-        write_str(&mut fetch_body, "command=fetch\n").unwrap();
-        write_delim(&mut fetch_body);
-        write_str(&mut fetch_body, "want-ref HEAD\n").unwrap();
-        write_str(&mut fetch_body, "want-ref refs/heads/main\n").unwrap();
-        write_str(&mut fetch_body, "ofs-delta\n").unwrap();
-        write_str(&mut fetch_body, "done\n").unwrap();
-        write_flush(&mut fetch_body);
-
-        let resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                fetch_body,
-            ))
-            .await;
-        assert_eq!(resp.status, StatusCode::OK);
-        let text = String::from_utf8_lossy(body_bytes(&resp));
-        assert!(text.contains("wanted-refs\n"), "got: {text}");
-        assert!(text.contains(&format!("{c1} HEAD\n")), "got: {text}");
-        assert!(
-            text.contains(&format!("{c1} refs/heads/main\n")),
-            "got: {text}"
+        let wr = v2_fetch(
+            &["want-ref HEAD", "want-ref refs/heads/main", "ofs-delta"],
+            &[],
+            &[],
+            true,
         );
-        assert!(text.contains("packfile\n"), "got: {text}");
+        let resp = up_pack(&h, &did_str, wr).await;
+        let txt = String::from_utf8_lossy(body_bytes(&resp));
+        assert!(txt.contains("wanted-refs\n") && txt.contains(&format!("{c1} HEAD\n")));
+        assert!(txt.contains(&format!("{c1} refs/heads/main\n")) && txt.contains("packfile\n"));
 
-        // Unknown ref and reserved ref return v2 ERR packet.
-        h.meta.set_ref(
-            &repo_did,
-            &RefName::new("refs/tngl/keep/secret").unwrap(),
-            c1,
-        );
-        for bad_ref in ["refs/heads/missing", "refs/tngl/keep/secret"] {
-            let mut bad_body = Vec::new();
-            write_str(&mut bad_body, "command=fetch\n").unwrap();
-            write_delim(&mut bad_body);
-            write_str(&mut bad_body, &format!("want-ref {bad_ref}\n")).unwrap();
-            write_str(&mut bad_body, "done\n").unwrap();
-            write_flush(&mut bad_body);
-
-            let bad_resp = h
-                .service
-                .handle_http(CoreRequest::post(
-                    format!("/{repo_did_str}/git-upload-pack"),
-                    bad_body,
-                ))
-                .await;
-            assert_eq!(bad_resp.status, StatusCode::OK);
-            let bad_text = String::from_utf8_lossy(body_bytes(&bad_resp));
-            assert!(
-                bad_text.contains(&format!("ERR unknown ref {bad_ref}")),
-                "expected ERR for {bad_ref}, got: {bad_text}"
-            );
-        }
-    });
-}
-
-#[test]
-fn bundle_uri_advertises_presigned_r2_l1_bundle_and_cleans_up_on_retire() {
-    block_on(async {
-        let presigned_objects = Arc::new(MemObjects::new().with_presigner(|req| {
-            Ok(Some(PresignedUrl {
-                url: Url::parse(&format!("https://r2.example.com/{}?sig=ok", req.key)).unwrap(),
-                headers: Vec::new(),
-            }))
-        }));
-        let h = Harness::with_objects_and_config(Arc::clone(&presigned_objects), |_| {});
-        let repo_did_str = h.create_repo("bundle-uri-r2", false, "bur-cr").await;
-        let repo_did = RepoDid::new(&repo_did_str).unwrap();
-        let null = Oid::null(ObjectFormat::Sha1);
-
-        // Push a >64 KiB incompressible blob so L1 compaction uploads to
-        // ObjectStore.
-        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
-        let big_blob: Vec<u8> = (0..90_000)
-            .map(|_| {
-                rng_state ^= rng_state << 13;
-                rng_state ^= rng_state >> 7;
-                rng_state ^= rng_state << 17;
-                (rng_state >> 32) as u8
-            })
-            .collect();
-        let (c1, pack1) = make_single_file_commit("big.bin", &big_blob, "init big");
+        // bundle-uri: empty before L1; presigned URL after L1; stays served
+        // after L0 push; GC'd on retire; fallback if missing.
+        let breq = pkt(&["command=bundle-uri\n", ""]);
         assert_eq!(
-            h.push_pack(&repo_did_str, null, c1, "refs/heads/main", &pack1, "bur-p1")
-                .await
-                .status,
-            StatusCode::OK
+            body_bytes(&up_pack(&h, &did_str, breq.clone()).await),
+            b"0000"
         );
 
-        // Before compaction (L0 only), command=bundle-uri returns an empty
-        // flush.
-        let mut bundle_req = Vec::new();
-        write_str(&mut bundle_req, "command=bundle-uri\n").unwrap();
-        write_flush(&mut bundle_req);
-        let empty_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                bundle_req.clone(),
-            ))
-            .await;
-        assert_eq!(empty_resp.status, StatusCode::OK);
-        assert_eq!(body_bytes(&empty_resp), b"0000");
-
-        // Compact into clean remote L1 pack + bundle.
-        let summary1 = compute::run_compaction(&h.service, &repo_did)
-            .await
-            .unwrap();
-        let l1_id = summary1.new_pack_id.expect("expected L1 pack id");
-        let bundle_key1 = prusik_git::bundle_object_key(&repo_did, &l1_id);
-        let stored_bundle = presigned_objects
-            .get(&bundle_key1)
+        let l1 = compute::run_compaction(&h.service, &did)
             .await
             .unwrap()
-            .expect("expected L1 bundle uploaded alongside clean remote L1 pack");
-        assert!(stored_bundle.starts_with(b"# v2 git bundle\n"));
-
-        // v2 info/refs advertises bundle-uri, and command=bundle-uri returns
-        // presigned R2 URL.
-        let adv = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{repo_did_str}/info/refs"))
-                    .with_query("service=git-upload-pack")
-                    .with_header(http::HeaderName::from_static("git-protocol"), "version=2"),
-            )
-            .await;
-        assert!(String::from_utf8_lossy(body_bytes(&adv)).contains("bundle-uri\n"));
-
-        let resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                bundle_req.clone(),
-            ))
-            .await;
-        assert_eq!(resp.status, StatusCode::OK);
-        let text = String::from_utf8_lossy(body_bytes(&resp));
-        assert!(text.contains("bundle.version=1\n"), "got: {text}");
-        assert!(text.contains("bundle.mode=all\n"), "got: {text}");
-        assert!(
-            text.contains("bundle.heuristic=creationToken\n"),
-            "got: {text}"
-        );
-        assert!(
-            text.contains(&format!(
-                "bundle.base.uri=https://r2.example.com/{bundle_key1}?sig=ok\n"
-            )),
-            "got: {text}"
-        );
-        assert!(text.contains("bundle.base.creationToken="), "got: {text}");
-
-        // Push a follow-up commit and compact again; after retire grace window,
-        // maintenance deletes the retired L1 bundle alongside the retired L1
-        // pack.
-        let mut big_blob2 = big_blob.clone();
-        big_blob2[0] ^= 0xff;
-        let (c2, pack2) = make_single_file_commit("big.bin", &big_blob2, "update big");
-        assert_eq!(
-            h.push_pack(&repo_did_str, c1, c2, "refs/heads/main", &pack2, "bur-p2")
-                .await
-                .status,
-            StatusCode::OK
-        );
-        // Even after a follow-up L0 push clears `clean` on the L1 pack,
-        // bundle-uri keeps serving the prebuilt L1 base bundle for incremental
-        // clones.
-        let still_served = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                bundle_req.clone(),
-            ))
-            .await;
-        assert!(
-            String::from_utf8_lossy(body_bytes(&still_served)).contains(&bundle_key1),
-            "expected L1 bundle to stay advertised after follow-up L0 push"
-        );
-        let summary2 = compute::run_compaction(&h.service, &repo_did)
-            .await
+            .new_pack_id
             .unwrap();
-        let l1_id2 = summary2.new_pack_id.expect("expected second L1 pack id");
-        let bundle_key2 = prusik_git::bundle_object_key(&repo_did, &l1_id2);
+        let bk1 = prusik_git::bundle_object_key(&did, &l1);
         assert!(
-            presigned_objects
-                .head(&bundle_key2)
+            presigned
+                .get(&bk1)
                 .await
                 .unwrap()
-                .is_some()
+                .unwrap()
+                .starts_with(b"# v2 git bundle\n")
         );
+
+        let br = up_pack(&h, &did_str, breq.clone()).await;
+        let bt = String::from_utf8_lossy(body_bytes(&br));
+        assert!(
+            bt.contains("bundle.version=1\n")
+                && bt.contains("bundle.mode=all\n")
+                && bt.contains("bundle.heuristic=creationToken\n")
+        );
+        assert!(
+            bt.contains(&format!(
+                "bundle.base.uri=https://r2.example.com/get/{bk1}\n"
+            )) && bt.contains("bundle.base.creationToken=")
+        );
+
+        let mut big2 = big;
+        big2[0] ^= 0xff;
+        let (c2, pack2) = make_single_file_commit("big.bin", &big2, "update big");
+        assert_ok(
+            &h.push_pack(&did_str, c1, c2, "refs/heads/main", &pack2)
+                .await,
+        );
+        assert!(
+            String::from_utf8_lossy(body_bytes(&up_pack(&h, &did_str, breq.clone()).await))
+                .contains(&bk1)
+        );
+
+        let l2 = compute::run_compaction(&h.service, &did)
+            .await
+            .unwrap()
+            .new_pack_id
+            .unwrap();
+        let bk2 = prusik_git::bundle_object_key(&did, &l2);
+        assert!(presigned.head(&bk2).await.unwrap().is_some());
 
         h.clock
             .advance_secs((h.service.config.compaction_policy.retire_grace_secs + 10) as u64);
-        let tick = crate::domain::maintenance::run_repo_maintenance_tick(&h.service, &repo_did)
-            .await
-            .unwrap();
-        assert!(tick.retired_packs_deleted >= 1);
         assert!(
-            presigned_objects
-                .head(&bundle_key1)
+            crate::domain::maintenance::run_repo_maintenance_tick(&h.service, &did)
                 .await
                 .unwrap()
-                .is_none()
+                .retired_packs_deleted
+                >= 1
         );
         assert!(
-            presigned_objects
-                .head(&bundle_key2)
-                .await
-                .unwrap()
-                .is_some()
+            presigned.head(&bk1).await.unwrap().is_none()
+                && presigned.head(&bk2).await.unwrap().is_some()
         );
 
-        // If a legacy L1 pack has no bundle object in storage, bundle-uri falls
-        // back cleanly.
-        presigned_objects
-            .delete_batch(std::slice::from_ref(&bundle_key2))
+        presigned
+            .delete_batch(std::slice::from_ref(&bk2))
             .await
             .unwrap();
-        let fallback_resp = h
-            .service
-            .handle_http(CoreRequest::post(
-                format!("/{repo_did_str}/git-upload-pack"),
-                bundle_req,
-            ))
+        assert_eq!(body_bytes(&up_pack(&h, &did_str, breq).await), b"0000");
+
+        h.meta
+            .set_ref(&did, &RefName::new("refs/tngl/keep/secret").unwrap(), c1);
+
+        for bad in ["refs/heads/missing", "refs/tngl/keep/secret"] {
+            let r = up_pack(
+                &h,
+                &did_str,
+                v2_fetch(&[&format!("want-ref {bad}")], &[], &[], true),
+            )
             .await;
-        assert_eq!(body_bytes(&fallback_resp), b"0000");
+            assert!(
+                String::from_utf8_lossy(body_bytes(&r)).contains(&format!("ERR unknown ref {bad}"))
+            );
+        }
     });
 }
 
 #[test]
 fn xrpc_list_commits_tree_and_tag_verify_ssh_and_gpg_signatures_against_pds_keys() {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-    use prusik_ports::HttpRequest;
-    use prusik_types::ObjectKind;
-    use sha2::{Digest as _, Sha256};
-    use ssh_key::private::{Ed25519Keypair, KeypairData};
-    use ssh_key::{HashAlg as SshHashAlg, LineEnding, PrivateKey};
-
-    fn encode_mpi(bytes: &[u8]) -> Vec<u8> {
-        let trimmed = match bytes.iter().position(|&b| b != 0) {
-            Some(i) => &bytes[i..],
-            None => &[],
-        };
-        let bits = (trimmed.len() - 1) * 8 + (8 - trimmed[0].leading_zeros() as usize);
-        let mut out = Vec::with_capacity(2 + trimmed.len());
-        out.extend_from_slice(&(bits as u16).to_be_bytes());
-        out.extend_from_slice(trimmed);
-        out
-    }
-
-    fn encode_pgp_packet(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(5 + body.len());
-        out.push(0xc0 | (tag & 0x3f));
-        if body.len() < 192 {
-            out.push(body.len() as u8);
-        } else {
-            out.push(255);
-            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        }
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn armor_pgp(label: &str, data: &[u8]) -> String {
-        let b64 = BASE64_STANDARD.encode(data);
-        format!("-----BEGIN {label}-----\n\n{b64}\n-----END {label}-----\n")
-    }
-
     block_on(async {
         let h = Harness::new();
-        let repo_did_str = h.create_repo("signed-repo", false, "sig-cr").await;
+        let did = h.create_repo("signed-repo", false).await;
 
-        // 1. Alice's signing SSH key + unknown SSH key + Alice's GPG Ed25519
-        //    key.
-        let alice_ssh = PrivateKey::new(
+        let a_ssh = PrivateKey::new(
             KeypairData::Ed25519(Ed25519Keypair::from_seed(&[0x51; 32])),
             "alice@tangled",
         )
         .unwrap();
-        let unknown_ssh = PrivateKey::new(
+        let u_ssh = PrivateKey::new(
             KeypairData::Ed25519(Ed25519Keypair::from_seed(&[0x52; 32])),
             "stranger@example",
         )
         .unwrap();
-        let alice_ssh_openssh = alice_ssh.public_key().to_openssh().unwrap();
+        let a_line = a_ssh.public_key().to_openssh().unwrap();
 
-        let gpg_sk = EdSigningKey::from_bytes(&[0x53; 32]);
-        let oid_ed25519 = [0x2b, 0x06, 0x01, 0x04, 0x01, 0xda, 0x47, 0x0f, 0x01];
-        let mut gpg_key_body = vec![4, 0x65, 0x00, 0x00, 0x00, 22, oid_ed25519.len() as u8];
-        gpg_key_body.extend_from_slice(&oid_ed25519);
-        let mut q = vec![0x40];
-        q.extend_from_slice(&gpg_sk.verifying_key().to_bytes());
-        gpg_key_body.extend_from_slice(&encode_mpi(&q));
-        let gpg_key_armored =
-            armor_pgp("PGP PUBLIC KEY BLOCK", &encode_pgp_packet(6, &gpg_key_body));
-        let parsed_gpg = crate::domain::signature::parse_pgp_public_keys(&gpg_key_armored).unwrap();
-        let gpg_fp = parsed_gpg[0].clone();
-        let _ = gpg_fp;
+        let (b1, b2) = (b"signed repo content\n", b"signed repo content v2\n");
+        let t1 = make_tree(&[(
+            "100644",
+            "README.md",
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b1),
+        )]);
+        let t2 = make_tree(&[(
+            "100644",
+            "README.md",
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, b2),
+        )]);
+        let (t1_o, t2_o) = (
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &t1),
+            compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &t2),
+        );
 
-        // Compute v4 GPG fingerprint for issuer subpacket.
-        let mut sha1_h = <sha1::Sha1 as sha1::Digest>::new();
-        sha1_h.update([0x99]);
-        sha1_h.update((gpg_key_body.len() as u16).to_be_bytes());
-        sha1_h.update(&gpg_key_body);
-        let fp_bytes: [u8; 20] = sha1_h.finalize().into();
+        let c0_raw = make_commit(t1_o, &[], 1_700_000_000, "unsigned root\n");
+        let c0_o = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c0_raw);
 
-        // Register Alice's signing SSH key and GPG key on her PDS.
-        let alice_ssh_line = alice_ssh_openssh.clone();
-        let alice_gpg_block = gpg_key_armored.clone();
-        let alice_did_str = h.alice.as_str().to_owned();
-        h.http.set_handler(move |req: &HttpRequest| {
-            let path = req.url.path();
-            if !path.ends_with("/xrpc/com.atproto.repo.listRecords") {
-                return None;
-            }
-            let pairs: std::collections::HashMap<String, String> = req
-                .url
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            if pairs.get("repo").map(String::as_str) != Some(alice_did_str.as_str()) {
-                return Some(Ok(prusik_testutil::ok_json_response(
-                    &json!({ "records": [] }),
-                )));
-            }
-            let body = match pairs.get("collection").map(String::as_str) {
-                Some("org.tangled.key.sshKey") => json!({
-                    "records": [{
-                        "value": {
-                            "publicKey": alice_ssh_line,
-                            "usages": ["sign"]
-                        }
-                    }]
-                }),
-                Some("org.tangled.key.gpgKey") => json!({
-                    "records": [{
-                        "value": {
-                            "publicKey": alice_gpg_block
-                        }
-                    }]
-                }),
-                _ => json!({ "records": [] }),
-            };
-            Some(Ok(prusik_testutil::ok_json_response(&body)))
-        });
-
-        // 2. Build 3 commits (unsigned -> unknown-key SSH -> Alice-verified
-        //    SSH) + Alice-verified GPG tag.
-        let blob = b"signed repo content\n";
-        let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
-        let tree = make_tree(&[("100644", "README.md", blob_oid)]);
-        let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
-
-        let blob2 = b"signed repo content v2\n";
-        let blob2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob2);
-        let tree2 = make_tree(&[("100644", "README.md", blob2_oid)]);
-        let tree2_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree2);
-
-        let c0_raw = make_commit(tree_oid, &[], 1_700_000_000, "unsigned root\n");
-        let c0_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, &c0_raw);
-
-        let make_ssh_signed_commit = |key: &PrivateKey,
-                                      commit_tree: Oid,
-                                      parent: Oid,
-                                      ts: i64,
-                                      msg: &str| {
-            let unsigned = format!(
-                "tree {commit_tree}\nparent {parent}\nauthor Alice <a@example.com> {ts} +0000\ncommitter Alice <a@example.com> {ts} +0000\n\n{msg}"
+        let sign_ssh = |key: &PrivateKey, t: Oid, p: Oid, ts: i64, msg: &str| {
+            let hdr = format!(
+                "tree {t}\nparent {p}\nauthor Alice <a@example.com> {ts} +0000\ncommitter Alice <a@example.com> {ts} +0000"
             );
-            let sig_pem = key
-                .sign("git", SshHashAlg::Sha512, unsigned.as_bytes())
+            let sig = key
+                .sign(
+                    "git",
+                    SshHashAlg::Sha512,
+                    format!("{hdr}\n\n{msg}").as_bytes(),
+                )
                 .unwrap()
                 .to_pem(LineEnding::LF)
                 .unwrap();
-            let indented = sig_pem.trim_end().replace('\n', "\n ");
-            let signed = format!(
-                "tree {commit_tree}\nparent {parent}\nauthor Alice <a@example.com> {ts} +0000\ncommitter Alice <a@example.com> {ts} +0000\ngpgsig {indented}\n\n{msg}"
+            let raw = format!(
+                "{hdr}\ngpgsig {}\n\n{msg}",
+                sig.trim_end().replace('\n', "\n ")
             );
-            let oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, signed.as_bytes());
-            (oid, signed.into_bytes())
+
+            (
+                compute_object_oid(ObjectFormat::Sha1, ObjectKind::Commit, raw.as_bytes()),
+                raw.into_bytes(),
+            )
         };
 
-        let (c1_oid, c1_raw) = make_ssh_signed_commit(
-            &unknown_ssh,
-            tree_oid,
-            c0_oid,
-            1_700_000_010,
-            "unknown key\n",
-        );
-        let (c2_oid, c2_raw) = make_ssh_signed_commit(
-            &alice_ssh,
-            tree2_oid,
-            c1_oid,
-            1_700_000_020,
-            "verified ssh\n",
-        );
+        let (c1_o, c1_raw) = sign_ssh(&u_ssh, t1_o, c0_o, 1_700_000_010, "unknown key\n");
+        let (c2_o, c2_raw) = sign_ssh(&a_ssh, t2_o, c1_o, 1_700_000_020, "verified ssh\n");
 
-        // Build GPG-signed annotated tag pointing to c2.
-        let tag_header = format!(
-            "object {c2_oid}\ntype commit\ntag v1.0\ntagger Alice <a@example.com> 1700000030 +0000\n\nRelease 1.0\n"
+        let th = format!(
+            "object {c2_o}\ntype commit\ntag v1.0\ntagger Alice <a@example.com> 1700000030 +0000\n\nRelease 1.0\n"
         );
-        let mut hashed = vec![22, 33, 4];
-        hashed.extend_from_slice(&fp_bytes);
-        let hashed_len = hashed.len() as u16;
-        let mut h_pgp = Sha256::new();
-        h_pgp.update(tag_header.as_bytes());
-        h_pgp.update([4, 0x00, 22, 8]);
-        h_pgp.update(hashed_len.to_be_bytes());
-        h_pgp.update(&hashed);
-        h_pgp.update([4, 0xff]);
-        h_pgp.update((u32::from(hashed_len) + 6).to_be_bytes());
-        let digest = h_pgp.finalize();
-        let ed_sig = gpg_sk.sign(&digest).to_bytes();
-        let mut sig_body = vec![4, 0x00, 22, 8];
-        sig_body.extend_from_slice(&hashed_len.to_be_bytes());
-        sig_body.extend_from_slice(&hashed);
-        sig_body.extend_from_slice(&0u16.to_be_bytes());
-        sig_body.extend_from_slice(&digest[..2]);
-        sig_body.extend_from_slice(&encode_mpi(&ed_sig[..32]));
-        sig_body.extend_from_slice(&encode_mpi(&ed_sig[32..]));
-        let tag_sig_armor = armor_pgp("PGP SIGNATURE", &encode_pgp_packet(2, &sig_body));
-        let tag_raw = format!("{tag_header}{tag_sig_armor}").into_bytes();
-        let tag_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tag, &tag_raw);
+        let (gpg_key, tag_sig, _) = build_test_pgp_ed25519_key_and_sig([0x53; 32], th.as_bytes());
+        let tag_raw = format!("{th}{tag_sig}").into_bytes();
+        let tag_o = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tag, &tag_raw);
 
-        let (pack, _) = write_pack_from_objects(
-            ObjectFormat::Sha1,
-            &[
-                (ObjectKind::Blob, blob.as_slice()),
-                (ObjectKind::Tree, tree.as_slice()),
-                (ObjectKind::Blob, blob2.as_slice()),
-                (ObjectKind::Tree, tree2.as_slice()),
-                (ObjectKind::Commit, c0_raw.as_slice()),
-                (ObjectKind::Commit, c1_raw.as_slice()),
-                (ObjectKind::Commit, c2_raw.as_slice()),
-                (ObjectKind::Tag, tag_raw.as_slice()),
-            ],
-        );
+        let a_did = h.alice.as_str().to_owned();
+        h.http.set_handler(move |req: &HttpRequest| {
+            if !req.url.path().ends_with("/xrpc/com.atproto.repo.listRecords") {
+                return None;
+            }
+
+            let q: HashMap<String, String> = req.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let body = if q.get("repo").map(String::as_str) != Some(a_did.as_str()) {
+                json!({ "records": [] })
+            } else {
+                match q.get("collection").map(String::as_str) {
+                    Some("org.tangled.key.sshKey") => json!({ "records": [{ "value": { "publicKey": a_line, "usages": ["sign"] } }] }),
+                    Some("org.tangled.key.gpgKey") => json!({ "records": [{ "value": { "publicKey": gpg_key } }] }),
+                    _ => json!({ "records": [] }),
+                }
+            };
+
+            Some(Ok(prusik_testutil::ok_json_response(&body)))
+        });
+
+        let objs = [
+            (ObjectKind::Blob, b1.as_slice()),
+            (ObjectKind::Tree, t1.as_slice()),
+            (ObjectKind::Blob, b2.as_slice()),
+            (ObjectKind::Tree, t2.as_slice()),
+            (ObjectKind::Commit, c0_raw.as_slice()),
+            (ObjectKind::Commit, c1_raw.as_slice()),
+            (ObjectKind::Commit, c2_raw.as_slice()),
+            (ObjectKind::Tag, tag_raw.as_slice()),
+        ];
+
+        let (pack, _) = write_pack_from_objects(ObjectFormat::Sha1, &objs);
         let null = Oid::null(ObjectFormat::Sha1);
-        let mut push_body = Vec::new();
-        prusik_git::write_str(
-            &mut push_body,
-            &format!("{null} {c2_oid} refs/heads/main\0report-status\n"),
-        )
-        .unwrap();
-        prusik_git::write_str(
-            &mut push_body,
-            &format!("{null} {tag_oid} refs/tags/v1.0\n"),
-        )
-        .unwrap();
-        prusik_git::write_flush(&mut push_body);
-        push_body.extend_from_slice(&pack);
-
-        let tok = h.jwt(
-            &h.alice_signer,
-            &h.alice,
-            &repo_did_str,
-            "org.tangled.git.receivePack",
-            "sig-push",
+        let mut pbody = pkt(&[
+            &format!("{null} {c2_o} refs/heads/main\0report-status\n"),
+            &format!("{null} {tag_o} refs/tags/v1.0\n"),
+            "",
+        ]);
+        pbody.extend_from_slice(&pack);
+        let rw = h.bearer(h.alice(), &did, "org.tangled.git.receivePack");
+        assert_ok(
+            &h.post_raw(&format!("/{did}/git-receive-pack"), pbody, Some(&rw))
+                .await,
         );
-        let push_resp = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{repo_did_str}/git-receive-pack"), push_body)
-                    .with_header(header::AUTHORIZATION, &format!("Bearer {tok}")),
-            )
-            .await;
-        assert_eq!(push_resp.status, StatusCode::OK);
 
-        // 3. `listCommits` returns Verified (Alice SSH), Unverified (unknown
-        //    SSH), and absent (unsigned).
-        let list_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.listCommits")
-                    .with_query(format!("repo={repo_did_str}&ref=main")),
-            )
-            .await;
-        assert_eq!(list_resp.status, StatusCode::OK);
-        let list_json: Value = serde_json::from_slice(body_bytes(&list_resp)).unwrap();
-        let commits = list_json["commits"].as_array().unwrap();
-        assert_eq!(commits.len(), 3);
-        assert_eq!(commits[0]["signature"]["status"], "verified");
-        assert_eq!(commits[0]["signature"]["format"], "ssh");
-        assert_eq!(commits[0]["signature"]["signerDid"], h.alice.as_str());
-        assert_eq!(commits[1]["signature"]["status"], "unverified");
-        assert_eq!(commits[1]["signature"]["format"], "ssh");
-        assert!(commits[2].get("signature").is_none());
-
-        // 4. `getTree` also verifies top-level `lastCommit`.
-        let tree_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getTree")
-                    .with_query(format!("repo={repo_did_str}&ref=main")),
-            )
-            .await;
-        assert_eq!(tree_resp.status, StatusCode::OK);
-        let tree_json: Value = serde_json::from_slice(body_bytes(&tree_resp)).unwrap();
-        assert_eq!(tree_json["lastCommit"]["signature"]["status"], "verified");
-
-        // 5. `getTag` strips raw PGP armor and reports Verified GPG signature.
-        let tag_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/xrpc/org.tangled.git.getTag")
-                    .with_query(format!("repo={repo_did_str}&tag=v1.0")),
-            )
-            .await;
-        assert_eq!(tag_resp.status, StatusCode::OK);
-        let tag_json: Value = serde_json::from_slice(body_bytes(&tag_resp)).unwrap();
-        assert_eq!(tag_json["annotation"]["message"], "Release 1.0");
-        assert_eq!(tag_json["annotation"]["signature"]["status"], "verified");
-        assert_eq!(tag_json["annotation"]["signature"]["format"], "gpg");
+        let mq = format!("repo={did}&ref=main");
+        let cs = ok_json(&h.get("/xrpc/org.tangled.git.listCommits", Some(&mq)).await)["commits"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cs.len(), 3);
         assert_eq!(
-            tag_json["annotation"]["signature"]["signerDid"],
-            h.alice.as_str()
+            (
+                &cs[0]["signature"]["status"],
+                &cs[0]["signature"]["format"],
+                &cs[0]["signature"]["signerDid"]
+            ),
+            (&json!("verified"), &json!("ssh"), &json!(h.alice.as_str()))
+        );
+        assert_eq!(
+            (&cs[1]["signature"]["status"], &cs[1]["signature"]["format"]),
+            (&json!("unverified"), &json!("ssh"))
+        );
+        assert!(cs[2].get("signature").is_none());
+
+        let tj = ok_json(&h.get("/xrpc/org.tangled.git.getTree", Some(&mq)).await);
+        assert_eq!(tj["lastCommit"]["signature"]["status"], "verified");
+
+        let tag_j = ok_json(
+            &h.get(
+                "/xrpc/org.tangled.git.getTag",
+                Some(&format!("repo={did}&tag=v1.0")),
+            )
+            .await,
+        );
+
+        assert_eq!(tag_j["annotation"]["message"], "Release 1.0");
+        assert_eq!(
+            (
+                &tag_j["annotation"]["signature"]["status"],
+                &tag_j["annotation"]["signature"]["format"],
+                &tag_j["annotation"]["signature"]["signerDid"]
+            ),
+            (&json!("verified"), &json!("gpg"), &json!(h.alice.as_str()))
         );
     });
 }

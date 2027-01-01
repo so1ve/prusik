@@ -68,7 +68,11 @@ struct SyncGetBlobQuery {
     cid: BlobCid,
 }
 
-pub(super) async fn dispatch(
+fn car_response(bytes: impl Into<bytes::Bytes>) -> CoreResponse {
+    CoreResponse::bytes(StatusCode::OK, "application/vnd.ipld.car", bytes)
+}
+
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -86,6 +90,7 @@ pub(super) async fn dispatch(
             if sync::is_knot_subject(svc, &q.did) {
                 return Ok(CoreResponse::ok_json(&sync::repo_status_knot(svc)));
             }
+
             let did = RepoDid::new(&q.did)
                 .map_err(|_| WireError::invalid_request("invalid did parameter"))?;
 
@@ -94,8 +99,10 @@ pub(super) async fn dispatch(
                     jwt::authenticate_reader_for_spec(svc, req, &hosted.did, spec).await?;
                 policy::require_xrpc_read_for_spec(svc, &hosted, actor.as_ref(), spec).await?;
                 *verified_link = link;
-                let out = sync::repo_status_active(svc, &hosted).await?;
-                return Ok(CoreResponse::ok_json(&out));
+
+                return Ok(CoreResponse::ok_json(
+                    &sync::repo_status_active(svc, &hosted).await?,
+                ));
             }
 
             if svc.registry.is_deleted(&did).await? {
@@ -112,38 +119,27 @@ pub(super) async fn dispatch(
         | SyncGetBlob::NSID => {
             let (repo, _, link) = jwt::resolve_readable_xrpc_repo(svc, req, spec).await?;
             *verified_link = link;
+
             match spec.nsid {
-                SyncGetLatestCommit::NSID => {
-                    let out = sync::get_latest_commit(svc, &repo).await?;
-                    Ok(CoreResponse::ok_json(&out))
-                }
+                SyncGetLatestCommit::NSID => Ok(CoreResponse::ok_json(
+                    &sync::get_latest_commit(svc, &repo).await?,
+                )),
                 SyncGetRepo::NSID => {
                     let q: SyncGetRepoQuery = req.parse_query()?;
-                    let car_bytes =
-                        sync::export_repo_car(svc, &repo.did, q.since.as_deref()).await?;
-                    Ok(CoreResponse::bytes(
-                        StatusCode::OK,
-                        "application/vnd.ipld.car",
-                        car_bytes,
+                    Ok(car_response(
+                        sync::export_repo_car(svc, &repo.did, q.since.as_deref()).await?,
                     ))
                 }
                 SyncGetRecord::NSID => {
                     let q: SyncGetRecordQuery = req.parse_query()?;
-                    let car_bytes =
-                        sync::get_record_car(svc, &repo.did, &q.collection, &q.rkey).await?;
-                    Ok(CoreResponse::bytes(
-                        StatusCode::OK,
-                        "application/vnd.ipld.car",
-                        car_bytes,
+                    Ok(car_response(
+                        sync::get_record_car(svc, &repo.did, &q.collection, &q.rkey).await?,
                     ))
                 }
                 SyncGetBlocks::NSID => {
                     let q: SyncGetBlocksQuery = req.parse_query()?;
-                    let car_bytes = sync::get_blocks_car(svc, &repo.did, &q.cids).await?;
-                    Ok(CoreResponse::bytes(
-                        StatusCode::OK,
-                        "application/vnd.ipld.car",
-                        car_bytes,
+                    Ok(car_response(
+                        sync::get_blocks_car(svc, &repo.did, &q.cids).await?,
                     ))
                 }
                 SyncListBlobs::NSID => {
@@ -156,6 +152,7 @@ pub(super) async fn dispatch(
                         q.cursor.as_deref(),
                     )
                     .await?;
+
                     Ok(CoreResponse::ok_json(&out))
                 }
                 SyncGetBlob::NSID => {
@@ -163,6 +160,7 @@ pub(super) async fn dispatch(
                     let blob = sync::resolve_blob_download(svc, &repo, &q.cid).await?;
                     let cache_control = git_read_cache_control(blob.visibility);
                     let key = blob.key;
+
                     let resp = conditional_range_response(
                         &req.method,
                         &req.headers,
@@ -180,6 +178,7 @@ pub(super) async fn dispatch(
                     )
                     .with_static_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                     .with_static_header(header::CONTENT_SECURITY_POLICY, BLOB_CSP);
+
                     Ok(resp)
                 }
                 other => Err(unknown_xrpc_method(req, other)),

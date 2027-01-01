@@ -26,11 +26,12 @@ fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
             Some(_) => return None,
         }
     }
+
     parsed
 }
 
 /// `POST /{did}[/{name}]/info/lfs/objects/batch`
-pub(super) async fn handle_lfs_batch(
+pub async fn handle_lfs_batch(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -61,7 +62,7 @@ pub(super) async fn handle_lfs_batch(
 }
 
 /// `POST /{did}[/{name}]/info/lfs/objects/verify`
-pub(super) async fn handle_lfs_verify(
+pub async fn handle_lfs_verify(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -86,6 +87,7 @@ pub(super) async fn handle_lfs_verify(
         Ok(r) => r,
         Err(err) => return CoreResponse::lfs_error(&err),
     };
+
     if let Some(token) = verify_token
         && !token.matches(&verify_req.oid, verify_req.size)
     {
@@ -99,7 +101,7 @@ pub(super) async fn handle_lfs_verify(
 }
 
 /// `GET` / `HEAD` / `PUT /{did}[/{name}]/info/lfs/objects/{oid}`
-pub(super) async fn handle_lfs_object(
+pub async fn handle_lfs_object(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -135,6 +137,7 @@ async fn handle_lfs_get_or_head(
     let Ok(oid) = LfsOid::new(oid_raw) else {
         return CoreResponse::lfs_error(&LfsError::NotFound);
     };
+
     let head = match lfs::resolve_object_download(svc, &target.repo, &oid).await {
         Ok(head) => head,
         Err(err) => return CoreResponse::lfs_error(&err),
@@ -142,6 +145,7 @@ async fn handle_lfs_get_or_head(
 
     let etag = oid.etag();
     let key = head.key;
+
     conditional_range_response(
         &req.method,
         &req.headers,
@@ -180,5 +184,6 @@ async fn handle_lfs_put(
     }
 
     lfs::put_object(svc, &target.repo, &oid, req.body.clone()).await?;
+
     Ok(CoreResponse::empty(StatusCode::OK))
 }

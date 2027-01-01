@@ -152,6 +152,7 @@ fn governance_created_out<T: Serialize>(
     record: &T,
 ) -> CoreResult<KnotGovernanceOutcome> {
     let body = RecordBody::from_cbor(record).map_err(|e| WireError::internal(e.to_string()))?;
+
     Ok(KnotGovernanceOutcome::Created(CreateRecordOut {
         uri: format!("at://{}/{collection}/{subject}", svc.knot_id),
         cid: body.cid().to_string(),
@@ -187,10 +188,12 @@ pub fn invite_redirect_url(svc: &KnotService, code: &str) -> Option<String> {
     if !is_valid_invite_code(code) {
         return None;
     }
+
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("knot", &svc.config.hostname)
         .append_pair("code", code)
         .finish();
+
     Some(format!("{INVITE_REDIRECT_BASE}?{query}"))
 }
 
@@ -206,6 +209,7 @@ pub async fn create_invite_code(
 
     let mut raw = [0u8; 16];
     svc.entropy.fill_bytes(&mut raw)?;
+
     let code = lowercase_hex(&raw);
     let now = svc.now_unix_seconds();
     let expires_at = now.saturating_add_secs(INVITE_TTL_SECS);
@@ -278,6 +282,7 @@ pub async fn apply_knot_governance_record(
         .ok_or_else(|| {
             WireError::invalid_request("missing subject DID rkey for knot governance record")
         })?;
+
     let subject = AccountDid::new(subject_raw)?;
 
     match (input.collection.as_str(), op) {
@@ -287,6 +292,7 @@ pub async fn apply_knot_governance_record(
                     "a knot admin is already a member, so a member grant can't name them",
                 ));
             }
+
             let invited_by = svc
                 .config
                 .admins
@@ -300,11 +306,13 @@ pub async fn apply_knot_governance_record(
                     created_at: now,
                 })
                 .await?;
+
             let record = KnotMemberRecord {
                 kind: KNOT_MEMBER_COLLECTION.to_owned(),
                 subject: subject.clone(),
                 created_at: Some(now.to_rfc3339_utc()),
             };
+
             governance_created_out(svc, KNOT_MEMBER_COLLECTION, &subject, &record)
         }
         (KNOT_MEMBER_COLLECTION, KnotGovernanceOp::Delete) => {
@@ -316,6 +324,7 @@ pub async fn apply_knot_governance_record(
             if svc.is_admin(&subject) {
                 return Err(WireError::forbidden("admin cannot be banned"));
             }
+
             let reason = input
                 .record
                 .as_ref()
@@ -339,6 +348,7 @@ pub async fn apply_knot_governance_record(
                 reason: reason.filter(|r| !r.is_empty()),
                 created_at: Some(now.to_rfc3339_utc()),
             };
+
             governance_created_out(svc, KNOT_BLOCK_COLLECTION, &subject, &record)
         }
         (KNOT_BLOCK_COLLECTION, KnotGovernanceOp::Delete) => {
@@ -364,7 +374,9 @@ async fn cascade_remove_collaborator(svc: &KnotService, subject: &AccountDid) {
     let Ok(rkey) = RecordRkey::new(subject.as_str()) else {
         return;
     };
+
     let col = collaborator_collection();
+
     let repos = match svc.list_all_hosted_repos().await {
         Ok(repos) => repos,
         Err(err) => {
@@ -376,6 +388,7 @@ async fn cascade_remove_collaborator(svc: &KnotService, subject: &AccountDid) {
             return;
         }
     };
+
     for repo in repos {
         match svc.meta.record(&repo.did, &col, &rkey).await {
             Ok(Some(_)) => {}
@@ -390,6 +403,7 @@ async fn cascade_remove_collaborator(svc: &KnotService, subject: &AccountDid) {
                 continue;
             }
         }
+
         let writes = vec![commit::delete_record_write(
             col.clone(),
             rkey.clone(),
@@ -422,20 +436,7 @@ pub async fn reserve_key(
     input: ReserveKeyInput,
 ) -> CoreResult<ReserveKeyOut> {
     policy::require_can_create_repo(svc, actor).await?;
-
-    if input.repo.as_str() == svc.knot_id.as_str() {
-        return Err(WireError::invalid_request(
-            "repo mustn't be knot's own identity",
-        ));
-    }
-    if svc.registry.get_repo(&input.repo).await?.is_some() {
-        return Err(WireError::conflict(
-            "that repo DID is already hosted on this knot",
-        ));
-    }
-    if svc.registry.is_deleted(&input.repo).await? {
-        return Err(WireError::conflict("repository DID was previously deleted"));
-    }
+    crate::domain::repo::ensure_available_repo_did(svc, &input.repo).await?;
 
     if let Some(raw) = input.rkey.as_deref().filter(|s| !s.is_empty()) {
         let _ = RepoRkey::new(raw)?;
@@ -507,6 +508,7 @@ pub async fn mint_token(
             "token exp must be in the future",
         ));
     }
+
     let expires_at = input
         .exp
         .min(now.saturating_add(MAX_MINT_TOKEN_LIFETIME_SECS));
@@ -526,6 +528,7 @@ pub async fn mint_token(
             sub: actor.as_str(),
         },
     };
+
     let token = sign_es256k_jwt(svc.signer.as_ref(), "JWT", &claims)?;
 
     Ok(MintTokenOut { token })

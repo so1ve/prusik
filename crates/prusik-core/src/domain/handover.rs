@@ -5,7 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use prusik_atproto::repo::{decode_car, encode as encode_cbor, json_to_ipld};
-use prusik_atproto::{KeyCodec, multikey_secp256k1, verify_secp256k1};
+use prusik_atproto::{KeyCodec, ResolvedIdentity, multikey_secp256k1, verify_secp256k1};
 use prusik_ports::{
     HandoverRecord, HostedRepo, PortError, RecordVersionWrite, RecordWrite, SwapCondition,
 };
@@ -211,6 +211,7 @@ async fn try_complete_handover(
             record.phase = HandoverPhase::Completed;
             record.updated_at = svc.now_unix_seconds();
             svc.meta.put_handover(&hosted.did, record).await?;
+
             Ok(true)
         }
         Err(err) => {
@@ -221,6 +222,7 @@ async fn try_complete_handover(
                 error = %err,
                 "handover transfer failed"
             );
+
             Ok(false)
         }
     }
@@ -238,6 +240,7 @@ async fn try_complete_handover_by_url(
     let client = svc
         .xrpc(foster_url)
         .map_err(|_| WireError::invalid_request("invalid foster URL"))?;
+
     try_complete_handover(svc, hosted, &client, record, ack_time, context).await
 }
 
@@ -252,16 +255,13 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
             "fosterUrl must be https, or http on loopback",
         ));
     }
+
     let foster_base = foster_url.as_str().trim_end_matches('/').to_owned();
     let foster_client = svc
         .xrpc(foster_url)
         .map_err(|_| WireError::invalid_request("fosterUrl is not a valid URL"))?;
 
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo_did).await?;
     if hosted.visibility != Visibility::Public {
         return Err(WireError::invalid_request(
             "only public repos can be handed over",
@@ -275,6 +275,7 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
                 state: "done",
             });
         }
+
         if existing.phase.is_active() {
             return Err(WireError::handover_conflict(
                 "a handover for this repo is already running on this knot",
@@ -287,6 +288,7 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
         .query::<DescribeKnot>(&(), XrpcAuth::None)
         .await
         .map_err(|err| WireError::bad_gateway(err.to_string()))?;
+
     if !foster_desc
         .capabilities
         .iter()
@@ -308,6 +310,7 @@ pub async fn handover_repo(svc: &KnotService, input: HandoverInput) -> CoreResul
 
     let completed =
         try_complete_handover(svc, &hosted, &foster_client, record, now, "handoverRepo").await?;
+
     Ok(HandoverRepoOut {
         repo_did: hosted.did,
         state: if completed { "done" } else { "running" },
@@ -368,11 +371,7 @@ pub async fn cancel_handover(
     svc: &KnotService,
     input: CancelHandoverInput,
 ) -> CoreResult<CancelHandoverOut> {
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo_did).await?;
 
     let Some(mut record) = svc.meta.get_handover(&hosted.did).await? else {
         return Err(WireError::not_found(
@@ -415,15 +414,13 @@ pub async fn repair_handover(
                 }
             }
         }
+
         return Ok(RepairHandoverOut::Sweep { sweeping: true });
     };
 
-    let hosted = svc
-        .registry
-        .get_repo(&repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&repo_did).await?;
     let records = svc.meta.list_record_cids(&hosted.did).await?.len();
+
     if let Some(rec) = svc.meta.get_handover(&hosted.did).await?
         && rec.phase == HandoverPhase::Pending
     {
@@ -446,6 +443,7 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
             "unexpected handover ack context",
         ));
     }
+
     if input.acked_at < 0 {
         return Err(WireError::invalid_request("ackedAt must be non-negative"));
     }
@@ -458,11 +456,7 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
             WireError::invalid_request("signature must be 64-byte unpadded base64url secp256k1")
         })?;
 
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo_did).await?;
 
     let cbor_bytes = encode_handover_ack_cbor(
         &input.context,
@@ -482,8 +476,11 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
             WireError::forbidden("could not resolve origin knot signing key for handover ack")
         })?;
 
-    let mut verified = origin_identity.signing_key.codec == KeyCodec::Secp256k1
-        && verify_secp256k1(&origin_identity.signing_key.bytes, &cbor_bytes, &sig_bytes).is_ok();
+    let signs = |id: &ResolvedIdentity| {
+        id.signing_key.codec == KeyCodec::Secp256k1
+            && verify_secp256k1(&id.signing_key.bytes, &cbor_bytes, &sig_bytes).is_ok()
+    };
+    let mut verified = signs(&origin_identity);
 
     let mut origin_knot = svc.knot_id.clone();
     let mut origin_url = svc.config.service_url.as_str().to_owned();
@@ -499,9 +496,7 @@ pub async fn ack_handover(svc: &KnotService, input: AckHandoverInput) -> CoreRes
                     .resolve(svc.http.as_ref(), &AccountDid::new(kid.as_str())?)
                     .await
             {
-                verified = knot_id_doc.signing_key.codec == KeyCodec::Secp256k1
-                    && verify_secp256k1(&knot_id_doc.signing_key.bytes, &cbor_bytes, &sig_bytes)
-                        .is_ok();
+                verified = signs(&knot_id_doc);
             }
         }
     }
@@ -558,6 +553,7 @@ fn encode_seeded_record(
 ) -> CoreResult<(RecordWrite, SeedResultOut)> {
     let col = RecordCollection::new(&rec.collection)?;
     let rk = RecordRkey::new(&rec.rkey)?;
+
     let per_record_version = if is_versioned_social_collection(col.as_str()) {
         let editor = rec
             .record
@@ -573,6 +569,7 @@ fn encode_seeded_record(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| now_rfc3339.to_owned());
+
         Some(RecordVersionWrite {
             change_id: String::new(),
             editor,
@@ -592,13 +589,7 @@ fn encode_seeded_record(
         uri: format!("at://{repo_did}/{col}/{rk}"),
         cid: cid.to_string(),
     };
-    let mut write = commit::put_record_write(
-        col,
-        rk,
-        SwapCondition::Any,
-        cid,
-        Bytes::from(body.into_bytes()),
-    );
+    let mut write = commit::put_record_body(col, rk, SwapCondition::Any, body);
     write.version = per_record_version;
 
     Ok((write, result))
@@ -648,6 +639,7 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
                 now,
                 owner.clone(),
             )?;
+
             Some(manifest.body()?)
         };
 
@@ -665,26 +657,26 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
             description,
             created_at_secs: now,
         };
+
         svc.registry.register_repo(hosted.clone()).await?;
         svc.meta.create_repo(hosted).await?;
 
         if let Some(manifest_body) = synthesized_manifest_body {
-            writes.push(commit::put_record_write(
+            writes.push(commit::put_record_body(
                 manifest_collection(),
                 RecordRkey::self_key(),
                 SwapCondition::Any,
-                manifest_body.cid(),
-                Bytes::from(manifest_body.into_bytes()),
+                manifest_body,
             ));
         }
+
         if !has_input_refs {
             let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
-            writes.push(commit::put_record_write(
+            writes.push(commit::put_record_body(
                 git_refs_collection(),
                 RecordRkey::self_key(),
                 SwapCondition::Any,
-                refs_body.cid(),
-                Bytes::from(refs_body.into_bytes()),
+                refs_body,
             ));
         }
     }
@@ -717,6 +709,7 @@ pub async fn foster_seed_repo(svc: &KnotService, input: SeedRepoInput) -> CoreRe
     }
 
     let key = multikey_secp256k1(&svc.signer.public_key_compressed());
+
     Ok(SeedRepoOut {
         did: input.repo_did,
         key,
@@ -733,11 +726,7 @@ pub async fn foster_upload_blob(
     content_type_hint: Option<&str>,
 ) -> CoreResult<UploadBlobOut> {
     ensure_shadow_not_retired(svc, repo_did).await?;
-    let hosted = svc
-        .registry
-        .get_repo(repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(repo_did).await?;
 
     upload_and_register_blob(svc, &hosted, body, content_type_hint).await
 }
@@ -749,11 +738,7 @@ pub async fn foster_remint_shadow(
     input: ReMintShadowInput,
 ) -> CoreResult<ReMintShadowOut> {
     ensure_shadow_not_retired(svc, &input.repo_did).await?;
-    let hosted = svc
-        .registry
-        .get_repo(&input.repo_did)
-        .await?
-        .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+    let hosted = svc.hosted_repo(&input.repo_did).await?;
 
     let committed = publish::commit_records_and_notify(
         svc,
@@ -765,6 +750,7 @@ pub async fn foster_remint_shadow(
     .await?;
 
     let key = multikey_secp256k1(&svc.signer.public_key_compressed());
+
     Ok(ReMintShadowOut {
         did: hosted.did,
         key,

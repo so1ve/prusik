@@ -22,7 +22,7 @@ struct ListRepoOpsQuery {
     limit: usize,
 }
 
-pub(super) async fn dispatch(
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -33,6 +33,7 @@ pub(super) async fn dispatch(
             let selection = spaces::parse_spaces_selection(&req.query_pairs())?;
             let auth = jwt::authenticate_for_spec(svc, req, spec, None).await?;
             let out = spaces::list_spaces(svc, &auth.issuer, selection).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         ListRepoOps::NSID => {
@@ -50,6 +51,7 @@ pub(super) async fn dispatch(
             *verified_link = link;
 
             let out = spaces::list_repo_ops(svc, &hosted, q.since, q.cursor, q.limit).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         RefreshLease::NSID => {
@@ -57,12 +59,14 @@ pub(super) async fn dispatch(
             let (auth, hosted) = auth_and_load_repo(svc, req, spec, &input.repo, true).await?;
             let out =
                 spaces::refresh_lease(svc, &hosted, &auth.issuer, input.indexer.as_ref()).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         RegisterNotify::NSID => {
             let auth = jwt::authenticate_for_spec(svc, req, spec, None).await?;
             let input: spaces::RegisterNotifyInput = parse_json_body(&req.body)?;
             let out = spaces::register_notify(svc, &auth.issuer, input).await?;
+
             Ok(CoreResponse::ok_json(&out))
         }
         other => Err(unknown_xrpc_method(req, other)),

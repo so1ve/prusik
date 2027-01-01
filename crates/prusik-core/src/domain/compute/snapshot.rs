@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prusik_ports::{
     CommitGraphPage, CommitGraphQuery, CommitRow, GitMetaReader, PackLocation, PackMeta, PortError,
-    RefSnapshot, RepoGitSnapshot, paginate_commits, portable_async_trait,
-    walk_commit_graph_from_tip,
+    RefSnapshot, RepoGitSnapshot, portable_async_trait, walk_commit_graph_from_tip,
 };
 use prusik_types::{BranchName, Oid, RefName, RepoDid};
 
@@ -38,6 +37,7 @@ impl SnapshotGitMetaReader {
         for loc in snapshot_objects {
             objects.insert(loc.oid, loc);
         }
+
         let mut commits = HashMap::with_capacity(snapshot_commits.len());
         for row in snapshot_commits {
             commits.insert(row.oid, row);
@@ -57,7 +57,51 @@ impl SnapshotGitMetaReader {
         if repo != &self.repo_did {
             return Err(PortError::NotFound(repo.as_str().to_owned()));
         }
+
         Ok(())
+    }
+
+    fn visit_commits(
+        &self,
+        starts: &[Oid],
+        stop_at: &[Oid],
+        limit: usize,
+        mut on_row: impl FnMut(&CommitRow),
+    ) {
+        if starts.is_empty() || limit == 0 {
+            return;
+        }
+
+        let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for &oid in starts {
+            if seen.insert(oid) {
+                queue.push_back(oid);
+            }
+        }
+
+        let mut visited = 0usize;
+
+        while let Some(oid) = queue.pop_front() {
+            if visited >= limit {
+                break;
+            }
+
+            let Some(row) = self.commits.get(&oid) else {
+                continue;
+            };
+            if !stop_set.contains(&oid) {
+                for &parent in &row.parents {
+                    if seen.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+
+            on_row(row);
+            visited += 1;
+        }
     }
 }
 
@@ -65,6 +109,7 @@ impl SnapshotGitMetaReader {
 impl GitMetaReader for SnapshotGitMetaReader {
     async fn list_refs(&self, repo: &RepoDid) -> Result<RefSnapshot, PortError> {
         self.ensure_repo(repo)?;
+
         Ok(RefSnapshot {
             default_branch: self.default_branch.clone(),
             refs: self.refs.clone(),
@@ -86,10 +131,12 @@ impl GitMetaReader for SnapshotGitMetaReader {
                 frontier.push(oid);
             }
         }
+
         for depth in 0..=max_delta_depth {
             if frontier.is_empty() {
                 break;
             }
+
             let mut next = Vec::new();
             for oid in frontier {
                 let Some(loc) = self.objects.get(&oid) else {
@@ -103,8 +150,10 @@ impl GitMetaReader for SnapshotGitMetaReader {
                 }
                 found.push(loc.clone());
             }
+
             frontier = next;
         }
+
         Ok(found)
     }
 
@@ -115,6 +164,7 @@ impl GitMetaReader for SnapshotGitMetaReader {
 
     async fn list_pack_headers(&self, repo: &RepoDid) -> Result<Vec<PackMeta>, PortError> {
         self.ensure_repo(repo)?;
+
         Ok(self
             .packs
             .iter()
@@ -133,34 +183,9 @@ impl GitMetaReader for SnapshotGitMetaReader {
         limit: usize,
     ) -> Result<Vec<CommitRow>, PortError> {
         self.ensure_repo(repo)?;
-        if starts.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let stop_set: HashSet<Oid> = stop_at.iter().copied().collect();
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: VecDeque<Oid> = VecDeque::new();
-        for &oid in starts {
-            if seen.insert(oid) {
-                queue.push_back(oid);
-            }
-        }
         let mut out = Vec::new();
-        while let Some(oid) = queue.pop_front() {
-            if out.len() >= limit {
-                break;
-            }
-            let Some(row) = self.commits.get(&oid).cloned() else {
-                continue;
-            };
-            if !stop_set.contains(&oid) {
-                for &parent in &row.parents {
-                    if seen.insert(parent) {
-                        queue.push_back(parent);
-                    }
-                }
-            }
-            out.push(row);
-        }
+        self.visit_commits(starts, stop_at, limit, |row| out.push(row.clone()));
+
         Ok(out)
     }
 
@@ -170,48 +195,43 @@ impl GitMetaReader for SnapshotGitMetaReader {
         query: CommitGraphQuery,
     ) -> Result<CommitGraphPage, PortError> {
         self.ensure_repo(repo)?;
+
         if let Some(tip) = query.tip {
             walk_commit_graph_from_tip(tip, query.cursor, query.limit, |oid| {
                 Ok(self.commits.get(&oid).cloned())
             })
         } else {
+            let limit = query.limit.max(1) as usize;
             let mut all: Vec<&CommitRow> = self.commits.values().collect();
             all.sort_by(|a, b| {
                 b.committer_time
                     .cmp(&a.committer_time)
                     .then_with(|| a.oid.cmp(&b.oid))
             });
-            paginate_commits(
-                query.cursor,
-                query.limit,
-                all.into_iter().map(Ok),
-                |row| row.oid,
-                Clone::clone,
-            )
+
+            let start = match query.cursor {
+                None => 0,
+                Some(cursor) => match all.iter().position(|r| r.oid == cursor) {
+                    Some(idx) => idx + 1,
+                    None => all.len(),
+                },
+            };
+
+            let commits = all[start..]
+                .iter()
+                .take(limit + 1)
+                .map(|&r| r.clone())
+                .collect();
+
+            Ok(CommitGraphPage::from_overfetched(commits, limit))
         }
     }
 
     async fn count_reachable_commits(&self, repo: &RepoDid, tip: Oid) -> Result<u64, PortError> {
         self.ensure_repo(repo)?;
-        if !self.commits.contains_key(&tip) {
-            return Ok(0);
-        }
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: VecDeque<Oid> = VecDeque::new();
-        seen.insert(tip);
-        queue.push_back(tip);
         let mut count = 0u64;
-        while let Some(oid) = queue.pop_front() {
-            let Some(row) = self.commits.get(&oid) else {
-                continue;
-            };
-            count += 1;
-            for &parent in &row.parents {
-                if seen.insert(parent) {
-                    queue.push_back(parent);
-                }
-            }
-        }
+        self.visit_commits(&[tip], &[], usize::MAX, |_| count += 1);
+
         Ok(count)
     }
 }

@@ -22,13 +22,9 @@ use crate::http_types::{
     apply_link_token_security_headers,
 };
 
-pub(super) const PUBLIC_MUTABLE_CACHE_CONTROL: &str =
-    "public, max-age=15, stale-while-revalidate=60";
+const PUBLIC_MUTABLE_CACHE_CONTROL: &str = "public, max-age=15, stale-while-revalidate=60";
 
-pub(super) const fn json_read_cache_control(
-    visibility: Visibility,
-    immutable: bool,
-) -> &'static str {
+const fn json_read_cache_control(visibility: Visibility, immutable: bool) -> &'static str {
     match (visibility, immutable) {
         (Visibility::Public, true) => IMMUTABLE_CACHE_CONTROL,
         (Visibility::Public, false) => PUBLIC_MUTABLE_CACHE_CONTROL,
@@ -36,21 +32,21 @@ pub(super) const fn json_read_cache_control(
     }
 }
 
-pub(super) const fn git_read_cache_control(visibility: Visibility) -> &'static str {
+const fn git_read_cache_control(visibility: Visibility) -> &'static str {
     match visibility {
         Visibility::Public => "no-cache",
         Visibility::Private => "no-store",
     }
 }
 
-pub(super) fn unknown_xrpc_method(req: &CoreRequest, nsid: &str) -> WireError {
+fn unknown_xrpc_method(req: &CoreRequest, nsid: &str) -> WireError {
     WireError::not_found(format!("unknown XRPC method: {} /xrpc/{nsid}", req.method))
 }
 
 /// Authenticates a repo-scoped XRPC procedure (optionally rejecting blocked
 /// callers up front) and resolves the target [`HostedRepo`] using
 /// `spec.not_found`.
-pub(super) async fn auth_and_load_repo(
+async fn auth_and_load_repo(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -61,6 +57,7 @@ pub(super) async fn auth_and_load_repo(
     if check_blocked {
         policy::ensure_not_blocked(svc, &auth.issuer).await?;
     }
+
     let hosted = svc
         .registry
         .get_repo(repo_did)
@@ -76,6 +73,7 @@ pub async fn handle_xrpc_http(svc: &KnotService, req: &CoreRequest, nsid: &str) 
     if req.method == Method::OPTIONS {
         return CoreResponse::cors_preflight();
     }
+
     let mut resp = dispatch_xrpc(svc, req, nsid)
         .await
         .unwrap_or_else(|err| CoreResponse::wire_error(&err));

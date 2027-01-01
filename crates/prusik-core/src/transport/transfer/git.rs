@@ -58,6 +58,7 @@ fn encode_sideband_data_pkt(slice: &[u8]) -> Bytes {
     push_hex_len(&mut out, slice.len() + 5);
     out.push(SidebandChannel::Data.as_byte());
     out.extend_from_slice(slice);
+
     Bytes::from(out)
 }
 
@@ -102,6 +103,7 @@ pub fn frame_git_pack_stream(raw_stream: ByteStream, framing: GitPackStreamFrami
 
                     let take = pending.len().min(max_chunk);
                     let slice = pending.split_to(take);
+
                     Some((
                         Ok(encode_sideband_data_pkt(&slice)),
                         PackFrameState::Data { stream, pending },
@@ -225,6 +227,7 @@ pub fn format_git_upload_archive_response(archive_bytes: &[u8]) -> CoreResponse 
 fn git_bytes_response(content_type: &'static str, body: impl Into<Bytes>) -> CoreResponse {
     let mut resp = CoreResponse::bytes(StatusCode::OK, content_type, body);
     apply_git_no_cache_headers(&mut resp.headers);
+
     resp
 }
 
@@ -236,6 +239,7 @@ fn git_stream_response(content_type: &'static str, body: CoreBody) -> CoreRespon
     }
     .with_static_header(header::CONTENT_TYPE, content_type);
     apply_git_no_cache_headers(&mut resp.headers);
+
     resp
 }
 
@@ -263,6 +267,7 @@ fn decode_git_request_body(req: &CoreRequest, limit: usize) -> CoreResult<Bytes>
     let is_gzip = req
         .header_str(&header::CONTENT_ENCODING)
         .is_some_and(|enc| enc.trim().eq_ignore_ascii_case("gzip"));
+
     if is_gzip {
         Ok(Bytes::from(gunzip_bounded(&req.body, limit)?))
     } else if req.body.len() > limit {
@@ -295,6 +300,7 @@ fn parse_upload_archive_args(
                 let Some(arg) = line.strip_prefix("argument ") else {
                     continue;
                 };
+
                 if let Some(fmt) = arg.strip_prefix("--format=") {
                     format = ArchiveFormat::parse_git(fmt).map_err(|err| err.to_string())?;
                 } else if let Some(pfx) = arg.strip_prefix("--prefix=") {
@@ -312,6 +318,7 @@ fn parse_upload_archive_args(
     }
 
     let refspec = treeish.ok_or_else(|| "missing tree-ish argument".to_owned())?;
+
     Ok((format, prefix, refspec))
 }
 
@@ -321,13 +328,14 @@ fn archive_nack(reason: &str) -> CoreResponse {
         truncate_utf8(reason, MAX_PKT_DATA - "NACK \n".len()).replace(['\r', '\n', '\0'], " ");
     write_line_truncated(&mut out, &format!("NACK {clean}"));
     write_flush(&mut out);
+
     git_bytes_response(UPLOAD_ARCHIVE_RESULT_MIME, out)
 }
 
 // Git Smart HTTP handlers.
 
 /// `GET /{did}[/{name}]/info/refs?service=git-upload-pack|git-receive-pack`
-pub(super) async fn handle_git_info_refs(
+pub async fn handle_git_info_refs(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -349,6 +357,7 @@ pub(super) async fn handle_git_info_refs(
     }
 
     let git_proto = req.header_str(&GIT_PROTOCOL_HEADER);
+
     match git_transfer::advertise_info_refs(svc, &target.repo, service, git_proto).await {
         Ok((content_type, body)) => git_bytes_response(content_type, body),
         Err(err) => CoreResponse::wire_error(&err),
@@ -356,7 +365,7 @@ pub(super) async fn handle_git_info_refs(
 }
 
 /// `POST /{did}[/{name}]/git-upload-pack`
-pub(super) async fn handle_git_upload_pack(
+pub async fn handle_git_upload_pack(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -365,6 +374,7 @@ pub(super) async fn handle_git_upload_pack(
     if let Err(resp) = authorize_read(svc, req, &target, TransferSurface::Git, auth).await {
         return resp;
     }
+
     let body = match decode_git_request_body(req, MAX_UPLOAD_PACK_REQUEST_BYTES) {
         Ok(b) => b,
         Err(err) => return CoreResponse::wire_error(&err),
@@ -383,7 +393,7 @@ pub(super) async fn handle_git_upload_pack(
 }
 
 /// `POST /{did}[/{name}]/git-receive-pack`
-pub(super) async fn handle_git_receive_pack(
+pub async fn handle_git_receive_pack(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,
@@ -400,11 +410,12 @@ pub(super) async fn handle_git_receive_pack(
     };
 
     let outcome = git_transfer::execute_receive_pack(svc, &target.repo, &pusher, body).await;
+
     receive_pack_outcome_response(outcome)
 }
 
 /// `POST /{did}[/{name}]/git-upload-archive`
-pub(super) async fn handle_git_upload_archive(
+pub async fn handle_git_upload_archive(
     svc: &KnotService,
     req: &CoreRequest,
     target: ResolvedGitTarget,

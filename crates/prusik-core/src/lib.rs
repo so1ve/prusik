@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Cloud-agnostic Tangled 1.0 Knot service orchestrator.
 //!
-//! Wires `prusik-atproto`, `prusik-git`, `prusik-reads`, integrated social
-//! record validation ([`social`]), and built-in Git LFS support behind a single
-//! framework-agnostic HTTP entrypoint ([`KnotService::handle_http`]), shared
-//! compute executors ([`domain::compute`]), unified per-repo maintenance
-//! ([`domain::maintenance`]), firehose replay helpers ([`store::firehose`]),
-//! and thin transport entrypoints ([`transport`]).
+//! [`KnotService::handle_http`] serves Git, Git LFS, and social records.
+//! Native and WASM hosts share compute executors, repository maintenance
+//! ([`run_repo_maintenance_tick`]), firehose replay
+//! ([`subscribe_replay_frames`]), and route classification
+//! ([`classify_http_route`]).
 //!
 //! Contains zero runtime/server dependencies (`axum`, `tokio`, `worker`) and
 //! compiles cleanly on both native multi-threaded targets (`Send + Sync`) and
@@ -14,11 +13,11 @@
 
 mod access;
 mod config;
-pub mod domain;
+mod domain;
 mod http_types;
-pub mod social;
-pub mod store;
-pub mod transport;
+mod social;
+mod store;
+mod transport;
 
 use std::sync::Arc;
 
@@ -26,23 +25,38 @@ pub use config::{
     DEFAULT_COMPUTE_OFFLOAD_THRESHOLD_BYTES, KnotConfig, KnotSettings, RuntimeProfile,
     resolve_plc_directory_url,
 };
+pub use domain::compute::{
+    ComputeContext, execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
+    execute_remote_sync, execute_upload_pack,
+};
+pub use domain::identity::KNOT_VERSION;
 pub use domain::maintenance::{
     MaintenanceTickOutcome, flush_repo_outbox, run_repo_maintenance_tick,
 };
 pub use http_types::{
     ComputeStreamSpec, CoreBody, CoreRequest, CoreResponse, CoreResult, GitPackStreamFraming,
-    GitPackStreamSpec, apply_git_no_cache_headers, finalize_response,
+    GitPackStreamSpec, ResolvedCoreBody, apply_git_no_cache_headers, finalize_response,
+    resolve_core_body,
 };
 use prusik_atproto::IdentityCache;
 use prusik_git::PackObjectReader;
 use prusik_ports::{
     Clock, Entropy, FirehoseHub, GitMetaReader, GitObjectReader, HostedRepo, HttpClient,
-    ObjectStore, RegistryStore, RepoMetaStore, Signer,
+    ObjectStore, RefUpdate, RegistryStore, RepoMetaStore, Signer,
 };
 use prusik_protocol::xrpc::{XrpcAuth, XrpcClient, XrpcError};
 use prusik_reads::{GitReadEngine, SignatureVerifier};
 use prusik_types::{AccountDid, KnotId, RepoDid, Tid, TidClock, UnixSeconds, WireError};
-pub use transport::transfer::frame_git_pack_stream;
+pub use store::firehose::{FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames};
+pub use transport::ssh_gateway::resolve_ssh_repo_access;
+pub use transport::transfer::{
+    MAX_UPLOAD_PACK_REQUEST_BYTES, RECEIVE_PACK_REQUEST_MIME, StreamingReceivePackPlan,
+    UPLOAD_PACK_REQUEST_MIME, commit_streaming_receive_pack, format_git_upload_archive_response,
+    frame_git_pack_stream, prepare_streaming_receive_pack,
+};
+pub use transport::{
+    HttpRouteClass, HttpRouteKind, classify_http_route, format_xrpc_archive_response,
+};
 use url::Url;
 
 /// Default maximum archive size in bytes for native server / compute
@@ -76,8 +90,8 @@ pub struct KnotService {
     pub entropy: Arc<dyn Entropy>,
     pub signer: Arc<dyn Signer>,
     pub identities: Arc<IdentityCache>,
-    pub(crate) signing_keys: Arc<domain::signature::SigningKeyCache>,
-    pub(crate) tid_clock: TidClock,
+    signing_keys: Arc<domain::signature::SigningKeyCache>,
+    tid_clock: TidClock,
 }
 
 impl KnotService {
@@ -105,7 +119,7 @@ impl KnotService {
             entropy: ports.entropy,
             signer: ports.signer,
             identities,
-            signing_keys: Arc::new(domain::signature::SigningKeyCache::new()),
+            signing_keys: Arc::new(domain::signature::SigningKeyCache::default()),
             tid_clock,
         })
     }
@@ -153,7 +167,7 @@ impl KnotService {
 
     /// Parses `raw_url` and constructs an [`XrpcClient`], logging a warning and
     /// returning `None` on malformed URLs.
-    pub(crate) fn xrpc_from_str(&self, raw_url: &str, context: &str) -> Option<XrpcClient<'_>> {
+    fn xrpc_from_str(&self, raw_url: &str, context: &str) -> Option<XrpcClient<'_>> {
         let base_url = match Url::parse(raw_url) {
             Ok(url) => url,
             Err(err) => {
@@ -166,6 +180,7 @@ impl KnotService {
                 return None;
             }
         };
+
         match self.xrpc(base_url) {
             Ok(client) => Some(client),
             Err(err) => {
@@ -192,32 +207,33 @@ impl KnotService {
         }
     }
 
-    pub(crate) fn now_unix_seconds(&self) -> UnixSeconds {
+    fn now_unix_seconds(&self) -> UnixSeconds {
         UnixSeconds::new(self.clock.now_unix_seconds())
     }
 
-    pub(crate) fn now_rfc3339(&self) -> String {
+    fn now_rfc3339(&self) -> String {
         self.now_unix_seconds().to_rfc3339_utc()
     }
 
-    pub(crate) fn next_tid(&self) -> Tid {
+    fn next_tid(&self) -> Tid {
         self.tid_clock.next(self.clock.now_unix_micros())
     }
 
-    pub(crate) fn next_tid_after(&self, prev: Option<Tid>) -> Tid {
+    fn next_tid_after(&self, prev: Option<Tid>) -> Tid {
         let now = self.clock.now_unix_micros();
         let floor = match prev {
             Some(p) => now.max(p.timestamp_micros().saturating_add(1)),
             None => now,
         };
+
         self.tid_clock.next(floor)
     }
 
-    pub(crate) fn is_admin(&self, actor: &AccountDid) -> bool {
+    fn is_admin(&self, actor: &AccountDid) -> bool {
         self.config.admins.iter().any(|admin| admin == actor)
     }
 
-    pub(crate) fn ssh_gateway_secret(&self) -> Option<&str> {
+    fn ssh_gateway_secret(&self) -> Option<&str> {
         self.config
             .ssh_gateway_secret
             .as_deref()
@@ -226,7 +242,7 @@ impl KnotService {
 
     /// Enforces configured per-repository and per-owner storage byte quotas
     /// before accepting incoming pack, LFS, or blob writes.
-    pub(crate) async fn enforce_storage_quota(
+    async fn enforce_storage_quota(
         &self,
         repo: &HostedRepo,
         incoming_bytes: u64,
@@ -235,6 +251,7 @@ impl KnotService {
         if quota.max_repo_bytes.is_none() && quota.max_owner_bytes.is_none() {
             return Ok(());
         }
+
         if quota.max_repo_bytes.is_some() {
             let current = self.meta.storage_usage(&repo.did).await?;
             let projected = current.total_bytes().saturating_add(incoming_bytes);
@@ -244,6 +261,7 @@ impl KnotService {
                 )));
             }
         }
+
         if quota.max_owner_bytes.is_some() {
             let current_owner = self.registry.owner_storage_bytes(&repo.owner).await?;
             let projected = current_owner.saturating_add(incoming_bytes);
@@ -259,7 +277,7 @@ impl KnotService {
 
     /// Best-effort sync of a repository's exact `StorageUsage::total_bytes`
     /// into [`RegistryStore::update_repo_storage_bytes`].
-    pub(crate) async fn sync_repo_storage_bytes(&self, repo: &RepoDid) {
+    async fn sync_repo_storage_bytes(&self, repo: &RepoDid) {
         match self.meta.storage_usage(repo).await {
             Ok(usage) => {
                 if let Err(err) = self
@@ -284,13 +302,43 @@ impl KnotService {
         }
     }
 
-    pub(crate) async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
+    async fn hosted_repo(&self, repo: &RepoDid) -> CoreResult<HostedRepo> {
+        self.registry
+            .get_repo(repo)
+            .await?
+            .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))
+    }
+
+    async fn notify_git_ref_updates(
+        &self,
+        repo: &HostedRepo,
+        pusher: &AccountDid,
+        updates: &[RefUpdate],
+        push_options: &[String],
+    ) -> Vec<String> {
+        store::commit::emit_push_event_best_effort(
+            self,
+            &repo.did,
+            repo.visibility,
+            pusher,
+            updates,
+            push_options,
+        )
+        .await;
+
+        domain::spindle::notify_spindle_push_best_effort(self, repo, pusher, updates, push_options)
+            .await
+    }
+
+    async fn list_all_hosted_repos(&self) -> CoreResult<Vec<HostedRepo>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+
         loop {
             let page = self.registry.list_repos(cursor.as_deref(), 500).await?;
             let empty = page.repos.is_empty();
             all.extend(page.repos);
+
             match page.next_cursor {
                 Some(next) if !empty && Some(&next) != cursor.as_ref() => cursor = Some(next),
                 _ => break,
@@ -300,8 +348,9 @@ impl KnotService {
         Ok(all)
     }
 
-    pub(crate) fn pack_reader(&self, repo: &HostedRepo) -> PackObjectReader {
+    fn pack_reader(&self, repo: &HostedRepo) -> PackObjectReader {
         let dyn_meta: Arc<dyn GitMetaReader> = Arc::clone(&self.meta) as Arc<dyn GitMetaReader>;
+
         PackObjectReader::new(
             repo.did.clone(),
             repo.object_format,
@@ -311,10 +360,11 @@ impl KnotService {
         )
     }
 
-    pub(crate) fn read_engine(&self, repo: &HostedRepo) -> GitReadEngine {
+    fn read_engine(&self, repo: &HostedRepo) -> GitReadEngine {
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let reader: Arc<dyn GitObjectReader> = Arc::new(self.pack_reader(repo));
         let meta: Arc<dyn GitMetaReader> = Arc::clone(&self.meta) as Arc<dyn GitMetaReader>;
+
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let verifier: Arc<dyn SignatureVerifier> =
             Arc::new(domain::signature::KnotSignatureVerifier::new(
@@ -325,6 +375,7 @@ impl KnotService {
                 Arc::clone(&self.identities),
                 Arc::clone(&self.signing_keys),
             ));
+
         GitReadEngine::new(repo.did.clone(), reader, meta)
             .with_clock(Arc::clone(&self.clock))
             .with_budgets(self.config.read_budgets)

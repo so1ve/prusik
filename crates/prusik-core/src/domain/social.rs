@@ -20,12 +20,11 @@ use crate::KnotService;
 use crate::access::policy;
 use crate::domain::spaces;
 use crate::http_types::CoreResult;
-use crate::social::acl::contributes;
 use crate::social::{
     COLLABORATOR_COLLECTION, ClaimedBlob, INDEXER_ALLOW_COLLECTION, INDEXER_BLOCKS_COLLECTION,
     PreparedRecordWrite, SocialActor, SubmitPatchInput, TICKET_COLLECTION, WriteRecordInput,
-    blob_object_key, plan_create_record, plan_delete_record, plan_put_record, plan_submit_patch,
-    validate_upload_blob,
+    blob_object_key, contributes, plan_create_record, plan_delete_record, plan_put_record,
+    plan_submit_patch, validate_upload_blob,
 };
 use crate::store::commit::CommitOptions;
 use crate::store::publish;
@@ -82,29 +81,19 @@ pub enum RecordWriteOutcome {
 }
 
 impl RecordWriteOutcome {
-    fn no_op(repo: &RepoDid, address: &RecordAddress, cid: RecordCid) -> Self {
-        Self::Created(CreateRecordOut {
-            uri: address.at_uri(repo).as_str().to_owned(),
-            cid: cid.to_string(),
-            commit: None,
-            validation_status: Some("valid".to_owned()),
-            change_id: None,
-        })
-    }
-
-    fn committed(
+    fn created(
         repo: &RepoDid,
         address: &RecordAddress,
         cid: RecordCid,
-        head: &CommitHead,
+        head: Option<&CommitHead>,
         change_id: Option<String>,
     ) -> Self {
         Self::Created(CreateRecordOut {
             uri: address.at_uri(repo).as_str().to_owned(),
             cid: cid.to_string(),
-            commit: Some(CommitMeta {
-                cid: head.cid.to_string(),
-                rev: head.rev.as_str().to_owned(),
+            commit: head.map(|h| CommitMeta {
+                cid: h.cid.to_string(),
+                rev: h.rev.as_str().to_owned(),
             }),
             validation_status: Some("valid".to_owned()),
             change_id,
@@ -204,6 +193,7 @@ pub async fn upload_and_register_blob(
             },
         )
         .await?;
+
     svc.sync_repo_storage_bytes(&hosted.did).await;
 
     Ok(UploadBlobOut { blob: claimed })
@@ -227,6 +217,7 @@ pub async fn upload_blob(
             || svc.is_admin(actor)
             || standing.role.can_push()
             || (hosted.visibility == Visibility::Public && contributes(&standing)));
+
     if !allowed {
         return Err(WireError::forbidden(
             "actor is not permitted to upload blobs to this repository",
@@ -395,9 +386,13 @@ async fn try_write_repo_record_once(
     }
 
     match prepared_write {
-        PreparedRecordWrite::NoOpExisting { address, cid } => {
-            Ok(RecordWriteOutcome::no_op(&hosted.did, &address, cid))
-        }
+        PreparedRecordWrite::NoOpExisting { address, cid } => Ok(RecordWriteOutcome::created(
+            &hosted.did,
+            &address,
+            cid,
+            None,
+            None,
+        )),
         PreparedRecordWrite::Write(plan) => {
             let publish = plan
                 .manifest_effects
@@ -408,6 +403,7 @@ async fn try_write_repo_record_once(
             } else {
                 hosted.visibility
             };
+
             let repo_patch = plan.manifest_effects.and_then(|effects| {
                 (effects.policy.is_some() || effects.publish || effects.description.is_some())
                     .then_some(RepoPatch {
@@ -477,6 +473,7 @@ async fn try_write_repo_record_once(
                 if collection_str == COLLABORATOR_COLLECTION {
                     return Ok(RecordWriteOutcome::Empty);
                 }
+
                 return Ok(RecordWriteOutcome::Deleted(DeleteRecordOut {
                     commit: Some(CommitMeta {
                         cid: committed.head.cid.to_string(),
@@ -490,11 +487,11 @@ async fn try_write_repo_record_once(
                 .cid
                 .ok_or_else(|| WireError::internal("missing cid on put/create write"))?;
 
-            Ok(RecordWriteOutcome::committed(
+            Ok(RecordWriteOutcome::created(
                 &hosted.did,
                 &plan.address,
                 cid,
-                &committed.head,
+                Some(&committed.head),
                 committed.last_change_id,
             ))
         }
@@ -530,9 +527,13 @@ pub async fn submit_patch(
     .await?;
 
     match prepared {
-        PreparedRecordWrite::NoOpExisting { address, cid } => {
-            Ok(RecordWriteOutcome::no_op(&hosted.did, &address, cid))
-        }
+        PreparedRecordWrite::NoOpExisting { address, cid } => Ok(RecordWriteOutcome::created(
+            &hosted.did,
+            &address,
+            cid,
+            None,
+            None,
+        )),
         PreparedRecordWrite::Write(plan) => {
             let current_refs = svc.meta.list_refs(&hosted.did).await?;
             let mut ref_updates: Vec<RefUpdate> = Vec::with_capacity(plan.keep_refs.len());
@@ -567,11 +568,11 @@ pub async fn submit_patch(
                 .cid
                 .ok_or_else(|| WireError::internal("missing patch record cid"))?;
 
-            Ok(RecordWriteOutcome::committed(
+            Ok(RecordWriteOutcome::created(
                 &hosted.did,
                 &plan.address,
                 cid,
-                &committed.head,
+                Some(&committed.head),
                 committed.last_change_id,
             ))
         }

@@ -14,11 +14,9 @@ use prusik_protocol::xrpc::types::{
 use prusik_protocol::xrpc::{
     NotifyLeaseChanged, NotifySpaceDeleted, NotifyWrite, XrpcClient, XrpcEndpoint, XrpcError,
 };
-use prusik_types::{AccountDid, RepoDid, ServiceDid, UnixSeconds, Visibility};
+use prusik_types::{AccountDid, RecordCid, RepoDid, ServiceDid, UnixSeconds, Visibility};
 
-use super::commit::{
-    self, CommitNotification, CommitOptions, CommittedPush, CommittedRecords, RefsPushCommit,
-};
+use super::commit::{self, CommitNotification, CommitOptions, CommittedRecords, RefsPushCommit};
 use crate::KnotService;
 use crate::access::policy;
 use crate::http_types::CoreResult;
@@ -70,6 +68,7 @@ async fn enqueue_notify_retry_best_effort(svc: &KnotService, job: NotifyRetryJob
     let Some(queue) = &svc.config.notify_retry else {
         return;
     };
+
     let url = job.url.clone();
     let lxm = job.lxm.clone();
     let repo_did = job.repo_did.clone();
@@ -94,6 +93,7 @@ pub async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
     body_json: String,
 ) -> Option<HttpResponse> {
     let target_url = client.endpoint_url::<E>(None);
+
     match client
         .post_json_raw::<E>(
             Bytes::copy_from_slice(body_json.as_bytes()),
@@ -113,6 +113,7 @@ pub async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
                         status = status.as_u16(),
                         "outbound notify webhook returned non-success status"
                     );
+
                     is_retryable_notify_status(*status)
                 }
                 XrpcError::Transport(port_err) => {
@@ -124,6 +125,7 @@ pub async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
                         error = %port_err,
                         "best-effort outbound notify webhook delivery failed"
                     );
+
                     !matches!(
                         port_err,
                         PortError::BlockedHost(_) | PortError::InvalidInput(_)
@@ -138,9 +140,11 @@ pub async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
                         error = %err,
                         "failed to sign outbound notify webhook request"
                     );
+
                     false
                 }
             };
+
             if retryable {
                 enqueue_notify_retry_best_effort(
                     svc,
@@ -155,6 +159,7 @@ pub async fn post_notify_xrpc_best_effort<E: XrpcEndpoint>(
                 )
                 .await;
             }
+
             None
         }
     }
@@ -170,6 +175,7 @@ pub async fn deliver_notify_webhook_best_effort<E: XrpcEndpoint>(
     let Some(client) = svc.xrpc_from_str(target.endpoint, E::NSID) else {
         return;
     };
+
     let _ = post_notify_xrpc_best_effort::<E>(svc, &client, target, body_json.to_owned()).await;
 }
 
@@ -194,6 +200,7 @@ async fn deliver_to_leases_and_spindle<E: XrpcEndpoint>(
         {
             continue;
         }
+
         for endpoint in notify_endpoints_for_service(svc, &lease.indexer).await {
             deliver_notify_webhook_best_effort::<E>(
                 svc,
@@ -226,40 +233,49 @@ async fn deliver_to_leases_and_spindle<E: XrpcEndpoint>(
     }
 }
 
+async fn load_active_leases_and_spindle(
+    svc: &KnotService,
+    repo: &RepoDid,
+    prune_expired: bool,
+    context: &'static str,
+) -> (Vec<SpaceLease>, u64, Option<ServiceDid>) {
+    let now = svc.now_unix_seconds();
+    let (active_leases, max_lease_version) = match svc.meta.list_leases(repo).await {
+        Ok(leases) => {
+            if prune_expired && leases.iter().any(|l| l.expires_at <= now) {
+                policy::prune_expired_leases_best_effort(svc, repo, now).await;
+            }
+
+            let max_ver = leases.iter().map(|l| l.lease_version).max().unwrap_or(0);
+            let active = leases.into_iter().filter(|l| l.expires_at > now).collect();
+
+            (active, max_ver)
+        }
+        Err(err) => {
+            tracing::warn!(repo = %repo, context, error = %err, "failed to list repo leases");
+            (Vec::new(), 0)
+        }
+    };
+
+    let spindle = match policy::repo_spindle_did(svc, repo).await {
+        Ok(spindle) => spindle,
+        Err(err) => {
+            tracing::warn!(repo = %repo, context, error = %err, "failed to read repo spindle");
+            None
+        }
+    };
+
+    (active_leases, max_lease_version, spindle)
+}
+
 /// Best-effort outbound `org.tangled.space.notifyWrite` delivery for private
 /// repositories to all actively leased, non-blocked indexers (inline CAR
 /// blocks <= 64 KiB) and the repository's configured spindle (bare notice).
 ///
 /// Strictly never touches [`prusik_ports::FirehoseHub`].
 pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &CommitNotification) {
-    let now = svc.now_unix_seconds();
-    let leases = match svc.meta.list_leases(repo).await {
-        Ok(leases) => leases,
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "failed to list repo leases for notifyWrite"
-            );
-            Vec::new()
-        }
-    };
-    if leases.iter().any(|l| l.expires_at <= now) {
-        policy::prune_expired_leases_best_effort(svc, repo, now).await;
-    }
-    let active_leases: Vec<SpaceLease> =
-        leases.into_iter().filter(|l| l.expires_at > now).collect();
-    let spindle = match policy::repo_spindle_did(svc, repo).await {
-        Ok(spindle) => spindle,
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "failed to read repo spindle for notifyWrite"
-            );
-            None
-        }
-    };
+    let (active_leases, _, spindle) =
+        load_active_leases_and_spindle(svc, repo, true, "notifyWrite").await;
     if active_leases.is_empty() && spindle.is_none() {
         return;
     }
@@ -269,6 +285,7 @@ pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &Co
         .iter()
         .filter_map(|op| {
             let (collection, rkey) = op.path.split_once('/')?;
+
             Some(NotifyWriteOp {
                 action: op.action.as_str().to_owned(),
                 collection: collection.to_owned(),
@@ -302,6 +319,7 @@ pub async fn notify_private_write(svc: &KnotService, repo: &RepoDid, notify: &Co
     } else {
         None
     };
+
     let indexer_body = inline_json.as_deref().unwrap_or(bare_json.as_str());
     let blocked = if active_leases.is_empty() {
         None
@@ -340,12 +358,14 @@ pub async fn notify_lease_changed(
     if endpoints.is_empty() {
         return;
     }
+
     let Ok(body_json) = serde_json::to_string(&NotifyLeaseChangedInput {
         spaces: vec![repo.clone()],
         version,
     }) else {
         return;
     };
+
     for endpoint in endpoints {
         deliver_notify_webhook_best_effort::<NotifyLeaseChanged>(
             svc,
@@ -390,33 +410,9 @@ pub async fn snapshot_space_deletion_state(
     svc: &KnotService,
     repo: &RepoDid,
 ) -> SpaceDeletionState {
-    let now = svc.now_unix_seconds();
-    let (active_leases, max_lease_version) = match svc.meta.list_leases(repo).await {
-        Ok(leases) => {
-            let max_ver = leases.iter().map(|l| l.lease_version).max().unwrap_or(0);
-            let active = leases.into_iter().filter(|l| l.expires_at > now).collect();
-            (active, max_ver)
-        }
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "failed to list repo leases before deleting private space"
-            );
-            (Vec::new(), 0)
-        }
-    };
-    let spindle = match policy::repo_spindle_did(svc, repo).await {
-        Ok(spindle) => spindle,
-        Err(err) => {
-            tracing::warn!(
-                repo = %repo,
-                error = %err,
-                "failed to read repo spindle before deleting private space"
-            );
-            None
-        }
-    };
+    let (active_leases, max_lease_version, spindle) =
+        load_active_leases_and_spindle(svc, repo, false, "space deletion").await;
+
     SpaceDeletionState {
         active_leases,
         max_lease_version,
@@ -439,9 +435,11 @@ pub async fn deliver_space_deleted_notices(
         "space deleted",
     )
     .await;
+
     if state.active_leases.is_empty() && state.spindle.is_none() {
         return;
     }
+
     let Ok(body_json) = serde_json::to_string(&NotifySpaceDeletedInput {
         space: repo.clone(),
         version,
@@ -478,6 +476,7 @@ pub async fn commit_records_and_notify(
     if committed.visibility == Visibility::Private {
         notify_private_write(svc, repo, &committed.notify).await;
     }
+
     Ok(committed)
 }
 
@@ -489,12 +488,13 @@ pub async fn commit_refs_push_and_notify(
     repo: &RepoDid,
     visibility: Visibility,
     push: RefsPushCommit,
-) -> CoreResult<CommittedPush> {
-    let committed = commit::commit_refs_push(svc, repo, visibility, push).await?;
-    if committed.visibility == Visibility::Private {
-        notify_private_write(svc, repo, &committed.notify).await;
+) -> CoreResult<RecordCid> {
+    let (refs_cid, notify) = commit::commit_refs_push(svc, repo, visibility, push).await?;
+    if visibility == Visibility::Private {
+        notify_private_write(svc, repo, &notify).await;
     }
-    Ok(committed)
+
+    Ok(refs_cid)
 }
 
 /// Atomically commits custom ATProto `writes` alongside Git `ref_updates`

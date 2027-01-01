@@ -22,11 +22,9 @@ use super::acl::{
 };
 use super::blobs::{ClaimedBlob, verify_blob_admission};
 use super::records::{
-    ArtifactDraft, ArtifactRecord, CollaboratorRecord, CommentDraft, CommentRecord,
-    IndexerAllowDraft, IndexerAllowRecord, IndexerBlocksDraft, IndexerBlocksRecord, LabelDefDraft,
-    LabelDefRecord, LabelToken, ManifestEffects, ManifestRecord, ManifestUpdateInput,
-    ReactionDraft, ReactionRecord, StrongRef, StrongRefIn, TargetBranch, TicketDraft, TicketRecord,
-    TicketState, decode_indexer_blocks,
+    ArtifactRecord, CollaboratorRecord, CommentRecord, IndexerAllowRecord, IndexerBlocksRecord,
+    LabelDefRecord, LabelToken, ManifestEffects, ManifestRecord, ReactionRecord, StrongRef,
+    StrongRefIn, TargetBranch, TicketRecord, TicketState, decode_indexer_blocks,
 };
 use super::{
     SELF_RKEY, SocialCollection, SocialResult, artifact_collection, comment_collection,
@@ -95,8 +93,9 @@ impl RecordWritePlan {
         }
     }
 
-    pub(crate) fn put(address: RecordAddress, body: RecordBody, swap: SwapCondition) -> Self {
+    pub fn put(address: RecordAddress, body: RecordBody, swap: SwapCondition) -> Self {
         let cid = body.cid();
+
         Self::new(
             address,
             Some(cid),
@@ -108,26 +107,26 @@ impl RecordWritePlan {
         )
     }
 
-    pub(crate) fn delete(address: RecordAddress, swap: SwapCondition) -> Self {
+    fn delete(address: RecordAddress, swap: SwapCondition) -> Self {
         Self::new(address, None, swap, RecordWriteKind::Delete)
     }
 
-    pub(crate) fn with_social(mut self, social: Option<SocialRecordMeta>) -> Self {
+    pub fn with_social(mut self, social: Option<SocialRecordMeta>) -> Self {
         self.write.social = social;
         self
     }
 
-    pub(crate) fn with_manifest_effects(mut self, effects: Option<ManifestEffects>) -> Self {
+    fn with_manifest_effects(mut self, effects: Option<ManifestEffects>) -> Self {
         self.manifest_effects = effects;
         self
     }
 
-    pub(crate) fn with_keep_refs(mut self, keep_refs: Vec<(RefName, Oid)>) -> Self {
+    pub fn with_keep_refs(mut self, keep_refs: Vec<(RefName, Oid)>) -> Self {
         self.keep_refs = keep_refs;
         self
     }
 
-    pub(crate) fn into_prepared(self) -> PreparedRecordWrite {
+    pub fn into_prepared(self) -> PreparedRecordWrite {
         PreparedRecordWrite::Write(Box::new(self))
     }
 }
@@ -202,7 +201,7 @@ fn read_created_at(body: &[u8], fallback_now: UnixSeconds) -> String {
 
 // Meta store lookup helpers
 
-pub(super) async fn load_live_social(
+pub async fn load_live_social(
     meta: &dyn RepoMetaStore,
     repo: &RepoDid,
     collection: &RecordCollection,
@@ -218,6 +217,7 @@ pub(super) async fn load_live_social(
         }
     };
     let entry = meta.get_social_entry(repo, collection, rkey).await?;
+
     if let Some(ref e) = entry
         && e.erased
     {
@@ -226,6 +226,7 @@ pub(super) async fn load_live_social(
             collection_noun(collection.as_str())
         )));
     }
+
     let stored = meta
         .record(repo, collection, rkey)
         .await?
@@ -248,6 +249,7 @@ async fn verify_strong_ref_live(
         true,
     )
     .await?;
+
     if stored.cid != reference.cid {
         return Err(WireError::invalid_request(format!(
             "The {what}'s strongRef CID is {}, but the record at {} now has version {}",
@@ -276,12 +278,15 @@ async fn vet_ticket_scope(
             )));
         }
     }
+
     if let Some(tokens) = tangled_labels {
         let col = label_def_collection();
         let checked = try_join_all(tokens.iter().map(|token| {
             let col = &col;
+
             async move {
                 let rkey = RecordRkey::composed(token.key.clone());
+
                 try_join(
                     meta.get_social_entry(repo, col, &rkey),
                     meta.record(repo, col, &rkey),
@@ -300,6 +305,7 @@ async fn vet_ticket_scope(
                     token.key.as_str()
                 )));
             }
+
             if record.is_none() {
                 return Err(WireError::invalid_request(format!(
                     "tangledLabels cites {}, which isn't a label def on this repository",
@@ -392,6 +398,7 @@ fn finish_social_edit(
             cid: target.current.cid,
         };
     }
+
     let social = target.entry.map(|e| SocialRecordMeta {
         author: e.author,
         parent: e.parent,
@@ -412,6 +419,7 @@ async fn find_existing_reaction(
 ) -> SocialResult<Option<(RecordAddress, RecordCid)>> {
     let col = reaction_collection();
     let existing_entries = meta.list_social_entries(repo, &col).await?;
+
     for entry in existing_entries {
         if entry.erased || entry.author != *actor || entry.parent.as_deref() != Some(parent) {
             continue;
@@ -438,6 +446,7 @@ async fn ensure_label_def_slot_available(
     address: &RecordAddress,
 ) -> SocialResult<()> {
     let uri = address.at_uri(repo);
+
     match meta
         .get_social_entry(repo, address.collection(), address.rkey())
         .await?
@@ -562,6 +571,7 @@ impl<'a> WriteCtx<'a> {
             SocialAction::Edit,
             true,
         )?;
+
         let uri = address.at_uri(self.repo);
         let current = self
             .meta
@@ -597,15 +607,21 @@ impl<'a> WriteCtx<'a> {
                 Some((parse_rkey_address(ticket_collection(), rkey)?, from))
             }
         };
-        let draft = TicketDraft::parse(self.repo, record_val, edit_address.is_none())?;
 
-        let (edit, wanted_state, created_at, explicit_same_state) = match edit_address {
+        let (mut record, explicit_state) = TicketRecord::parse(
+            self.repo,
+            record_val,
+            edit_address.is_none(),
+            self.created_at(),
+            self.actor.clone(),
+        )?;
+
+        let (edit, explicit_same_state) = match edit_address {
             None => {
-                if draft.assignees.is_some() && !moderates(&self.standing) {
+                if record.assignees.is_some() && !moderates(&self.standing) {
                     return Err(WireError::forbidden(NOT_ASSIGN_AUTHORITY));
                 }
-                let state = draft.state.unwrap_or(TicketState::Open);
-                (None, state, self.created_at(), false)
+                (None, false)
             }
             Some((address, from)) => {
                 let edit = self.load_edit_target(address, from).await?;
@@ -613,41 +629,38 @@ impl<'a> WriteCtx<'a> {
                     .map_err(|err| {
                         WireError::internal(format!("stored ticket failed to decode: {err}"))
                     })?;
-                let wanted_state = draft.state.unwrap_or(stored.state);
-                if assignee_set(draft.assignees.as_deref())
+                if assignee_set(record.assignees.as_deref())
                     != assignee_set(stored.assignees.as_deref())
                     && !moderates(&self.standing)
                 {
                     return Err(WireError::forbidden(NOT_ASSIGN_AUTHORITY));
                 }
-                let explicit_same_state = draft.state.is_some_and(|sent| sent == stored.state);
-                (
-                    Some((edit, from)),
-                    wanted_state,
-                    stored.created_at,
-                    explicit_same_state,
-                )
+
+                record.state = explicit_state.unwrap_or(stored.state);
+                record.created_at = stored.created_at;
+
+                (Some((edit, from)), explicit_state == Some(stored.state))
             }
         };
 
-        self.verify_blobs(&draft.claimed_blobs()).await?;
+        self.verify_blobs(&record.claimed_blobs()).await?;
         vet_ticket_scope(
             self.meta,
             self.repo,
-            draft.target_branch.as_ref(),
-            draft.tangled_labels.as_deref(),
+            record.target_branch.as_ref(),
+            record.tangled_labels.as_deref(),
         )
         .await?;
 
-        let body =
-            TicketRecord::from_draft(draft, wanted_state, created_at, self.actor.clone()).body()?;
+        let body = record.body()?;
 
         match edit {
             Some((edit, from)) => {
                 if body.cid() == edit.current.cid && explicit_same_state {
                     return Err(WireError::conflict(format!(
-                        "ticket at {} is already {wanted_state}",
-                        edit.address.at_uri(self.repo)
+                        "ticket at {} is already {}",
+                        edit.address.at_uri(self.repo),
+                        record.state
                     )));
                 }
 
@@ -657,75 +670,61 @@ impl<'a> WriteCtx<'a> {
                 let rkey = next_ticket_rkey(self.meta, self.repo).await?;
                 let address = RecordAddress::new(ticket_collection(), rkey)
                     .map_err(|err| WireError::internal(err.to_string()))?;
-
                 Ok(self.build_social_create(address, body, None))
             }
         }
     }
 
-    async fn plan_comment_create(
+    async fn plan_comment(
         &self,
         record_val: Value,
+        target: WriteTarget<'_>,
         mint_tid: impl FnOnce() -> Tid,
     ) -> SocialResult<PreparedRecordWrite> {
-        let draft = CommentDraft::parse(self.repo, record_val)?;
-        self.verify_blobs(&draft.claimed_blobs()).await?;
-        verify_strong_ref_live(self.meta, self.repo, &draft.subject, "subject").await?;
-        if let Some(reply) = &draft.reply_to {
-            verify_strong_ref_live(self.meta, self.repo, reply, "reply").await?;
+        let mut record =
+            CommentRecord::parse(self.repo, record_val, self.created_at(), self.actor.clone())?;
+
+        match target {
+            WriteTarget::Create { .. } => {
+                self.verify_blobs(&record.body.claimed_blobs()).await?;
+                verify_strong_ref_live(self.meta, self.repo, &record.subject, "subject").await?;
+
+                if let Some(reply) = &record.reply_to {
+                    verify_strong_ref_live(self.meta, self.repo, reply, "reply").await?;
+                }
+
+                let parent = record.subject.address.mst_key();
+                let address =
+                    RecordAddress::new(comment_collection(), RecordRkey::minted(mint_tid()))
+                        .map_err(|err| WireError::internal(err.to_string()))?;
+
+                Ok(self.build_social_create(address, record.body()?, Some(parent)))
+            }
+            WriteTarget::Put { rkey, from } => {
+                let address = parse_rkey_address(comment_collection(), rkey)?;
+                let edit = self.load_edit_target(address, from).await?;
+                let stored: StoredCommentFields =
+                    serde_ipld_dagcbor::from_slice(&edit.current.body).map_err(|err| {
+                        WireError::internal(format!("stored comment failed to decode: {err}"))
+                    })?;
+                if record.subject != stored.subject.into_stored()? {
+                    return Err(WireError::invalid_request(
+                        "a comment's subject is set at creation, and this edit names another",
+                    ));
+                }
+
+                if record.reply_to != stored.reply_to.map(StrongRefIn::into_stored).transpose()? {
+                    return Err(WireError::invalid_request(
+                        "a comment's replyTo is set at creation, and this edit names another",
+                    ));
+                }
+
+                self.verify_blobs(&record.body.claimed_blobs()).await?;
+                record.created_at = stored.created_at;
+
+                Ok(finish_social_edit(edit, record.body()?, from))
+            }
         }
-
-        let parent = draft.subject.address.mst_key().as_str().to_owned();
-        let address = RecordAddress::new(comment_collection(), RecordRkey::minted(mint_tid()))
-            .map_err(|err| WireError::internal(err.to_string()))?;
-        let body = CommentRecord::from_draft(
-            self.repo.clone(),
-            draft,
-            self.created_at(),
-            self.actor.clone(),
-        )
-        .body()?;
-
-        Ok(self.build_social_create(address, body, Some(parent)))
-    }
-
-    async fn plan_comment_put(
-        &self,
-        rkey: &str,
-        record_val: Value,
-        from: RecordCid,
-    ) -> SocialResult<PreparedRecordWrite> {
-        let address = parse_rkey_address(comment_collection(), rkey)?;
-        let draft = CommentDraft::parse(self.repo, record_val)?;
-        let edit = self.load_edit_target(address, from).await?;
-
-        let stored: StoredCommentFields = serde_ipld_dagcbor::from_slice(&edit.current.body)
-            .map_err(|err| {
-                WireError::internal(format!("stored comment failed to decode: {err}"))
-            })?;
-        let stored_subject = stored.subject.into_stored()?;
-        let stored_reply = stored.reply_to.map(StrongRefIn::into_stored).transpose()?;
-        if draft.subject != stored_subject {
-            return Err(WireError::invalid_request(
-                "a comment's subject is set at creation, and this edit names another",
-            ));
-        }
-        if draft.reply_to != stored_reply {
-            return Err(WireError::invalid_request(
-                "a comment's replyTo is set at creation, and this edit names another",
-            ));
-        }
-        self.verify_blobs(&draft.claimed_blobs()).await?;
-
-        let body = CommentRecord::from_draft(
-            self.repo.clone(),
-            draft,
-            stored.created_at,
-            self.actor.clone(),
-        )
-        .body()?;
-
-        Ok(finish_social_edit(edit, body, from))
     }
 
     async fn plan_label_def(
@@ -733,30 +732,22 @@ impl<'a> WriteCtx<'a> {
         record_val: Value,
         target: WriteTarget<'_>,
     ) -> SocialResult<PreparedRecordWrite> {
-        let rkey = LabelDefDraft::parse_slug_rkey(target.rkey())?;
+        let rkey = LabelDefRecord::parse_slug_rkey(target.rkey())?;
         let address = RecordAddress::new(label_def_collection(), rkey)
             .map_err(|err| WireError::invalid_request(err.to_string()))?;
-        let draft = LabelDefDraft::parse(record_val)?;
+        let mut record = LabelDefRecord::parse(record_val, self.created_at(), self.actor.clone())?;
 
-        let (edit, created_at) = match target {
+        match target {
             WriteTarget::Create { .. } => {
                 ensure_label_def_slot_available(self.meta, self.repo, &address).await?;
-                (None, self.created_at())
+                Ok(self.build_social_create(address, record.body()?, None))
             }
             WriteTarget::Put { from, .. } => {
-                let edit = self.load_edit_target(address.clone(), from).await?;
-                let created_at = read_created_at(&edit.current.body, self.now);
-                (Some((edit, from)), created_at)
+                let edit = self.load_edit_target(address, from).await?;
+                record.created_at = read_created_at(&edit.current.body, self.now);
+                Ok(finish_social_edit(edit, record.body()?, from))
             }
-        };
-
-        let body = LabelDefRecord::from_draft(draft, created_at, self.actor.clone()).body()?;
-        let plan = match edit {
-            Some((edit, from)) => finish_social_edit(edit, body, from),
-            None => self.build_social_create(address, body, None),
-        };
-
-        Ok(plan)
+        }
     }
 
     async fn plan_indexer_allow(
@@ -765,7 +756,8 @@ impl<'a> WriteCtx<'a> {
         target: WriteTarget<'_>,
     ) -> SocialResult<PreparedRecordWrite> {
         let (address, indexer_did) = IndexerAllowRecord::parse_indexer_rkey(target.rkey())?;
-        let draft = IndexerAllowDraft::parse(record_val)?;
+        let mut record =
+            IndexerAllowRecord::parse(record_val, self.created_at(), self.actor.clone())?;
 
         match target {
             WriteTarget::Create { .. } => {
@@ -785,6 +777,7 @@ impl<'a> WriteCtx<'a> {
                         )));
                     }
                 }
+
                 if self
                     .meta
                     .record(self.repo, address.collection(), address.rkey())
@@ -796,23 +789,16 @@ impl<'a> WriteCtx<'a> {
                         address.at_uri(self.repo)
                     )));
                 }
-                let body =
-                    IndexerAllowRecord::from_draft(draft, self.created_at(), self.actor.clone())
-                        .body()?;
 
                 Ok(
-                    RecordWritePlan::put(address, body, SwapCondition::MustNotExist)
+                    RecordWritePlan::put(address, record.body()?, SwapCondition::MustNotExist)
                         .into_prepared(),
                 )
             }
             WriteTarget::Put { from, .. } => {
                 self.plan_direct_put(address, from, |current| {
-                    let created_at = read_created_at(&current.body, self.now);
-                    let body =
-                        IndexerAllowRecord::from_draft(draft, created_at, self.actor.clone())
-                            .body()?;
-
-                    Ok((body, None))
+                    record.created_at = read_created_at(&current.body, self.now);
+                    Ok((record.body()?, None))
                 })
                 .await
             }
@@ -836,18 +822,17 @@ impl<'a> WriteCtx<'a> {
         record_val: Value,
         mint_tid: impl FnOnce() -> Tid,
     ) -> SocialResult<PreparedRecordWrite> {
-        let draft = ReactionDraft::parse(self.repo, record_val)?;
-        verify_strong_ref_live(self.meta, self.repo, &draft.subject, "subject").await?;
-        let parent = draft.subject.address.mst_key().as_str().to_owned();
+        let record =
+            ReactionRecord::parse(self.repo, record_val, self.created_at(), self.actor.clone())?;
+        verify_strong_ref_live(self.meta, self.repo, &record.subject, "subject").await?;
+        let parent = record.subject.address.mst_key();
 
-        // Idempotency: same actor + same emoji on the same subject returns
-        // existing record.
         if let Some((address, cid)) = find_existing_reaction(
             self.meta,
             self.repo,
             self.actor,
             &parent,
-            draft.reaction.as_str(),
+            record.reaction.as_str(),
         )
         .await?
         {
@@ -856,15 +841,8 @@ impl<'a> WriteCtx<'a> {
 
         let address = RecordAddress::new(reaction_collection(), RecordRkey::minted(mint_tid()))
             .map_err(|err| WireError::internal(err.to_string()))?;
-        let body = ReactionRecord::from_draft(
-            self.repo.clone(),
-            draft,
-            self.created_at(),
-            self.actor.clone(),
-        )
-        .body()?;
 
-        Ok(self.build_social_create(address, body, Some(parent)))
+        Ok(self.build_social_create(address, record.body()?, Some(parent)))
     }
 
     async fn plan_artifact_create(
@@ -872,15 +850,13 @@ impl<'a> WriteCtx<'a> {
         record_val: Value,
         mint_tid: impl FnOnce() -> Tid,
     ) -> SocialResult<PreparedRecordWrite> {
-        let draft = ArtifactDraft::parse(record_val)?;
-        self.verify_blobs(std::slice::from_ref(&draft.artifact))
+        let record = ArtifactRecord::parse(record_val, self.created_at(), self.actor.clone())?;
+        self.verify_blobs(std::slice::from_ref(&record.artifact))
             .await?;
         let address = RecordAddress::new(artifact_collection(), RecordRkey::minted(mint_tid()))
             .map_err(|err| WireError::internal(err.to_string()))?;
-        let body =
-            ArtifactRecord::from_draft(draft, self.created_at(), self.actor.clone()).body()?;
 
-        Ok(self.build_social_create(address, body, None))
+        Ok(self.build_social_create(address, record.body()?, None))
     }
 
     async fn plan_manifest_put(
@@ -891,30 +867,23 @@ impl<'a> WriteCtx<'a> {
         from: RecordCid,
     ) -> SocialResult<PreparedRecordWrite> {
         let address = parse_self_address(manifest_collection(), rkey_raw, "the manifest's")?;
-        let draft = ManifestUpdateInput::parse(record_val)?;
+        let mut record = ManifestRecord::parse_update(record_val, self.actor.clone())?;
 
         self.plan_direct_put(address, from, |current| {
             let stored: StoredManifestFields = serde_ipld_dagcbor::from_slice(&current.body)
                 .map_err(|err| {
                     WireError::internal(format!("stored manifest failed to decode: {err}"))
                 })?;
-            let effects = draft.validate_against(
+            let effects = record.validate_against(
                 &stored.declaration.owner,
                 &stored.declaration.name,
                 visibility,
                 stored.contribution_policy,
                 stored.description.as_deref(),
             )?;
-            let body = ManifestRecord::with_created_at(
-                stored.declaration.owner,
-                stored.declaration.name,
-                draft.meta,
-                stored.created_at,
-                self.actor.clone(),
-            )?
-            .body()?;
+            record.created_at = stored.created_at;
 
-            Ok((body, Some(effects)))
+            Ok((record.body()?, Some(effects)))
         })
         .await
     }
@@ -926,14 +895,12 @@ impl<'a> WriteCtx<'a> {
         from: RecordCid,
     ) -> SocialResult<PreparedRecordWrite> {
         let address = parse_self_address(indexer_blocks_collection(), rkey_raw, "indexer blocks'")?;
-        let draft = IndexerBlocksDraft::parse(record_val)?;
+        let mut record =
+            IndexerBlocksRecord::parse(record_val, self.created_at(), self.actor.clone())?;
 
         self.plan_direct_put(address, from, |current| {
-            let created_at = read_created_at(&current.body, self.now);
-            let body =
-                IndexerBlocksRecord::from_draft(draft, created_at, self.actor.clone()).body()?;
-
-            Ok((body, None))
+            record.created_at = read_created_at(&current.body, self.now);
+            Ok((record.body()?, None))
         })
         .await
     }
@@ -967,6 +934,7 @@ pub async fn plan_create_record(
     let record_val = input
         .record
         .ok_or_else(|| WireError::invalid_request("missing record"))?;
+
     collection.validate_visibility(hosted.visibility)?;
     authorize_collection(&actor.standing, collection, SocialAction::Open, true)?;
 
@@ -977,7 +945,7 @@ pub async fn plan_create_record(
 
     match collection {
         SocialCollection::Ticket => ctx.plan_ticket(record_val, target).await,
-        SocialCollection::Comment => ctx.plan_comment_create(record_val, mint_tid).await,
+        SocialCollection::Comment => ctx.plan_comment(record_val, target, mint_tid).await,
         SocialCollection::LabelDef => ctx.plan_label_def(record_val, target).await,
         SocialCollection::IndexerAllow => ctx.plan_indexer_allow(record_val, target).await,
         SocialCollection::Collaborator => {
@@ -1020,7 +988,10 @@ pub async fn plan_put_record(
 
     match collection {
         SocialCollection::Ticket => ctx.plan_ticket(record_val, target).await,
-        SocialCollection::Comment => ctx.plan_comment_put(rkey, record_val, from).await,
+        SocialCollection::Comment => {
+            ctx.plan_comment(record_val, target, || unreachable!("put never mints TID"))
+                .await
+        }
         SocialCollection::LabelDef => ctx.plan_label_def(record_val, target).await,
         SocialCollection::IndexerAllow => ctx.plan_indexer_allow(record_val, target).await,
         SocialCollection::Manifest => {
@@ -1070,6 +1041,7 @@ pub async fn plan_delete_record(
                 {
                     verify_swap_cid(address.at_uri(repo).as_str(), expected, current.cid)?;
                 }
+
                 SwapCondition::Matches { cid: expected }
             }
             None => SwapCondition::Any,

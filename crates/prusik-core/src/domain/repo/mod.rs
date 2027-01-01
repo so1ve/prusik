@@ -6,7 +6,6 @@ pub mod imports;
 
 use std::collections::BTreeSet;
 
-use bytes::Bytes;
 use http::StatusCode;
 use prusik_atproto::repo::account_frame;
 use prusik_atproto::{KeyCodec, multikey_secp256k1, prepare_repo_did, submit_plc_operation};
@@ -31,7 +30,7 @@ use self::imports::{
 };
 use crate::KnotService;
 use crate::access::policy;
-use crate::domain::{compute, spindle};
+use crate::domain::compute;
 use crate::http_types::CoreResult;
 use crate::social::{
     GIT_REFS_COLLECTION, IndexerAllowRecord, IndexerBlocksRecord, ManifestMeta, ManifestRecord,
@@ -120,25 +119,30 @@ async fn retry_private_import(
             "retrying a private import needs a source url with fresh credentials",
         ));
     };
+
     let is_auth_remote = matches!(
         &plan,
         PreparedSource::RemoteGit { auth, .. } if !matches!(auth, RemoteSyncAuth::None)
     );
+
     if !is_auth_remote {
         return Err(WireError::invalid_request(
             "retrying a private import needs a source url with fresh credentials",
         ));
     }
+
     let existing = svc
         .registry
         .get_repo_by_name(actor, rkey.as_str())
         .await?
         .ok_or_else(|| WireError::repo_not_found("repository not found on this knot"))?;
+
     if existing.visibility != Visibility::Private {
         return Err(WireError::invalid_request(
             "retrying an authenticated import is only allowed for private repositories",
         ));
     }
+
     execute_prepared_source(svc, &existing, plan).await?;
     let key = multikey_secp256k1(&svc.signer.public_key_compressed());
 
@@ -148,6 +152,24 @@ async fn retry_private_import(
     })
 }
 
+pub async fn ensure_available_repo_did(svc: &KnotService, did: &RepoDid) -> CoreResult<()> {
+    if did.as_str() == svc.knot_id.as_str() {
+        return Err(WireError::invalid_request(
+            "repo mustn't be knot's own identity",
+        ));
+    }
+
+    if svc.registry.is_deleted(did).await? {
+        return Err(WireError::conflict("repository DID was previously deleted"));
+    }
+
+    if svc.registry.get_repo(did).await?.is_some() {
+        return Err(WireError::conflict("repository DID already exists"));
+    }
+
+    Ok(())
+}
+
 async fn verify_explicit_reserved_did(
     svc: &KnotService,
     actor: &AccountDid,
@@ -155,27 +177,20 @@ async fn verify_explicit_reserved_did(
     now: UnixSeconds,
 ) -> CoreResult<RepoDid> {
     let did = RepoDid::new(explicit)?;
-    if did.as_str() == svc.knot_id.as_str() {
-        return Err(WireError::invalid_request(
-            "repo mustn't be knot's own identity",
-        ));
-    }
-    if svc.registry.is_deleted(&did).await? {
-        return Err(WireError::conflict("repository DID was previously deleted"));
-    }
-    if svc.registry.get_repo(&did).await?.is_some() {
-        return Err(WireError::conflict("repository DID already exists"));
-    }
+    ensure_available_repo_did(svc, &did).await?;
+
     let Some(reservation) = svc.registry.get_reservation(&did, now).await? else {
         return Err(WireError::reservation_not_found(
             "no active key reservation held by caller for this repo DID",
         ));
     };
+
     if reservation.owner != *actor {
         return Err(WireError::reservation_not_found(
             "no active key reservation held by caller for this repo DID",
         ));
     }
+
     let identity = svc
         .identities
         .refresh(svc.http.as_ref(), &AccountDid::from(&did))
@@ -185,6 +200,7 @@ async fn verify_explicit_reserved_did(
                 "failed to verify reserved repo DID document: {err}"
             ))
         })?;
+
     if identity.signing_key.codec != KeyCodec::Secp256k1
         || identity.signing_key.bytes != svc.signer.public_key_compressed()
     {
@@ -192,12 +208,14 @@ async fn verify_explicit_reserved_did(
             "reserved repo DID #atproto key does not match this knot's signing key",
         ));
     }
+
     let pds = identity.pds()?;
     if pds.as_str().trim_end_matches('/') != svc.config.service_url.as_str().trim_end_matches('/') {
         return Err(WireError::invalid_request(
             "reserved repo DID #atproto_pds does not point to this knot",
         ));
     }
+
     Ok(did)
 }
 
@@ -214,6 +232,7 @@ async fn claim_or_mint_repo_did(
                     "no active key reservation held by caller for this repo DID",
                 ));
             };
+
             Ok((did, Some(reservation)))
         }
         None => {
@@ -229,6 +248,7 @@ async fn claim_or_mint_repo_did(
                 )
                 .await?;
             }
+
             Ok((prepared.did, None))
         }
     }
@@ -248,30 +268,26 @@ fn build_initial_repo_writes(
     let refs_body = RefsRecord::new(default_branch, Vec::new()).to_record_body()?;
 
     let mut writes = vec![
-        commit::put_record_write(
+        commit::put_record_body(
             manifest_collection(),
             RecordRkey::self_key(),
             SwapCondition::MustNotExist,
-            manifest_body.cid(),
-            Bytes::from(manifest_body.into_bytes()),
+            manifest_body,
         ),
-        commit::put_record_write(
+        commit::put_record_body(
             git_refs_collection(),
             RecordRkey::self_key(),
             SwapCondition::MustNotExist,
-            refs_body.cid(),
-            Bytes::from(refs_body.into_bytes()),
+            refs_body,
         ),
     ];
 
     if visibility == Visibility::Private {
-        let blocks_body = IndexerBlocksRecord::empty(now, actor.clone()).body()?;
-        writes.push(commit::put_record_write(
+        writes.push(commit::put_record_body(
             indexer_blocks_collection(),
             RecordRkey::self_key(),
             SwapCondition::MustNotExist,
-            blocks_body.cid(),
-            Bytes::from(blocks_body.into_bytes()),
+            IndexerBlocksRecord::empty(now, actor.clone()).body()?,
         ));
 
         let mut seen_indexers = BTreeSet::new();
@@ -286,13 +302,12 @@ fn build_initial_repo_writes(
                 );
                 continue;
             };
-            let allow_body = IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?;
-            writes.push(commit::put_record_write(
+
+            writes.push(commit::put_record_body(
                 indexer_allow_collection(),
                 rkey,
                 SwapCondition::MustNotExist,
-                allow_body.cid(),
-                Bytes::from(allow_body.into_bytes()),
+                IndexerAllowRecord::default_for_seeding(now, actor.clone()).body()?,
             ));
         }
     }
@@ -312,10 +327,12 @@ pub async fn create_repo(
 
     let repo_name = RepoName::new(&input.name)?;
     let rkey = RepoRkey::from_repo_name(&repo_name)?;
+
     let default_branch = match input.default_branch.as_deref() {
         None | Some("") => BranchName::new("main")?,
         Some(b) => BranchName::new(b)?,
     };
+
     let visibility = if input.private.unwrap_or(false) {
         Visibility::Private
     } else {
@@ -338,6 +355,7 @@ pub async fn create_repo(
         Visibility::Public => ContributionPolicy::Anyone,
         Visibility::Private => ContributionPolicy::Collaborators,
     };
+
     let manifest_meta = ManifestMeta {
         spindle: input.spindle,
         description: input.description.clone(),
@@ -370,6 +388,7 @@ pub async fn create_repo(
         Some(plan) => resolve_source_object_format(svc, plan).await,
         None => svc.config.default_object_format,
     };
+
     let (repo_did, consumed_reservation) =
         claim_or_mint_repo_did(svc, actor, explicit_did, now).await?;
 
@@ -390,6 +409,7 @@ pub async fn create_repo(
         restore_reservation_best_effort(svc, consumed_reservation, now).await;
         return Err(WireError::from(err));
     }
+
     if let Err(err) = svc.meta.create_repo(hosted.clone()).await {
         rollback_uncommitted_repo(svc, &repo_did, false, consumed_reservation, now).await;
         return Err(WireError::from(err));
@@ -430,6 +450,7 @@ pub async fn create_repo(
     }
 
     let key = multikey_secp256k1(&svc.signer.public_key_compressed());
+
     Ok(CreateRepoOut { did: repo_did, key })
 }
 
@@ -446,11 +467,13 @@ pub async fn delete_repo(
     let is_admin = svc.is_admin(actor);
     policy::ensure_not_blocked(svc, actor).await?;
     let is_owner = actor == &hosted.owner;
+
     if force && !is_admin {
         return Err(WireError::forbidden(
             "only knot administrators may force-delete a repository",
         ));
     }
+
     if !is_owner && !is_admin {
         return Err(WireError::forbidden(
             "only the repository owner or a knot administrator may delete this repository",
@@ -468,6 +491,7 @@ pub async fn delete_repo(
         .ok()
         .flatten()
         .map(|h| h.head.rev);
+
     let deletion_state = if hosted.visibility == Visibility::Private {
         publish::snapshot_space_deletion_state(svc, &hosted.did).await
     } else {
@@ -481,6 +505,7 @@ pub async fn delete_repo(
             "failed to zero repo storage bytes before deleting registry entry"
         );
     }
+
     svc.registry.delete_repo(&hosted.did).await?;
 
     match svc.meta.delete_repo(&hosted.did).await {
@@ -555,6 +580,7 @@ async fn rollback_uncommitted_repo(
             }
         }
     }
+
     if let Err(err) = svc.registry.unregister_repo(repo_did).await {
         tracing::warn!(
             repo = %repo_did,
@@ -562,6 +588,7 @@ async fn rollback_uncommitted_repo(
             "failed to unregister repo from registry after createRepo error"
         );
     }
+
     restore_reservation_best_effort(svc, consumed_reservation, now).await;
 }
 
@@ -577,6 +604,7 @@ async fn ensure_owner_pds_declaration_absent(
     let Some(pds) = identity.pds.as_ref() else {
         return Ok(());
     };
+
     let client = match svc.xrpc(pds.clone()) {
         Ok(client) => client,
         Err(XrpcError::InvalidUrl(_)) => return Ok(()),
@@ -585,12 +613,14 @@ async fn ensure_owner_pds_declaration_absent(
             return Ok(());
         }
     };
+
     let params = GetRecordParams {
         repo: repo.owner.as_str().to_owned(),
         collection: REPO_DECLARATION_COLLECTION.to_owned(),
         rkey: repo.rkey.as_str().to_owned(),
         cid: None,
     };
+
     match client.query_raw::<GetRecord>(&params, XrpcAuth::None).await {
         Ok(_) => Err(WireError::conflict(
             "repository declaration still exists on owner's PDS; delete it first or use force",
@@ -621,6 +651,7 @@ async fn delete_object_prefix(svc: &KnotService, prefix: &str) -> CoreResult<()>
             _ => break,
         }
     }
+
     Ok(())
 }
 
@@ -638,6 +669,7 @@ pub async fn set_default_branch(
             "only the repository owner can change the default branch",
         ));
     }
+
     crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
@@ -649,7 +681,7 @@ pub async fn set_default_branch(
     }
 
     snapshot.default_branch = branch.clone();
-    let committed = publish::commit_refs_push_and_notify(
+    let refs_cid = publish::commit_refs_push_and_notify(
         svc,
         &hosted.did,
         hosted.visibility,
@@ -671,7 +703,7 @@ pub async fn set_default_branch(
 
     Ok(SetDefaultBranchOut {
         uri: format!("at://{}/{GIT_REFS_COLLECTION}/{SELF_RKEY}", hosted.did),
-        cid: committed.refs_cid.to_string(),
+        cid: refs_cid.to_string(),
     })
 }
 
@@ -689,6 +721,7 @@ pub async fn delete_branch(
             "only repository owners or collaborators can delete branches",
         ));
     }
+
     crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     let mut snapshot = svc.meta.list_refs(&hosted.did).await?;
@@ -699,6 +732,7 @@ pub async fn delete_branch(
                 "cannot delete the repository's default branch",
             ));
         }
+
         return Err(WireError::not_found(format!(
             "branch {branch} does not exist"
         )));
@@ -712,6 +746,7 @@ pub async fn delete_branch(
     {
         return Err(WireError::invalid_request(reason));
     }
+
     snapshot.refs.remove(&ref_name);
     publish::commit_refs_push_and_notify(
         svc,
@@ -730,10 +765,9 @@ pub async fn delete_branch(
     )
     .await?;
 
-    let updates = [ref_update];
-    commit::emit_push_event_best_effort(svc, &hosted.did, hosted.visibility, actor, &updates, &[])
+    let _ = svc
+        .notify_git_ref_updates(hosted, actor, &[ref_update], &[])
         .await;
-    let _ = spindle::notify_spindle_push_best_effort(svc, hosted, actor, &updates, &[]).await;
 
     Ok(EmptyObject {})
 }
@@ -750,6 +784,7 @@ pub async fn authorize_receive_pack_probe(
             "actor is not authorized to push to this repository",
         ));
     }
+
     crate::domain::mirror::ensure_not_pull_mirror(svc, &hosted.did).await?;
 
     Ok(EmptyObject {})

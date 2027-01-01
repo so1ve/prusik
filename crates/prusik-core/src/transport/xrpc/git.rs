@@ -9,9 +9,7 @@ use prusik_protocol::xrpc::{
     GitListTags, XrpcEndpoint, XrpcQuery,
 };
 use prusik_reads::{
-    ArchiveData, ArchiveFormat, GetArchiveParams, GetBlameParams, GetBlobParams, GetBranchParams,
-    GetDiffParams, GetEntryParams, GetTagParams, GitReadEngine, ListBranchesParams,
-    ListCommitsParams, ListLanguagesParams, ListRefsParams, ListTagsParams, TreeParams,
+    ArchiveData, ArchiveFormat, GetArchiveParams, GitReadEngine, ListCommitsParams, PageParams,
 };
 use prusik_types::{ObjectFormat, Oid, RepoDid, Visibility, WireError, lowercase_hex};
 use serde::Serialize;
@@ -52,14 +50,6 @@ struct GitRefPathQuery {
 
 #[derive(XrpcQuery)]
 #[query(decode_only)]
-struct GitGetTreeQuery {
-    #[query(rename = "ref")]
-    refspec: Option<String>,
-    path: Option<String>,
-}
-
-#[derive(XrpcQuery)]
-#[query(decode_only)]
 struct GitListCommitsQuery {
     #[query(rename = "ref", default)]
     refspec: String,
@@ -67,29 +57,6 @@ struct GitListCommitsQuery {
     #[query(opt_limit)]
     limit: Option<usize>,
     cursor: Option<String>,
-}
-
-#[derive(XrpcQuery)]
-#[query(decode_only)]
-struct GitGetBranchQuery {
-    #[query(default)]
-    name: String,
-}
-
-#[derive(XrpcQuery)]
-#[query(decode_only)]
-struct GitGetTagQuery {
-    #[query(default)]
-    tag: String,
-}
-
-#[derive(XrpcQuery)]
-#[query(decode_only)]
-struct GitGetBlameQuery {
-    #[query(rename = "ref", default)]
-    refspec: String,
-    #[query(default)]
-    path: String,
 }
 
 #[derive(XrpcQuery)]
@@ -114,13 +81,6 @@ struct GitGetArchiveQuery {
     prefix: String,
 }
 
-#[derive(XrpcQuery)]
-#[query(decode_only)]
-struct GitListLanguagesQuery {
-    #[query(rename = "ref")]
-    refspec: Option<String>,
-}
-
 fn is_exact_commit_oid(refspec: Option<&str>, format: ObjectFormat) -> bool {
     refspec.is_some_and(|raw| {
         Oid::from_hex(raw)
@@ -138,6 +98,7 @@ fn is_immutable_commit_ref(refspec: &str, format: ObjectFormat) -> bool {
         }
         _ => refspec,
     };
+
     is_exact_commit_oid(Some(base), format)
 }
 
@@ -162,6 +123,7 @@ fn git_json_read_response<T: Serialize>(
         .with_static_header(header::CACHE_CONTROL, cache);
     resp.headers
         .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+
     Ok(resp)
 }
 
@@ -169,6 +131,7 @@ fn combined_header_values(headers: &HeaderMap, name: &HeaderName) -> Option<Stri
     let mut iter = headers.get_all(name).iter().peekable();
     iter.peek()?;
     let parts: Vec<&str> = iter.filter_map(|v| v.to_str().ok()).collect();
+
     Some(parts.join(", "))
 }
 
@@ -189,6 +152,7 @@ pub fn format_xrpc_archive_response(
         link_q.append_pair("prefix", archive.prefix.as_str());
         link_q.append_pair("ref", &archive.commit.to_hex());
         link_q.append_pair("repo", repo_did.as_str());
+
         link_q.finish()
     };
     let base = service_url.trim_end_matches('/');
@@ -199,6 +163,7 @@ pub fn format_xrpc_archive_response(
 
     let total_size = archive.bytes.len() as u64;
     let bytes = archive.bytes;
+
     conditional_range_response(
         method,
         headers,
@@ -234,6 +199,7 @@ async fn handle_git_get_archive(
         if_range: req.header_str(&header::IF_RANGE).map(str::to_owned),
         range: req.header_str(&header::RANGE).map(str::to_owned),
     };
+
     if let Some(spec) =
         compute::maybe_offload_archive(svc, repo, &q.refspec, &q.prefix, q.format, wire).await?
     {
@@ -263,7 +229,7 @@ async fn handle_git_get_archive(
     ))
 }
 
-pub(super) async fn dispatch(
+pub async fn dispatch(
     svc: &KnotService,
     req: &CoreRequest,
     spec: &EndpointSpec,
@@ -273,17 +239,22 @@ pub(super) async fn dispatch(
     *verified_link = link;
     let engine = svc.read_engine(&repo);
 
+    macro_rules! git_json {
+        ($immutable:expr, $out:expr) => {
+            git_json_read_response(req, repo.visibility, $immutable, &$out)
+        };
+    }
+
     match spec.nsid {
         GitGetTree::NSID => {
-            let q: GitGetTreeQuery = req.parse_query()?;
-            let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
-            let out = engine
-                .get_tree(TreeParams {
-                    refspec: q.refspec,
-                    path: q.path,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+            let refspec = req.query_param("ref");
+            let path = req.query_param("path");
+            let immutable = is_exact_commit_oid(refspec.as_deref(), repo.object_format);
+
+            git_json!(
+                immutable,
+                engine.get_tree(refspec.as_deref(), path.as_deref()).await?
+            )
         }
         GitListCommits::NSID => {
             let q: GitListCommitsQuery = req.parse_query()?;
@@ -296,50 +267,49 @@ pub(super) async fn dispatch(
                     cursor: q.cursor,
                 })
                 .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+
+            git_json!(immutable, out)
         }
         GitListBranches::NSID => {
             let q: GitPageQuery = req.parse_query()?;
-            let out = engine
-                .list_branches(ListBranchesParams {
-                    limit: q.limit,
-                    cursor: q.cursor,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, false, &out)
+            git_json!(
+                false,
+                engine
+                    .list_branches(PageParams {
+                        limit: q.limit,
+                        cursor: q.cursor
+                    })
+                    .await?
+            )
         }
         GitGetBranch::NSID => {
-            let q: GitGetBranchQuery = req.parse_query()?;
-            let out = engine.get_branch(GetBranchParams { name: q.name }).await?;
-            git_json_read_response(req, repo.visibility, false, &out)
+            let name = req.query_param("name").unwrap_or_default();
+            git_json!(false, engine.get_branch(&name).await?)
         }
         GitListTags::NSID => {
             let q: GitPageQuery = req.parse_query()?;
-            let out = engine
-                .list_tags(ListTagsParams {
-                    limit: q.limit,
-                    cursor: q.cursor,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, false, &out)
+            git_json!(
+                false,
+                engine
+                    .list_tags(PageParams {
+                        limit: q.limit,
+                        cursor: q.cursor
+                    })
+                    .await?
+            )
         }
         GitGetTag::NSID => {
-            let q: GitGetTagQuery = req.parse_query()?;
-            let out = engine.get_tag(GetTagParams { tag: q.tag }).await?;
-            git_json_read_response(req, repo.visibility, false, &out)
+            let tag = req.query_param("tag").unwrap_or_default();
+            git_json!(false, engine.get_tag(&tag).await?)
         }
         GitGetBlob::NSID => {
             let q: GitRefPathQuery = req.parse_query()?;
-            let blob = engine
-                .get_blob(GetBlobParams {
-                    refspec: q.refspec,
-                    path: q.path,
-                })
-                .await?;
+            let blob = engine.get_blob(q.refspec.as_deref(), &q.path).await?;
             let cache = git_read_cache_control(repo.visibility);
             if let Some(resp) = check_etag_preconditions(&req.headers, &blob.etag, cache, None) {
                 return Ok(resp);
             }
+
             let content_len = blob.bytes.len();
             let mut resp =
                 CoreResponse::bytes(StatusCode::OK, "application/octet-stream", blob.bytes)
@@ -349,62 +319,51 @@ pub(super) async fn dispatch(
                     .with_static_header(header::CONTENT_SECURITY_POLICY, RAW_BLOB_CSP);
             resp.headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+
             Ok(resp)
         }
         GitGetEntry::NSID => {
             let q: GitRefPathQuery = req.parse_query()?;
             let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
-            let out = engine
-                .get_entry(GetEntryParams {
-                    refspec: q.refspec,
-                    path: q.path,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+            git_json!(
+                immutable,
+                engine.get_entry(q.refspec.as_deref(), &q.path).await?
+            )
         }
         GitGetBlame::NSID => {
-            let q: GitGetBlameQuery = req.parse_query()?;
-            let immutable = is_exact_commit_oid(Some(&q.refspec), repo.object_format);
-            let out = engine
-                .get_blame(GetBlameParams {
-                    refspec: q.refspec,
-                    path: q.path,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+            let q: GitRefPathQuery = req.parse_query()?;
+            let refspec = q.refspec.as_deref().unwrap_or("");
+            let immutable = is_exact_commit_oid(Some(refspec), repo.object_format);
+
+            git_json!(immutable, engine.get_blame(refspec, &q.path).await?)
         }
         GitGetDiff::NSID => {
             let q: GitGetDiffQuery = req.parse_query()?;
             let immutable = (q.base.is_empty()
                 || is_immutable_commit_ref(&q.base, repo.object_format))
                 && is_exact_commit_oid(Some(&q.head), repo.object_format);
-            let out = engine
-                .get_diff(GetDiffParams {
-                    base: q.base,
-                    head: q.head,
-                    paths: q.paths,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+            git_json!(
+                immutable,
+                engine.get_diff(&q.base, &q.head, &q.paths).await?
+            )
         }
         GitGetArchive::NSID => handle_git_get_archive(svc, req, &repo, &engine).await,
         GitListLanguages::NSID => {
-            let q: GitListLanguagesQuery = req.parse_query()?;
-            let immutable = is_exact_commit_oid(q.refspec.as_deref(), repo.object_format);
-            let out = engine
-                .list_languages(ListLanguagesParams { refspec: q.refspec })
-                .await?;
-            git_json_read_response(req, repo.visibility, immutable, &out)
+            let refspec = req.query_param("ref");
+            let immutable = is_exact_commit_oid(refspec.as_deref(), repo.object_format);
+            git_json!(immutable, engine.list_languages(refspec.as_deref()).await?)
         }
         GitListRefs::NSID => {
             let q: GitPageQuery = req.parse_query()?;
-            let out = engine
-                .list_refs(ListRefsParams {
-                    limit: q.limit,
-                    cursor: q.cursor,
-                })
-                .await?;
-            git_json_read_response(req, repo.visibility, false, &out)
+            git_json!(
+                false,
+                engine
+                    .list_refs(PageParams {
+                        limit: q.limit,
+                        cursor: q.cursor
+                    })
+                    .await?
+            )
         }
         other => Err(unknown_xrpc_method(req, other)),
     }

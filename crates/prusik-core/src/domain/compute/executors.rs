@@ -32,8 +32,8 @@ use prusik_types::{
 use url::Url;
 
 use super::{
-    ComputeContext, RemoteFetchOptions, classify_receive_commands, fetch_remote_pack_and_refs,
-    load_snapshot_reader, repo_exceeds_local_pack_budget, stage_git_snapshot,
+    ComputeContext, RemoteFetchOptions, classify_receive_commands, delete_objects_best_effort,
+    fetch_remote_pack_and_refs, repo_exceeds_local_pack_budget, stage_git_snapshot,
 };
 use crate::KnotService;
 use crate::http_types::{ComputeStreamSpec, CoreResult, IMMUTABLE_CACHE_CONTROL};
@@ -68,6 +68,7 @@ pub async fn run_compact_pass(
             old_active_bytes = old_active_bytes.saturating_add(pack.byte_size);
         }
     }
+
     if active_packs == 0 {
         return Ok(None);
     }
@@ -82,6 +83,7 @@ pub async fn run_compact_pass(
                 PutOptions::default(),
             )
             .await?;
+
         if compacted.clean {
             match meta.list_refs(repo_did).await {
                 Ok(refs) => {
@@ -120,6 +122,7 @@ pub async fn run_compact_pass(
                 }
             }
         }
+
         Some(pack_key)
     } else {
         None
@@ -191,6 +194,7 @@ pub async fn build_local_fork_pack(
             },
         )
         .await?;
+
         Some(built.pack_bytes)
     };
 
@@ -238,6 +242,7 @@ pub async fn maybe_offload_archive(
     }
 
     let snapshot_key = stage_git_snapshot(svc, &repo.did, false).await?;
+
     Ok(Some(ComputeStreamSpec::Archive(ArchiveComputeRequest {
         repo_did: repo.did.clone(),
         object_format: repo.object_format,
@@ -333,10 +338,12 @@ pub async fn plan_upload_pack_negotiation(
                     common: Some(common),
                 };
             }
+
             let common = find_common_haves(reader, &v1_req.haves).await;
             let send_pack = v1_req.caps.multi_ack == MultiAckMode::Detailed
                 && v1_req.caps.no_done
                 && !common.is_empty();
+
             if send_pack {
                 UploadPackNegotiation::NeedsPackBuild {
                     common: Some(common),
@@ -373,6 +380,7 @@ pub async fn execute_upload_pack_plan(
                 } else {
                     BTreeMap::new()
                 };
+
                 Ok(Bytes::from(format_ls_refs_response(
                     &ls_req, &refs, &peeled,
                 )))
@@ -384,6 +392,7 @@ pub async fn execute_upload_pack_plan(
                         error = %err,
                         "failed to read object headers for v2 object-info"
                     );
+
                     WireError::from(err)
                 })?;
                 let entries: Vec<_> = info_req
@@ -391,6 +400,7 @@ pub async fn execute_upload_pack_plan(
                     .iter()
                     .filter_map(|oid| headers.get(oid).map(|&(kind, size)| (*oid, kind, size)))
                     .collect();
+
                 Ok(Bytes::from(format_object_info_response(
                     &info_req, &entries,
                 )))
@@ -414,19 +424,23 @@ pub async fn execute_upload_pack_plan(
                                 .filter(RefName::is_public)
                                 .and_then(|name| refs.refs.get(&name).copied())
                         };
+
                         let Some(oid) = resolved.filter(|oid| !oid.is_null()) else {
                             return Ok(Bytes::from(format_v2_error(&format!(
                                 "unknown ref {raw_ref}"
                             ))));
                         };
+
                         fetch_req.wants.push(oid);
                         wanted_refs.push((oid, raw_ref.clone()));
                     }
                 }
+
                 let common = match common {
                     Some(c) => c,
                     None => find_common_haves(reader, &fetch_req.haves).await,
                 };
+
                 let build_req = PackBuildRequest {
                     wants: fetch_req.wants,
                     haves: fetch_req.haves,
@@ -451,6 +465,7 @@ pub async fn execute_upload_pack_plan(
                     ),
                     Err(err) => format_v2_error(&err.to_string()),
                 };
+
                 Ok(Bytes::from(reply))
             }
             UploadPackRequest::V1(v1_req) => {
@@ -458,6 +473,7 @@ pub async fn execute_upload_pack_plan(
                     Some(c) => c,
                     None => find_common_haves(reader, &v1_req.haves).await,
                 };
+
                 let build_req = PackBuildRequest {
                     wants: v1_req.wants,
                     haves: v1_req.haves,
@@ -467,6 +483,7 @@ pub async fn execute_upload_pack_plan(
                     pack_options: v1_req.caps.pack_options,
                 };
                 let built = build_pack(reader, &build_req).await?;
+
                 Ok(Bytes::from(format_v1_upload_pack_response(
                     &v1_req.caps,
                     &common,
@@ -485,17 +502,6 @@ pub async fn execute_upload_pack_plan(
     }
 }
 
-async fn delete_uploaded_pack_best_effort(ctx: &ComputeContext, repo_did: &RepoDid, key: &str) {
-    if let Err(err) = ctx.objects.delete_batch(&[key.to_owned()]).await {
-        tracing::warn!(
-            repo = %repo_did,
-            key = %key,
-            error = %err,
-            "failed to delete uploaded pack after staged index spill error"
-        );
-    }
-}
-
 async fn spill_index_ndjson(
     ctx: &ComputeContext,
     repo_did: &RepoDid,
@@ -505,6 +511,7 @@ async fn spill_index_ndjson(
 ) -> CoreResult<String> {
     let index_key = staged_index_key(repo_did, pack_id);
     let ndjson = encode_staged_pack_index_ndjson(objects, commits)?;
+
     ctx.objects
         .put(
             &index_key,
@@ -529,6 +536,7 @@ async fn spill_pack_index_if_large(
     if objects.len().saturating_add(commits.len()) <= STAGED_INDEX_SPILL_THRESHOLD {
         return Ok(PackIndex::Inline { objects, commits });
     }
+
     let index_key = spill_index_ndjson(ctx, repo_did, pack_id, &objects, &commits).await?;
 
     Ok(PackIndex::Staged { index_key })
@@ -545,6 +553,7 @@ async fn persist_prepared_pack(
     ctx.objects
         .put(&pack_key, ingested.pack_bytes, PutOptions::default())
         .await?;
+
     let index = match spill_pack_index_if_large(
         ctx,
         repo_did,
@@ -556,7 +565,14 @@ async fn persist_prepared_pack(
     {
         Ok(index) => index,
         Err(err) => {
-            delete_uploaded_pack_best_effort(ctx, repo_did, &pack_key).await;
+            delete_objects_best_effort(
+                ctx.objects.as_ref(),
+                repo_did,
+                &[pack_key],
+                "staged index spill rollback",
+            )
+            .await;
+
             return Err(err);
         }
     };
@@ -589,6 +605,7 @@ pub async fn peel_public_tags(
     let Ok(initial_headers) = reader.headers(&initial_oids).await else {
         return BTreeMap::new();
     };
+
     let mut active: Vec<(RefName, Oid)> = tag_refs
         .into_iter()
         .filter(|(_, oid)| {
@@ -603,6 +620,7 @@ pub async fn peel_public_tags(
         if active.is_empty() {
             break;
         }
+
         let tag_oids: Vec<Oid> = active.iter().map(|(_, oid)| *oid).collect();
         let Ok(objs) = reader.read_batch(&tag_oids).await else {
             break;
@@ -616,6 +634,7 @@ pub async fn peel_public_tags(
                 stepped.push((name, target));
             }
         }
+
         if stepped.is_empty() {
             break;
         }
@@ -635,6 +654,7 @@ pub async fn peel_public_tags(
                 None => {}
             }
         }
+
         active = next_active;
     }
 
@@ -646,6 +666,7 @@ pub async fn find_common_haves(reader: &PackObjectReader, haves: &[Oid]) -> Vec<
     if haves.is_empty() {
         return Vec::new();
     }
+
     let locs = match reader.lookup_locations(haves).await {
         Ok(locs) => locs,
         Err(err) => {
@@ -675,42 +696,32 @@ pub async fn execute_receive_pack(
     snapshot_key: &str,
     body: Bytes,
 ) -> CoreResult<OffloadedReceivePackResult> {
-    let meta: Arc<dyn GitMetaReader> =
-        load_snapshot_reader(ctx, &repo_did, snapshot_key, Some(object_format)).await?;
-
+    let (meta, reader) = ctx
+        .load_pack_reader(&repo_did, snapshot_key, object_format)
+        .await?;
     let parsed = parse_receive_pack_request(&body, object_format)?;
     let snapshot_refs = meta.list_refs(&repo_did).await?;
     let classified = classify_receive_commands(&parsed.commands, &snapshot_refs.default_branch);
 
-    let caps = parsed.caps;
-    let push_options = parsed.push_options;
+    let mut result = OffloadedReceivePackResult {
+        ref_updates: classified.ref_updates,
+        rejected_commands: classified.rejected_commands,
+        caps: parsed.caps,
+        push_options: parsed.push_options,
+        pack: None,
+        unpack_error: None,
+    };
 
-    if (caps.atomic && !classified.rejected_commands.is_empty())
-        || classified.ref_updates.is_empty()
+    if (result.caps.atomic && !result.rejected_commands.is_empty())
+        || result.ref_updates.is_empty()
         || parsed.pack.is_empty()
     {
-        return Ok(OffloadedReceivePackResult {
-            ref_updates: classified.ref_updates,
-            rejected_commands: classified.rejected_commands,
-            caps,
-            push_options,
-            pack: None,
-            unpack_error: None,
-        });
+        return Ok(result);
     }
 
-    let pack_bytes = body.slice_ref(parsed.pack);
     let pack_id = ctx.next_pack_id();
-    let reader = PackObjectReader::new(
-        repo_did.clone(),
-        object_format,
-        meta,
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
-
-    let ingested = match ingest_pack(
-        pack_bytes,
+    match ingest_pack(
+        body.slice_ref(parsed.pack),
         &pack_id,
         object_format,
         ctx.pack_limits,
@@ -719,56 +730,25 @@ pub async fn execute_receive_pack(
     )
     .await
     {
-        Ok(ok) => ok,
-        Err(err) => {
-            return Ok(OffloadedReceivePackResult {
-                ref_updates: classified.ref_updates,
-                rejected_commands: classified.rejected_commands,
-                caps,
-                push_options,
-                pack: None,
-                unpack_error: Some(err.to_string()),
-            });
+        Ok(ingested) => {
+            result.pack = Some(persist_prepared_pack(ctx, &repo_did, pack_id, ingested).await?);
         }
-    };
+        Err(err) => result.unpack_error = Some(err.to_string()),
+    }
 
-    let pack = persist_prepared_pack(ctx, &repo_did, pack_id, ingested).await?;
-
-    Ok(OffloadedReceivePackResult {
-        ref_updates: classified.ref_updates,
-        rejected_commands: classified.rejected_commands,
-        caps,
-        push_options,
-        pack: Some(pack),
-        unpack_error: None,
-    })
+    Ok(result)
 }
 
 /// Executes a stateless LSM packfile compaction + reachability GC pass over a
-/// staged [`prusik_ports::RepoGitSnapshot`], uploading the consolidated L1 pack
-/// when above [`DEFAULT_INLINE_PACK_THRESHOLD_BYTES`] and returning a
-/// [`prusik_ports::CompactionPlan`] for the authoritative metadata store to
-/// stamp with `retiring_at` and commit.
+/// staged [`prusik_ports::RepoGitSnapshot`].
 pub async fn execute_compact(
     ctx: &ComputeContext,
     req: CompactionRequest,
 ) -> CoreResult<OffloadedCompactionResult> {
-    let meta: Arc<dyn GitMetaReader> = load_snapshot_reader(
-        ctx,
-        &req.repo_did,
-        &req.snapshot_key,
-        Some(req.object_format),
-    )
-    .await?;
-
+    let (meta, reader) = ctx
+        .load_pack_reader(&req.repo_did, &req.snapshot_key, req.object_format)
+        .await?;
     let new_pack_id = format!("l1-{}", ctx.next_pack_id());
-    let reader = PackObjectReader::new(
-        req.repo_did.clone(),
-        req.object_format,
-        Arc::clone(&meta),
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
 
     let Some(pass) = run_compact_pass(
         meta.as_ref(),
@@ -794,18 +774,53 @@ pub async fn execute_compact(
             match spill_index_ndjson(ctx, &req.repo_did, &new_pack_id, objects, &[]).await {
                 Ok(key) => key,
                 Err(err) => {
-                    if let Some(pack_key) = pass.uploaded_pack_key.as_deref() {
-                        delete_uploaded_pack_best_effort(ctx, &req.repo_did, pack_key).await;
+                    if let Some(pack_key) = pass.uploaded_pack_key {
+                        delete_objects_best_effort(
+                            ctx.objects.as_ref(),
+                            &req.repo_did,
+                            &[pack_key],
+                            "compaction index spill rollback",
+                        )
+                        .await;
                     }
+
                     return Err(err);
                 }
             };
+
         plan.objects = CompactionIndex::Staged { index_key };
     }
 
     Ok(OffloadedCompactionResult {
         summary: pass.summary,
         plan: Some(plan),
+    })
+}
+
+async fn ingest_and_build_sync_summary(
+    ctx: &ComputeContext,
+    dest_repo_did: &RepoDid,
+    object_format: ObjectFormat,
+    default_branch: Option<BranchName>,
+    refs: BTreeMap<RefName, Oid>,
+    wants: &[Oid],
+    pack_bytes: Option<Bytes>,
+) -> CoreResult<RemoteSyncSummary> {
+    let pack = match pack_bytes {
+        Some(bytes) => {
+            let pack_id = ctx.next_pack_id();
+            let ingested =
+                ingest_pack(bytes, &pack_id, object_format, ctx.pack_limits, None, wants).await?;
+            Some(persist_prepared_pack(ctx, dest_repo_did, pack_id, ingested).await?)
+        }
+        None => None,
+    };
+
+    Ok(RemoteSyncSummary {
+        object_format,
+        default_branch,
+        pack,
+        refs,
     })
 }
 
@@ -830,34 +845,16 @@ pub async fn execute_remote_sync(
     )
     .await?;
 
-    let Some(pack_bytes) = fetched.pack_bytes else {
-        return Ok(RemoteSyncSummary {
-            object_format: fetched.object_format,
-            default_branch: fetched.default_branch,
-            pack: None,
-            refs: fetched.refs,
-        });
-    };
-
-    let pack_id = ctx.next_pack_id();
-    let ingested = ingest_pack(
-        pack_bytes,
-        &pack_id,
+    ingest_and_build_sync_summary(
+        ctx,
+        &req.repo_did,
         fetched.object_format,
-        ctx.pack_limits,
-        None,
+        fetched.default_branch,
+        fetched.refs,
         &fetched.wants,
+        fetched.pack_bytes,
     )
-    .await?;
-
-    let pack = persist_prepared_pack(ctx, &req.repo_did, pack_id, ingested).await?;
-
-    Ok(RemoteSyncSummary {
-        object_format: fetched.object_format,
-        default_branch: fetched.default_branch,
-        pack: Some(pack),
-        refs: fetched.refs,
-    })
+    .await
 }
 
 /// Builds a self-contained packfile for `req.dest_repo_did` from a staged
@@ -866,52 +863,22 @@ pub async fn execute_local_fork(
     ctx: &ComputeContext,
     req: LocalForkRequest,
 ) -> CoreResult<RemoteSyncSummary> {
-    let meta: Arc<dyn GitMetaReader> = load_snapshot_reader(
-        ctx,
-        &req.source_repo_did,
-        &req.snapshot_key,
-        Some(req.object_format),
-    )
-    .await?;
-
-    let reader = PackObjectReader::new(
-        req.source_repo_did.clone(),
-        req.object_format,
-        Arc::clone(&meta),
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
+    let (meta, reader) = ctx
+        .load_pack_reader(&req.source_repo_did, &req.snapshot_key, req.object_format)
+        .await?;
     reader.prefer_whole_pack_cache();
-
     let fork = build_local_fork_pack(meta.as_ref(), &req.source_repo_did, &reader).await?;
-    let Some(pack_bytes) = fork.pack_bytes else {
-        return Ok(RemoteSyncSummary {
-            object_format: req.object_format,
-            default_branch: Some(fork.default_branch),
-            pack: None,
-            refs: fork.public_refs,
-        });
-    };
 
-    let pack_id = ctx.next_pack_id();
-    let ingested = ingest_pack(
-        pack_bytes,
-        &pack_id,
+    ingest_and_build_sync_summary(
+        ctx,
+        &req.dest_repo_did,
         req.object_format,
-        ctx.pack_limits,
-        None,
+        Some(fork.default_branch),
+        fork.public_refs,
         &fork.wants,
+        fork.pack_bytes,
     )
-    .await?;
-
-    let pack = persist_prepared_pack(ctx, &req.dest_repo_did, pack_id, ingested).await?;
-
-    Ok(RemoteSyncSummary {
-        object_format: req.object_format,
-        default_branch: Some(fork.default_branch),
-        pack: Some(pack),
-        refs: fork.public_refs,
-    })
+    .await
 }
 
 /// Executes a `git-upload-pack` request against a staged snapshot and returns
@@ -923,18 +890,12 @@ pub async fn execute_upload_pack(
     snapshot_key: &str,
     body: &[u8],
 ) -> CoreResult<Bytes> {
-    let meta: Arc<dyn GitMetaReader> =
-        load_snapshot_reader(ctx, &repo_did, snapshot_key, Some(object_format)).await?;
+    let (meta, reader) = ctx
+        .load_pack_reader(&repo_did, snapshot_key, object_format)
+        .await?;
     let parsed = parse_upload_pack_request(body, object_format)?;
-    let reader = PackObjectReader::new(
-        repo_did.clone(),
-        object_format,
-        Arc::clone(&meta),
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
-
     let plan = plan_upload_pack_negotiation(&reader, &parsed, false).await;
+
     execute_upload_pack_plan(meta.as_ref(), &repo_did, &reader, parsed, plan).await
 }
 
@@ -948,20 +909,10 @@ pub async fn execute_archive(
         ArchiveWireMode::GitUploadArchive => ArchiveFormat::parse_git(&req.format)?,
         ArchiveWireMode::Xrpc { .. } => ArchiveFormat::parse_xrpc(&req.format)?,
     };
-    let meta: Arc<dyn GitMetaReader> = load_snapshot_reader(
-        ctx,
-        &req.repo_did,
-        &req.snapshot_key,
-        Some(req.object_format),
-    )
-    .await?;
-    let pack_reader = PackObjectReader::new(
-        req.repo_did.clone(),
-        req.object_format,
-        Arc::clone(&meta),
-        Arc::clone(&ctx.objects),
-        ctx.pack_limits,
-    );
+
+    let (meta, pack_reader) = ctx
+        .load_pack_reader(&req.repo_did, &req.snapshot_key, req.object_format)
+        .await?;
     pack_reader.prefer_whole_pack_cache();
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     let reader: Arc<dyn GitObjectReader> = Arc::new(pack_reader);

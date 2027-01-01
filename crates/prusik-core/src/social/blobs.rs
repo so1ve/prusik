@@ -6,7 +6,6 @@ use prusik_types::{BlobCid, RepoDid, WireError};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::records::common::serialize_tagged_map;
 use super::{IMAGE_EMBED_TYPE, SocialResult, VIDEO_EMBED_TYPE};
 
 pub const OCTET_STREAM: &str = "application/octet-stream";
@@ -38,6 +37,7 @@ pub fn is_html_mime(mime: &str) -> bool {
 /// `image/heif-sequence`), and SVG.
 pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     let prefix = &bytes[..bytes.len().min(SNIFF_BYTES)];
+
     match prefix {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
@@ -81,6 +81,7 @@ fn sniff_bmff(prefix: &[u8]) -> Option<&'static str> {
     let (compatible, _) = payload.get(8..)?.as_chunks::<4>();
     let mut heif = None;
     let mut mp4 = false;
+
     for brand in std::iter::once(major).chain(compatible.iter()) {
         match brand {
             b"avif" | b"avis" => return Some("image/avif"),
@@ -107,6 +108,7 @@ fn is_svg(prefix: &[u8]) -> bool {
         .strip_prefix(b"\xEF\xBB\xBF".as_slice())
         .unwrap_or(prefix);
     let bare = bare.trim_ascii_start();
+
     bare.starts_with(b"<svg")
         || (bare.starts_with(b"<?xml") && bare.windows(4).any(|window| window == b"<svg"))
 }
@@ -133,6 +135,7 @@ pub fn validate_blob_mime(mime: &str, what: &str) -> SocialResult<()> {
             "An {what}'s `mimeType` is missing."
         )));
     }
+
     if is_html_mime(mime) {
         return Err(WireError::invalid_request(format!(
             "An {what}'s `mimeType` is never html, and this one is {mime}. Please use \
@@ -151,6 +154,7 @@ pub fn validate_upload_blob(bytes: &[u8], content_type: Option<&str>) -> SocialR
             "This upload's body is empty; please send the attachment bytes as the body.",
         ));
     }
+
     let size = bytes.len() as u64;
     if size > MAX_UPLOAD_BYTES {
         return Err(WireError::request_too_large(format!(
@@ -249,6 +253,7 @@ impl MarkupEmbed {
                         blob.mime_type
                     )));
                 }
+
                 if blob.size > MAX_IMAGE_BYTES {
                     return Err(WireError::invalid_request(format!(
                         "An attachment of {} bytes is over the {MAX_IMAGE_BYTES}-byte limit.",
@@ -267,6 +272,7 @@ impl MarkupEmbed {
                         blob.mime_type
                     )));
                 }
+
                 if blob.size > MAX_VIDEO_BYTES {
                     return Err(WireError::invalid_request(format!(
                         "An attachment of {} bytes is over the {MAX_VIDEO_BYTES}-byte limit.",
@@ -297,6 +303,7 @@ impl Serialize for MarkupEmbed {
                 map.serialize_entry("video", blob)?;
             }
         }
+
         map.end()
     }
 }
@@ -315,6 +322,7 @@ struct MarkupEmbedRaw {
 impl<'de> Deserialize<'de> for MarkupEmbed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = MarkupEmbedRaw::deserialize(deserializer)?;
+
         Self::from_raw(&raw.kind, raw.image, raw.video)
             .map_err(|err| serde::de::Error::custom(err.message()))
     }

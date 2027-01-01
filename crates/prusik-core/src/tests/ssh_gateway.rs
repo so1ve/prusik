@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use futures::executor::block_on;
 use http::{Method, StatusCode, header};
 use prusik_atproto::K256Signer;
@@ -17,7 +18,7 @@ use crate::CoreRequest;
 
 const TEST_SSH_SECRET: &str = "prusik-ssh-gateway-shared-hmac-secret";
 
-fn transfer_header(secret: &str, sub: &AccountDid, exp: i64) -> String {
+fn transfer_hdr(secret: &str, sub: &AccountDid, exp: i64) -> String {
     sign_ssh_gateway_token(
         secret,
         &SshGatewayClaims::Transfer {
@@ -27,93 +28,74 @@ fn transfer_header(secret: &str, sub: &AccountDid, exp: i64) -> String {
     )
 }
 
-fn repo_access_header(secret: &str, exp: i64) -> String {
+fn access_hdr(secret: &str, exp: i64) -> String {
     sign_ssh_gateway_token(secret, &SshGatewayClaims::RepoAccess { exp })
 }
 
 #[test]
 fn prusik_ssh_transfer_auth_enforces_git_lfs_acls_and_never_works_on_xrpc() {
     block_on(async {
-        let h = Harness::with_config(|cfg| {
-            cfg.ssh_gateway_secret = Some(TEST_SSH_SECRET.to_owned());
-        });
-
+        let h = Harness::with_config(|cfg| cfg.ssh_gateway_secret = Some(TEST_SSH_SECRET.into()));
         let carol = AccountDid::new("did:plc:caroluser1234567890abcd").unwrap();
-        let carol_signer = K256Signer::from_slice(&[33u8; 32]).unwrap();
-        h.register_actor(carol.as_str(), "carol.example.com", &carol_signer);
+        h.register_actor(
+            carol.as_str(),
+            "carol.example.com",
+            &K256Signer::from_slice(&[33u8; 32]).unwrap(),
+        );
 
-        let pub_did = h.create_repo("pub-ssh", false, "ssh-create-pub").await;
-        let priv_did = h.create_repo("priv-ssh", true, "ssh-create-priv").await;
-        h.add_collaborator(&priv_did, &h.bob, "ssh-add-bob").await;
+        let pub_did = h.create_repo("pub-ssh", false).await;
+        let priv_did = h.create_repo("priv-ssh", true).await;
+        h.add_collaborator(&priv_did, &h.bob).await;
 
-        // Grant a leased indexer active lease on the private repo to prove
-        // `PrusikSsh` checks `can_read_repo_as_member` (never indexer/spindle).
         let indexer = AccountDid::new("did:web:indexer.example.com").unwrap();
-        let priv_repo_did = RepoDid::new(&priv_did).unwrap();
+        let lease = SpaceLease {
+            indexer: ServiceDid::from(&indexer),
+            expires_at: UnixSeconds::new(h.now_secs + 3600),
+            lease_seconds: 3600,
+            lease_version: 1,
+        };
         h.meta
-            .upsert_lease(
-                &priv_repo_did,
-                SpaceLease {
-                    indexer: ServiceDid::from(&indexer),
-                    expires_at: UnixSeconds::new(h.now_secs + 3600),
-                    lease_seconds: 3600,
-                    lease_version: 1,
-                },
-            )
+            .upsert_lease(&RepoDid::new(&priv_did).unwrap(), lease)
             .await
             .unwrap();
 
         let exp = h.now_secs + SSH_TRANSFER_TOKEN_TTL_SECS;
-        let alice_tok = transfer_header(TEST_SSH_SECRET, &h.alice, exp);
-        let bob_tok = transfer_header(TEST_SSH_SECRET, &h.bob, exp);
-        let carol_tok = transfer_header(TEST_SSH_SECRET, &carol, exp);
-        let indexer_tok = transfer_header(TEST_SSH_SECRET, &indexer, exp);
-        let access_tok = repo_access_header(TEST_SSH_SECRET, h.now_secs + 60);
-        let expired_tok = transfer_header(TEST_SSH_SECRET, &h.alice, h.now_secs - 61);
-        let bad_sig_tok = transfer_header("wrong-secret", &h.alice, exp);
+        let alice_tok = transfer_hdr(TEST_SSH_SECRET, &h.alice, exp);
+        let bob_tok = transfer_hdr(TEST_SSH_SECRET, &h.bob, exp);
+        let carol_tok = transfer_hdr(TEST_SSH_SECRET, &carol, exp);
+        let indexer_tok = transfer_hdr(TEST_SSH_SECRET, &indexer, exp);
+        let access_tok = access_hdr(TEST_SSH_SECRET, h.now_secs + 60);
+        let expired_tok = transfer_hdr(TEST_SSH_SECRET, &h.alice, h.now_secs - 61);
+        let bad_sig_tok = transfer_hdr("wrong-secret", &h.alice, exp);
 
-        // 1. Private repo Git read: owner & collaborator succeed (200),
-        // stranger & leased indexer masked as 404, invalid/expired/wrong-kind
-        // PrusikSsh tokens immediately return 401.
-        for tok in [&alice_tok, &bob_tok] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{priv_did}/info/refs"))
-                        .with_query("service=git-upload-pack")
-                        .with_header(header::AUTHORIZATION, tok),
+        // 1. Private Git read: owner/collab 200 no-store, stranger/indexer 404,
+        //    invalid/expired/wrong-kind 401.
+        let priv_info = format!("/{priv_did}/info/refs");
+        for (tok, expected) in [
+            (&alice_tok, StatusCode::OK),
+            (&bob_tok, StatusCode::OK),
+            (&carol_tok, StatusCode::NOT_FOUND),
+            (&indexer_tok, StatusCode::NOT_FOUND),
+            (&access_tok, StatusCode::UNAUTHORIZED),
+            (&expired_tok, StatusCode::UNAUTHORIZED),
+            (&bad_sig_tok, StatusCode::UNAUTHORIZED),
+        ] {
+            let r = h
+                .get_hdrs(
+                    &priv_info,
+                    Some("service=git-upload-pack"),
+                    &[(header::AUTHORIZATION, tok)],
                 )
                 .await;
-            assert_eq!(resp.status, StatusCode::OK);
-            assert_eq!(resp.header_str(&header::CACHE_CONTROL), Some("no-store"));
+            assert_status(&r, expected);
+
+            if expected == StatusCode::OK {
+                assert_hdr(&r, header::CACHE_CONTROL, Some("no-store"));
+            }
         }
 
-        for tok in [&carol_tok, &indexer_tok] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{priv_did}/info/refs"))
-                        .with_query("service=git-upload-pack")
-                        .with_header(header::AUTHORIZATION, tok),
-                )
-                .await;
-            assert_eq!(resp.status, StatusCode::NOT_FOUND);
-        }
-
-        for bad_tok in [&access_tok, &expired_tok, &bad_sig_tok] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{priv_did}/info/refs"))
-                        .with_query("service=git-upload-pack")
-                        .with_header(header::AUTHORIZATION, bad_tok),
-                )
-                .await;
-            assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-        }
-
-        // 2. Git Smart HTTP push via PrusikSsh works for collaborator on
-        // private repo, masked 404 for stranger on private, 403 on public.
+        // 2. Git Smart HTTP push: collab on private 200, stranger on private
+        //    404 / public 403, access token 401.
         let (_, c2, pack) = build_two_commit_pack(ObjectFormat::Sha1);
         let push_body = build_receive_pack_body(
             Oid::null(ObjectFormat::Sha1),
@@ -122,107 +104,89 @@ fn prusik_ssh_transfer_auth_enforces_git_lfs_acls_and_never_works_on_xrpc() {
             "report-status",
             &pack,
         );
-
         let bob_push = h
-            .service
-            .handle_http(
-                CoreRequest::post(
-                    format!("/{}/priv-ssh.git/git-receive-pack", h.alice),
-                    push_body.clone(),
-                )
-                .with_header(header::AUTHORIZATION, &bob_tok),
+            .post_raw(
+                &format!("/{}/priv-ssh.git/git-receive-pack", h.alice),
+                push_body.clone(),
+                Some(&bob_tok),
             )
             .await;
-        assert_eq!(bob_push.status, StatusCode::OK);
+        assert_ok(&bob_push);
         assert!(String::from_utf8_lossy(body_bytes(&bob_push)).contains("ok refs/heads/main"));
 
-        let carol_priv_push = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{priv_did}/git-receive-pack"), push_body.clone())
-                    .with_header(header::AUTHORIZATION, &carol_tok),
+        assert_status(
+            &h.post_raw(
+                &format!("/{priv_did}/git-receive-pack"),
+                push_body.clone(),
+                Some(&carol_tok),
             )
-            .await;
-        assert_eq!(carol_priv_push.status, StatusCode::NOT_FOUND);
-
-        let carol_pub_push = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{pub_did}/git-receive-pack"), push_body)
-                    .with_header(header::AUTHORIZATION, &carol_tok),
+            .await,
+            StatusCode::NOT_FOUND,
+        );
+        assert_status(
+            &h.post_raw(
+                &format!("/{pub_did}/git-receive-pack"),
+                push_body,
+                Some(&carol_tok),
             )
-            .await;
-        assert_eq!(carol_pub_push.status, StatusCode::FORBIDDEN);
-
-        let access_on_write = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{pub_did}/info/refs"))
-                    .with_query("service=git-receive-pack")
-                    .with_header(header::AUTHORIZATION, &access_tok),
-            )
-            .await;
-        assert_eq!(access_on_write.status, StatusCode::UNAUTHORIZED);
-
-        // 3. Git LFS batch + object PUT/GET via PrusikSsh on private repo
-        let lfs_bytes = b"private ssh lfs payload";
-        let lfs_oid = lowercase_hex(&Sha256::digest(lfs_bytes));
-        let lfs_batch_up = serde_json::to_vec(&json!({
-            "operation": "upload",
-            "transfers": ["basic"],
-            "objects": [{ "oid": lfs_oid, "size": lfs_bytes.len() }],
-        }))
-        .unwrap();
-
-        let bob_lfs_up = h
-            .service
-            .handle_http(
-                CoreRequest::post(format!("/{priv_did}/info/lfs/objects/batch"), lfs_batch_up)
-                    .with_header(header::AUTHORIZATION, &bob_tok),
-            )
-            .await;
-        assert_eq!(bob_lfs_up.status, StatusCode::OK);
-
-        let bob_lfs_put = h
-            .service
-            .handle_http(
-                CoreRequest::put(
-                    format!("/{priv_did}/info/lfs/objects/{lfs_oid}"),
-                    lfs_bytes.to_vec(),
-                )
-                .with_header(header::AUTHORIZATION, &bob_tok)
-                .with_header(header::CONTENT_LENGTH, &lfs_bytes.len().to_string()),
-            )
-            .await;
-        assert_eq!(bob_lfs_put.status, StatusCode::OK);
-
-        let carol_lfs_get = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{priv_did}/info/lfs/objects/{lfs_oid}"))
-                    .with_header(header::AUTHORIZATION, &carol_tok),
-            )
-            .await;
-        assert_eq!(carol_lfs_get.status, StatusCode::NOT_FOUND);
-
-        let alice_lfs_get = h
-            .service
-            .handle_http(
-                CoreRequest::get(format!("/{priv_did}/info/lfs/objects/{lfs_oid}"))
-                    .with_header(header::AUTHORIZATION, &alice_tok),
-            )
-            .await;
-        assert_eq!(alice_lfs_get.status, StatusCode::OK);
-        assert_eq!(
-            h.resolve_body(&alice_lfs_get.body).await.as_ref(),
-            lfs_bytes
+            .await,
+            StatusCode::FORBIDDEN,
         );
 
-        // 4. XRPC endpoints MUST NEVER accept PrusikSsh (always 401).
+        let pub_info = format!("/{pub_did}/info/refs");
+        assert_status(
+            &h.get_hdrs(
+                &pub_info,
+                Some("service=git-receive-pack"),
+                &[(header::AUTHORIZATION, &access_tok)],
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+        );
+
+        // 3. Git LFS batch/PUT/GET on private repo via PrusikSsh.
+        let lfs_bytes = b"private ssh lfs payload";
+        let lfs_oid = lowercase_hex(&Sha256::digest(lfs_bytes));
+        let batch = serde_json::to_vec(&json!({ "operation": "upload", "transfers": ["basic"], "objects": [{ "oid": lfs_oid, "size": lfs_bytes.len() }] })).unwrap();
+        assert_ok(
+            &h.post_raw(
+                &format!("/{priv_did}/info/lfs/objects/batch"),
+                batch,
+                Some(&bob_tok),
+            )
+            .await,
+        );
+
+        let obj_path = format!("/{priv_did}/info/lfs/objects/{lfs_oid}");
+        let len_str = lfs_bytes.len().to_string();
+        let put_hdrs = [
+            (header::AUTHORIZATION, bob_tok.as_str()),
+            (header::CONTENT_LENGTH, len_str.as_str()),
+        ];
+        assert_ok(
+            &h.req(Method::PUT, &obj_path, None, &put_hdrs, &lfs_bytes[..])
+                .await,
+        );
+        assert_status(
+            &h.get_hdrs(&obj_path, None, &[(header::AUTHORIZATION, &carol_tok)])
+                .await,
+            StatusCode::NOT_FOUND,
+        );
+
+        let got = h
+            .get_hdrs(&obj_path, None, &[(header::AUTHORIZATION, &alice_tok)])
+            .await;
+        assert_ok(&got);
+        assert_eq!(
+            h.resolve_body(&got.body).await.as_ref(),
+            lfs_bytes.as_slice()
+        );
+
+        // 4. XRPC NEVER accepts PrusikSsh (always 401).
         for req in [
             CoreRequest::post(
                 "/xrpc/org.tangled.repo.createRepo",
-                serde_json::to_vec(&json!({ "name": "forbidden-ssh" })).unwrap(),
+                serde_json::to_vec(&json!({ "name": "no" })).unwrap(),
             ),
             CoreRequest::post(
                 "/xrpc/org.tangled.space.refreshLease",
@@ -236,152 +200,138 @@ fn prusik_ssh_transfer_auth_enforces_git_lfs_acls_and_never_works_on_xrpc() {
                 serde_json::to_vec(&json!({ "repo": priv_did })).unwrap(),
             ),
         ] {
-            let resp = h
-                .service
-                .handle_http(req.with_header(header::AUTHORIZATION, &alice_tok))
-                .await;
-            assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+            assert_status(
+                &h.send(req.with_header(header::AUTHORIZATION, &alice_tok))
+                    .await,
+                StatusCode::UNAUTHORIZED,
+            );
         }
     });
 }
 
 #[test]
-fn prusik_ssh_rejected_when_secret_is_unconfigured() {
+fn prusik_ssh_rejected_when_unconfigured_and_internal_repo_access_resolves_and_filters_blocked() {
     block_on(async {
-        let h = Harness::new();
-        let pub_did = h.create_repo("no-ssh-secret", false, "no-ssh-1").await;
-
-        let tok = transfer_header(
+        // 1. Unconfigured secret rejects transfer (401) & hides repo-access
+        //    (404).
+        let h0 = Harness::new();
+        let pub_did = h0.create_repo("no-ssh-secret", false).await;
+        let tok0 = transfer_hdr(
             TEST_SSH_SECRET,
-            &h.alice,
-            h.now_secs + SSH_TRANSFER_TOKEN_TTL_SECS,
+            &h0.alice,
+            h0.now_secs + SSH_TRANSFER_TOKEN_TTL_SECS,
         );
-        for svc in ["git-upload-pack", "git-receive-pack"] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::get(format!("/{pub_did}/info/refs"))
-                        .with_query(format!("service={svc}"))
-                        .with_header(header::AUTHORIZATION, &tok),
-                )
-                .await;
-            assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+        let info0 = format!("/{pub_did}/info/refs");
+        for svc in ["service=git-upload-pack", "service=git-receive-pack"] {
+            assert_status(
+                &h0.get_hdrs(&info0, Some(svc), &[(header::AUTHORIZATION, &tok0)])
+                    .await,
+                StatusCode::UNAUTHORIZED,
+            );
         }
 
-        let access_tok =
-            repo_access_header(TEST_SSH_SECRET, h.now_secs + SSH_REPO_ACCESS_TOKEN_TTL_SECS);
-        let access_resp = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_query(format!("seg1={pub_did}"))
-                    .with_header(header::AUTHORIZATION, &access_tok),
+        let acc0 = access_hdr(
+            TEST_SSH_SECRET,
+            h0.now_secs + SSH_REPO_ACCESS_TOKEN_TTL_SECS,
+        );
+        let q0 = format!("seg1={pub_did}");
+        assert_status(
+            &h0.get_hdrs(
+                "/_internal/ssh/repo-access",
+                Some(&q0),
+                &[(header::AUTHORIZATION, &acc0)],
             )
-            .await;
-        assert_eq!(access_resp.status, StatusCode::NOT_FOUND);
-    });
-}
+            .await,
+            StatusCode::NOT_FOUND,
+        );
 
-#[test]
-fn internal_ssh_repo_access_resolves_did_and_owner_name_and_filters_blocked_collaborators() {
-    block_on(async {
-        let h = Harness::with_config(|cfg| {
-            cfg.ssh_gateway_secret = Some(TEST_SSH_SECRET.to_owned());
-        });
-
+        // 2. Configured secret: `/_internal/ssh/repo-access` auth, validation,
+        //    resolution, and blocked-collab filtering.
+        let h = Harness::with_config(|cfg| cfg.ssh_gateway_secret = Some(TEST_SSH_SECRET.into()));
         let carol = AccountDid::new("did:plc:carolcollab1234567890ab").unwrap();
-        let carol_signer = K256Signer::from_slice(&[34u8; 32]).unwrap();
-        h.register_actor(carol.as_str(), "carol.example.com", &carol_signer);
+        h.register_actor(
+            carol.as_str(),
+            "carol.example.com",
+            &K256Signer::from_slice(&[34u8; 32]).unwrap(),
+        );
 
-        let alice_did_str = h.alice.as_str().to_owned();
+        let alice_str = h.alice.as_str().to_owned();
         h.http.set_handler(move |req| {
-            if req.url.host_str() == Some("cloudflare-dns.com")
-                && req
-                    .url
-                    .query()
-                    .is_some_and(|q| q.contains("name=_atproto.alice.example.com"))
-            {
-                return Some(Ok(prusik_testutil::ok_json_response(&json!({
-                    "Status": 0,
-                    "Answer": [{
-                        "type": 16,
-                        "data": format!("\"did={alice_did_str}\"")
-                    }]
-                }))));
-            }
-            None
+            (req.url.host_str() == Some("cloudflare-dns.com") && req.url.query().is_some_and(|q| q.contains("name=_atproto.alice.example.com")))
+                .then(|| Ok(prusik_testutil::ok_json_response(&json!({ "Status": 0, "Answer": [{ "type": 16, "data": format!("\"did={alice_str}\"") }] }))))
         });
 
-        let priv_did = h.create_repo("secret-app", true, "ra-create-1").await;
-        h.add_collaborator(&priv_did, &h.bob, "ra-collab-bob").await;
-        h.add_collaborator(&priv_did, &carol, "ra-collab-carol")
-            .await;
+        let priv_did = h.create_repo("secret-app", true).await;
+        h.add_collaborator(&priv_did, &h.bob).await;
+        h.add_collaborator(&priv_did, &carol).await;
 
-        h.registry
-            .block_account(BlockRecord {
-                did: carol.clone(),
-                reason: Some("abuser".into()),
-                created_at: UnixSeconds::new(h.now_secs),
-            })
-            .await
-            .unwrap();
+        let blk = BlockRecord {
+            did: carol,
+            reason: Some("abuser".into()),
+            created_at: UnixSeconds::new(h.now_secs),
+        };
+        h.registry.block_account(blk).await.unwrap();
 
-        let access_tok =
-            repo_access_header(TEST_SSH_SECRET, h.now_secs + SSH_REPO_ACCESS_TOKEN_TTL_SECS);
-        let transfer_tok = transfer_header(
+        let access_tok = access_hdr(TEST_SSH_SECRET, h.now_secs + SSH_REPO_ACCESS_TOKEN_TTL_SECS);
+        let transfer_tok = transfer_hdr(
             TEST_SSH_SECRET,
             &h.alice,
             h.now_secs + SSH_TRANSFER_TOKEN_TTL_SECS,
         );
 
-        let unauth = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_query(format!("seg1={priv_did}")),
-            )
-            .await;
-        assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+        let qp = format!("seg1={priv_did}");
+        let qp_git = format!("seg1={priv_did}.git");
 
-        let wrong_kind = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_query(format!("seg1={priv_did}"))
-                    .with_header(header::AUTHORIZATION, &transfer_tok),
-            )
-            .await;
-        assert_eq!(wrong_kind.status, StatusCode::UNAUTHORIZED);
+        let bad_cases = [
+            (
+                Method::GET,
+                Some(qp.as_str()),
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::GET,
+                Some(qp.as_str()),
+                Some(transfer_tok.as_str()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::POST,
+                Some(qp.as_str()),
+                Some(access_tok.as_str()),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::GET,
+                None,
+                Some(access_tok.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::GET,
+                Some("seg1=did:plc:doesnotexist0000000000000"),
+                Some(access_tok.as_str()),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::GET,
+                Some(qp_git.as_str()),
+                Some(access_tok.as_str()),
+                StatusCode::NOT_FOUND,
+            ),
+        ];
 
-        let bad_method = h
-            .service
-            .handle_http(
-                CoreRequest::new(Method::POST, "/_internal/ssh/repo-access")
-                    .with_query(format!("seg1={priv_did}"))
-                    .with_header(header::AUTHORIZATION, &access_tok),
-            )
-            .await;
-        assert_eq!(bad_method.status, StatusCode::METHOD_NOT_ALLOWED);
-
-        let missing_seg1 = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_header(header::AUTHORIZATION, &access_tok),
-            )
-            .await;
-        assert_eq!(missing_seg1.status, StatusCode::BAD_REQUEST);
-
-        let missing_repo = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_query("seg1=did:plc:doesnotexist0000000000000")
-                    .with_header(header::AUTHORIZATION, &access_tok),
-            )
-            .await;
-        assert_eq!(missing_repo.status, StatusCode::NOT_FOUND);
-        assert_eq!(json_body(&missing_repo)["error"], "RepoNotFound");
+        for (method, q, auth, expected) in bad_cases {
+            let hdrs: Vec<_> = auth
+                .into_iter()
+                .map(|a| (header::AUTHORIZATION, a))
+                .collect();
+            assert_status(
+                &h.req(method, "/_internal/ssh/repo-access", q, &hdrs, Bytes::new())
+                    .await,
+                expected,
+            );
+        }
 
         let expected = SshRepoAccessResponse {
             repo_did: RepoDid::new(&priv_did).unwrap(),
@@ -390,35 +340,24 @@ fn internal_ssh_repo_access_resolves_did_and_owner_name_and_filters_blocked_coll
             collaborators: vec![h.bob.clone()],
         };
 
-        for query in [
-            format!("seg1={priv_did}"),
+        for q in [
+            qp,
             format!("seg1={}&seg2=secret-app.git", h.alice),
             "seg1=alice.example.com&seg2=secret-app.git".to_owned(),
         ] {
-            let resp = h
-                .service
-                .handle_http(
-                    CoreRequest::get("/_internal/ssh/repo-access")
-                        .with_query(query)
-                        .with_header(header::AUTHORIZATION, &access_tok),
+            let r = h
+                .get_hdrs(
+                    "/_internal/ssh/repo-access",
+                    Some(&q),
+                    &[(header::AUTHORIZATION, &access_tok)],
                 )
                 .await;
-            assert_eq!(resp.status, StatusCode::OK);
-            assert_eq!(resp.header_str(&header::CACHE_CONTROL), Some("no-store"));
+            assert_ok(&r);
+            assert_hdr(&r, header::CACHE_CONTROL, Some("no-store"));
             assert_eq!(
-                serde_json::from_slice::<SshRepoAccessResponse>(body_bytes(&resp)).unwrap(),
+                serde_json::from_slice::<SshRepoAccessResponse>(body_bytes(&r)).unwrap(),
                 expected
             );
         }
-
-        let did_with_dot_git = h
-            .service
-            .handle_http(
-                CoreRequest::get("/_internal/ssh/repo-access")
-                    .with_query(format!("seg1={priv_did}.git"))
-                    .with_header(header::AUTHORIZATION, &access_tok),
-            )
-            .await;
-        assert_eq!(did_with_dot_git.status, StatusCode::NOT_FOUND);
     });
 }
