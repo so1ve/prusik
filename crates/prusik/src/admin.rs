@@ -204,6 +204,7 @@ pub enum MemberCommand {
         #[arg(value_name = "ACCOUNT_DID")]
         account_did: AccountDid,
     },
+
     /// Revoke knot membership from an account DID.
     Remove {
         #[arg(value_name = "ACCOUNT_DID")]
@@ -223,6 +224,7 @@ pub enum UserCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+
     /// Lift an existing knot ban on an account DID.
     Unban {
         #[arg(value_name = "ACCOUNT_DID")]
@@ -255,6 +257,7 @@ fn resolve_auth(args: &AdminArgs) -> Result<XrpcAuth<'_>, String> {
 fn raw_json_output(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
+
     if trimmed.is_empty() {
         "{}".to_owned()
     } else {
@@ -277,6 +280,28 @@ struct AdminSession<'a> {
 }
 
 impl<'a> AdminSession<'a> {
+    fn decode_or_raw<T: serde::de::DeserializeOwned>(
+        raw_json: bool,
+        nsid: &str,
+        body: &[u8],
+        allow_empty: bool,
+        format_human: impl FnOnce(T) -> Result<String, String>,
+    ) -> Result<String, String> {
+        if raw_json {
+            return Ok(raw_json_output(body));
+        }
+
+        let slice = if allow_empty && body.iter().all(u8::is_ascii_whitespace) {
+            b"{}".as_slice()
+        } else {
+            body
+        };
+        let parsed: T =
+            serde_json::from_slice(slice).map_err(|e| format!("invalid {nsid} response: {e}"))?;
+
+        format_human(parsed)
+    }
+
     async fn query<Q: XrpcQuery>(
         self,
         params: &Q::Params,
@@ -287,14 +312,8 @@ impl<'a> AdminSession<'a> {
             .query_raw::<Q>(params, self.auth)
             .await
             .map_err(|e| e.to_string())?;
-        if self.raw_json {
-            return Ok(raw_json_output(&resp.body));
-        }
 
-        let parsed: Q::Output = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid {} response: {e}", Q::NSID))?;
-
-        format_human(parsed)
+        Self::decode_or_raw(self.raw_json, Q::NSID, &resp.body, false, format_human)
     }
 
     async fn call<P: XrpcProcedure>(
@@ -307,19 +326,8 @@ impl<'a> AdminSession<'a> {
             .call_raw::<P>(input, self.auth)
             .await
             .map_err(|e| e.to_string())?;
-        if self.raw_json {
-            return Ok(raw_json_output(&resp.body));
-        }
 
-        let slice = if resp.body.iter().all(u8::is_ascii_whitespace) {
-            b"{}".as_slice()
-        } else {
-            &resp.body
-        };
-        let parsed: P::Output = serde_json::from_slice(slice)
-            .map_err(|e| format!("invalid {} response: {e}", P::NSID))?;
-
-        format_human(parsed)
+        Self::decode_or_raw(self.raw_json, P::NSID, &resp.body, true, format_human)
     }
 
     async fn create_knot_record<R: serde::Serialize>(
@@ -340,6 +348,7 @@ impl<'a> AdminSession<'a> {
             record,
             swap_commit: None,
         };
+
         self.call::<CreateRecord>(&input, |out| {
             Ok(format!("{action} {account_did} ({})", out.uri))
         })
@@ -360,6 +369,7 @@ impl<'a> AdminSession<'a> {
             swap_record: None,
             swap_commit: None,
         };
+
         self.call::<DeleteRecord>(&input, |_| Ok(format!("{action} {account_did}")))
             .await
     }
@@ -374,6 +384,7 @@ fn format_pull_mirror_summary(mirror: &PullMirrorOut) -> String {
         format!("emitPushEvent: {}", mirror.emit_push_event),
         format!("nextSyncAt: {}", mirror.next_sync_at),
     ];
+
     if let Some(last) = &mirror.last_sync_at {
         lines.push(format!("lastSyncAt: {last}"));
     }
@@ -389,6 +400,7 @@ fn format_pull_mirror_summary(mirror: &PullMirrorOut) -> String {
             mirror.consecutive_failures
         ));
     }
+
     lines.join("\n")
 }
 
@@ -422,6 +434,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
             let input = CreateInviteCodeInput {
                 max_uses: *max_uses,
             };
+
             session
                 .call::<CreateInviteCode>(&input, |out| {
                     let invite_url = out.url.or(out.uri).unwrap_or_else(|| {
@@ -482,6 +495,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
             let input = RepairHandoverInput {
                 repo: repo_did.clone(),
             };
+
             session
                 .call::<RepairHandover>(&input, |out| match (repo_did, out) {
                     (Some(_), RepairHandoverOut::Repo { repo, records }) => {
@@ -508,11 +522,13 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                     limit: *limit,
                     before_id: *before_id,
                 };
+
                 session
                     .query::<ListReflog>(&params, |out| {
                         if out.entries.is_empty() {
                             return Ok("no reflog entries".to_owned());
                         }
+
                         let mut lines = Vec::with_capacity(out.entries.len());
                         for e in out.entries {
                             let old = e.old_oid.as_deref().unwrap_or("(none)");
@@ -523,6 +539,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                                 e.id, e.created_at, e.ref_name, old, new, actor, e.source
                             ));
                         }
+
                         Ok(lines.join("\n"))
                     })
                     .await
@@ -537,10 +554,12 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                     ref_name: ref_name.clone(),
                     target_oid: target_oid.clone(),
                 };
+
                 session
                     .call::<RestoreReflog>(&input, |out| {
                         let old = out.old_oid.as_deref().unwrap_or("(none)");
                         let status = if out.changed { "restored" } else { "unchanged" };
+
                         Ok(format!(
                             "{status} {} on {}: {} -> {}",
                             out.ref_name, out.repo, old, out.new_oid
@@ -571,9 +590,11 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                     emit_push_event: Some(*emit_push_event),
                     sync_now: Some(*sync_now),
                 };
+
                 session
                     .call::<SetPullMirror>(&input, |out| {
                         let summary = format_pull_mirror_summary(&out.mirror);
+
                         if let Some(stats) = out.sync {
                             Ok(format!(
                                 "{summary}\nsynced: {} refs, {} objects",
@@ -589,6 +610,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 let params = GetPullMirrorParams {
                     repo: repo_did.clone(),
                 };
+
                 session
                     .query::<GetPullMirror>(&params, |out| match out.mirror {
                         Some(mirror) => Ok(format_pull_mirror_summary(&mirror)),
@@ -600,6 +622,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 let input = SyncPullMirrorInput {
                     repo: repo_did.clone(),
                 };
+
                 session
                     .call::<SyncPullMirror>(&input, |out| {
                         Ok(format!(
@@ -616,6 +639,7 @@ pub async fn run(args: &AdminArgs) -> Result<String, String> {
                 let input = DeletePullMirrorInput {
                     repo: repo_did.clone(),
                 };
+
                 session
                     .call::<DeletePullMirror>(&input, |out| {
                         if out.removed {

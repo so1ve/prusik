@@ -13,9 +13,9 @@ use axum::routing::get;
 use axum::{Router, middleware};
 use http::{Method, StatusCode, header};
 use prusik_atproto::K256Signer;
-use prusik_core::transport::classify_http_route;
 use prusik_core::{
-    CoreBody, CoreRequest, CoreResponse, CoreResult, KnotConfig, KnotPorts, KnotService,
+    CoreRequest, CoreResponse, CoreResult, KnotConfig, KnotPorts, KnotService, ResolvedCoreBody,
+    classify_http_route, resolve_core_body,
 };
 use prusik_ports::{
     Entropy, FirehoseHub, FirehoseReplay, HttpClient, ObjectStore, RegistryStore, RepoMetaStore,
@@ -77,6 +77,8 @@ pub struct NativeKnot {
     pub max_concurrent_requests: usize,
     pub max_concurrent_ws: usize,
     pub compaction_interval: Duration,
+    #[cfg(test)]
+    _tempdir: Option<tempfile::TempDir>,
 }
 
 impl NativeKnot {
@@ -113,6 +115,8 @@ impl NativeKnot {
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             max_concurrent_ws: DEFAULT_MAX_CONCURRENT_WS,
             compaction_interval: DEFAULT_COMPACTION_SWEEP_INTERVAL,
+            #[cfg(test)]
+            _tempdir: None,
         })
     }
 
@@ -153,18 +157,26 @@ impl NativeKnot {
     }
 
     #[cfg(test)]
-    pub(super) fn in_memory(config: KnotConfig, signer: K256Signer) -> CoreResult<Self> {
+    pub fn in_memory(config: KnotConfig, signer: K256Signer) -> CoreResult<Self> {
+        let dir = tempfile::tempdir().map_err(|e| {
+            prusik_ports::PortError::Internal(format!(
+                "failed to create tempdir for test knot: {e}"
+            ))
+        })?;
         let http: Arc<dyn HttpClient> = Arc::new(ReqwestHttpClient::new(HttpLimits::default())?);
 
-        Self::from_parts(
+        let mut knot = Self::from_parts(
             config,
             ObjectStoreAdapter::in_memory(),
-            SqliteRepoTransport::in_memory(),
-            SqliteRegistryTransport::in_memory()?,
+            SqliteRepoTransport::open(dir.path())?,
+            SqliteRegistryTransport::open(dir.path())?,
             SqliteFirehoseHub::in_memory()?,
             http,
             signer,
-        )
+        )?;
+        knot._tempdir = Some(dir);
+
+        Ok(knot)
     }
 
     /// Returns the read/replay interface of this knot's native SQLite Firehose
@@ -261,8 +273,10 @@ where
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         // Skip immediate zero-delay tick so startup isn't slowed unnecessarily.
         ticker.tick().await;
+
         loop {
             tokio::select! {
                 _ = ticker.tick() => on_tick(Arc::clone(&knot), shutdown.clone()).await,
@@ -287,6 +301,7 @@ where
         let crawl_task = (!knot.service.config.crawlers.is_empty()).then(|| {
             let knot = Arc::clone(&knot);
             let token = shutdown_token.clone();
+
             tokio::spawn(async move {
                 tokio::select! {
                     () = knot.service.notify_crawlers() => {}
@@ -336,6 +351,7 @@ where
         if let Some(t) = crawl_task {
             let _ = t.await;
         }
+
         let _ = flush_task.await;
         let _ = compact_task.await;
 
@@ -346,7 +362,7 @@ where
 
 async fn core_response_to_axum(
     resp: CoreResponse,
-    objects: &(impl ObjectStore + ?Sized),
+    objects: &dyn ObjectStore,
     had_auth: bool,
 ) -> Response {
     let CoreResponse {
@@ -354,59 +370,16 @@ async fn core_response_to_axum(
         headers,
         body,
     } = resp;
-    let axum_body = match body {
-        CoreBody::Bytes(bytes) => Body::from(bytes),
-        CoreBody::ObjectRange {
-            key,
-            offset,
-            length,
-        } => {
-            let start = offset.unwrap_or(0);
-            let end_exclusive = match length {
-                Some(len) => match start.checked_add(len) {
-                    Some(end) => Some(end),
-                    None => {
-                        return finalized_wire_error_response(
-                            &WireError::invalid_request("byte range overflow"),
-                            had_auth,
-                        );
-                    }
-                },
-                None => None,
-            };
-            match objects.get_range_stream(&key, start, end_exclusive).await {
-                Ok(Some(stream)) => Body::from_stream(stream),
-                Ok(None) => {
-                    return finalized_wire_error_response(
-                        &WireError::not_found(format!("object {key} not found")),
-                        had_auth,
-                    );
-                }
-                Err(err) => {
-                    return finalized_wire_error_response(&WireError::from(err), had_auth);
-                }
-            }
-        }
-        CoreBody::GitPackStream(spec) => match objects.get_range_stream(&spec.key, 0, None).await {
-            Ok(Some(stream)) => {
-                Body::from_stream(prusik_core::frame_git_pack_stream(stream, spec.framing))
-            }
-            Ok(None) => {
-                return finalized_wire_error_response(
-                    &WireError::not_found(format!("object {} not found", spec.key)),
-                    had_auth,
-                );
-            }
-            Err(err) => {
-                return finalized_wire_error_response(&WireError::from(err), had_auth);
-            }
-        },
-        CoreBody::ComputeStream(_) => {
-            return finalized_wire_error_response(
-                &WireError::internal("unexpected compute stream response in native knot server"),
-                had_auth,
-            );
-        }
+    let axum_body = match resolve_core_body(
+        body,
+        objects,
+        "unexpected compute stream response in native knot server",
+    )
+    .await
+    {
+        Ok(ResolvedCoreBody::Bytes(bytes)) => Body::from(bytes),
+        Ok(ResolvedCoreBody::Stream(stream)) => Body::from_stream(stream),
+        Err(err) => return finalized_wire_error_response(&err, had_auth),
     };
 
     let mut builder = Response::builder().status(status);
@@ -465,7 +438,7 @@ async fn handle_http_fallback(State(state): State<AxumAppState>, req: Request) -
 }
 
 #[cfg(test)]
-pub(crate) fn test_knot() -> Arc<NativeKnot> {
+pub fn test_knot() -> Arc<NativeKnot> {
     let mut config = KnotConfig::new(
         "knot.example.test",
         url::Url::parse("http://knot.example.test").unwrap(),

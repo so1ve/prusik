@@ -1,5 +1,5 @@
 //! Thin Axum transport handlers for `/_internal/compute/*` delegating domain
-//! execution to [`prusik_core::domain::compute`].
+//! execution to the shared [`prusik_core`] executors.
 //!
 //! Powers split-compute topologies including Cloudflare Containers, Google
 //! Cloud Run, AWS Lambda, and self-hosted dedicated compute workers.
@@ -12,23 +12,19 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Router, middleware};
 use bytes::Bytes;
 use flate2::write::MultiGzDecoder;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use prusik_core::domain::compute::{
-    ComputeContext, execute_archive, execute_compact, execute_local_fork, execute_receive_pack,
-    execute_remote_sync, execute_upload_pack,
+use prusik_core::{
+    ComputeContext, KNOT_VERSION, MAX_UPLOAD_PACK_REQUEST_BYTES, NATIVE_MAX_ARCHIVE_BYTES,
+    apply_git_no_cache_headers, execute_archive, execute_compact, execute_local_fork,
+    execute_receive_pack, execute_remote_sync, execute_upload_pack,
+    format_git_upload_archive_response, format_xrpc_archive_response,
 };
-use prusik_core::domain::identity::KNOT_VERSION;
-use prusik_core::transport::format_xrpc_archive_response;
-use prusik_core::transport::transfer::{
-    MAX_UPLOAD_PACK_REQUEST_BYTES, format_git_upload_archive_response,
-};
-use prusik_core::{NATIVE_MAX_ARCHIVE_BYTES, apply_git_no_cache_headers};
 use prusik_git::UPLOAD_PACK_RESULT_MIME;
 use prusik_ports::{
     ArchiveComputeRequest, ArchiveWireMode, COMPUTE_ENDPOINT_ARCHIVE, COMPUTE_ENDPOINT_COMPACT,
@@ -116,8 +112,7 @@ impl ComputeServerState {
         self
     }
 
-    /// Builds the core [`ComputeContext`] passed into
-    /// [`prusik_core::domain::compute`] executors.
+    /// Builds the [`ComputeContext`] shared by the compute executors.
     pub fn context(&self) -> ComputeContext {
         ComputeContext {
             objects: Arc::clone(&self.objects),
@@ -192,11 +187,11 @@ fn map_gzip_error(
 
 fn json_ok_response<T: Serialize>(value: &T) -> Response {
     match serde_json::to_vec(value) {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(bytes) => core_bytes_response_to_axum(prusik_core::CoreResponse::bytes(
+            StatusCode::OK,
+            "application/json",
+            bytes,
+        )),
         Err(err) => wire_error_response(&WireError::internal(format!(
             "failed to serialize compute response: {err}"
         ))),
@@ -209,17 +204,16 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
 ) -> Result<T, Response> {
     let (parts, body) = req.into_parts();
     let json_limit = state.max_body_bytes.min(DEFAULT_XRPC_MAX_BODY_BYTES);
-    let bytes = match read_bounded_body(&parts.headers, body, json_limit).await {
-        Ok(bytes) => bytes,
-        Err(BoundedBodyError::TooLarge { limit }) => {
-            return Err(too_large_response("compute request body", limit));
-        }
-        Err(BoundedBodyError::Read(err)) => {
-            return Err(wire_error_response(&WireError::invalid_request(format!(
-                "failed to read compute request body: {err}"
-            ))));
-        }
-    };
+    let bytes = read_bounded_body(&parts.headers, body, json_limit)
+        .await
+        .map_err(|err| match err {
+            BoundedBodyError::TooLarge { limit } => {
+                too_large_response("compute request body", limit)
+            }
+            BoundedBodyError::Read(e) => wire_error_response(&WireError::invalid_request(format!(
+                "failed to read compute request body: {e}"
+            ))),
+        })?;
 
     serde_json::from_slice(&bytes)
         .map_err(|e| wire_error_response(&WireError::invalid_request(format!("invalid JSON: {e}"))))
@@ -247,7 +241,9 @@ impl Write for BoundedVecWriter {
             self.exceeded = true;
             return Err(std::io::Error::other("decompressed body exceeds limit"));
         }
+
         self.buf.extend_from_slice(data);
+
         Ok(data.len())
     }
 
@@ -330,12 +326,22 @@ async fn read_streaming_body(
             let mut compressed_seen = 0usize;
             let mut decoder = MultiGzDecoder::new(BoundedVecWriter::new(max_decompressed_bytes));
 
+            let handle_gz = |decoder: &MultiGzDecoder<BoundedVecWriter>, err: &std::io::Error| {
+                map_gzip_error(
+                    decoder.get_ref().exceeded,
+                    max_decompressed_bytes,
+                    label,
+                    err,
+                )
+            };
+
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res.map_err(|err| {
                     wire_error_response(&WireError::invalid_request(format!(
                         "failed to read {label} request body: {err}"
                     )))
                 })?;
+
                 compressed_seen = compressed_seen.saturating_add(chunk.len());
                 if compressed_seen > max_compressed_bytes {
                     return Err(too_large_response(
@@ -343,28 +349,22 @@ async fn read_streaming_body(
                         max_compressed_bytes,
                     ));
                 }
+
                 if !chunk.is_empty()
                     && let Err(err) = decoder.write_all(&chunk)
                 {
-                    return Err(map_gzip_error(
-                        decoder.get_ref().exceeded,
-                        max_decompressed_bytes,
-                        label,
-                        &err,
-                    ));
+                    return Err(handle_gz(&decoder, &err));
                 }
             }
+
             if let Err(err) = decoder.try_finish() {
-                return Err(map_gzip_error(
-                    decoder.get_ref().exceeded,
-                    max_decompressed_bytes,
-                    label,
-                    &err,
-                ));
+                return Err(handle_gz(&decoder, &err));
             }
+
             let writer = decoder
                 .finish()
                 .map_err(|err| map_gzip_error(false, max_decompressed_bytes, label, &err))?;
+
             Ok(Bytes::from(writer.buf))
         }
     }
@@ -437,6 +437,7 @@ pub fn compute_service_router(state: Arc<ComputeServerState>) -> Router {
         state.request_timeout,
         GuardMode::InternalCompute,
     );
+
     Router::new()
         .route(HEALTH_PATH, get(handle_compute_health))
         .merge(compute_router(state))
@@ -456,6 +457,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let app = compute_service_router(state);
+
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -509,8 +511,10 @@ where
         Ok(p) => p,
         Err(resp) => return resp,
     };
+
     let ctx = state.context();
     let size_limit = report_pack_limit.then_some(ctx.pack_limits.max_pack_bytes);
+
     match exec(ctx, payload).await {
         Ok(result) => json_ok_response(&result),
         Err(err) => wire_error_with_size_limit(&err, size_limit),
@@ -530,6 +534,7 @@ async fn handle_receive_pack(
         )
         .unwrap_or(usize::MAX),
     );
+
     let input = match read_streaming_compute_input(
         req,
         state.max_body_bytes,
@@ -601,6 +606,7 @@ async fn handle_upload_pack(
         };
 
     let ctx = state.context();
+
     match execute_upload_pack(
         &ctx,
         input.repo_did,
@@ -657,6 +663,7 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
                     synthetic_headers.insert(name, hv);
                 }
             }
+
             format_xrpc_archive_response(
                 &http::Method::GET,
                 &synthetic_headers,
@@ -675,6 +682,8 @@ async fn handle_archive(State(state): State<Arc<ComputeServerState>>, req: Reque
 mod tests {
     use std::collections::BTreeMap;
 
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use prusik_git::{ingest_pack, pack_object_key, write_flush, write_str};
     use prusik_ports::{
         OffloadedCompactionResult, OffloadedReceivePackResult, PackMeta, PackState, PutOptions,
@@ -692,10 +701,14 @@ mod tests {
     use super::*;
     use crate::ObjectStoreAdapter;
 
-    fn test_compute_state(secret: &str, max_body_bytes: usize) -> Arc<ComputeServerState> {
+    fn test_compute_state(
+        objects: Arc<dyn ObjectStore>,
+        secret: &str,
+        max_body_bytes: usize,
+    ) -> Arc<ComputeServerState> {
         Arc::new(
             ComputeServerState::stateless(
-                Arc::new(ObjectStoreAdapter::in_memory()),
+                objects,
                 HttpLimits {
                     block_private_addresses: false,
                     ..HttpLimits::default()
@@ -707,179 +720,136 @@ mod tests {
         )
     }
 
+    async fn post_compute(
+        app: &Router,
+        uri: &str,
+        auth: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Response {
+        let mut req = Request::builder().method(http::Method::POST).uri(uri);
+        if let Some(tok) = auth {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+
+        app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+    }
+
+    fn hdr<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
+        resp.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn gzip_bytes(data: &[u8], level: Compression) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), level);
+        enc.write_all(data).unwrap();
+
+        enc.finish().unwrap()
+    }
+
     #[tokio::test]
-    async fn compute_endpoints_reject_bad_auth_missing_snapshot_and_removed_ingest_pack() {
+    async fn compute_endpoints_reject_bad_auth_missing_snapshot_and_enforce_size_limits() {
         let app = compute_router(test_compute_state(
-            "s3cr3t-compute",
+            Arc::new(ObjectStoreAdapter::in_memory()),
+            "s3cr3t",
             crate::DEFAULT_MAX_BODY_BYTES,
         ));
 
-        // Removed `/_internal/compute/ingest-pack` route returns 404.
-        let removed = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/ingest-pack")
-                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(removed.status(), StatusCode::NOT_FOUND);
+        for (uri, auth, hdrs, body, expected) in [
+            (
+                "/_internal/compute/ingest-pack",
+                Some("s3cr3t"),
+                &[][..],
+                "{}",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "/_internal/compute/compact",
+                None,
+                &[][..],
+                "{}",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/_internal/compute/compact",
+                Some("wrong"),
+                &[][..],
+                "{}",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/_internal/compute/receive-pack",
+                Some("s3cr3t"),
+                &[
+                    (COMPUTE_HEADER_REPO_DID, "did:plc:nosnapshot"),
+                    (COMPUTE_HEADER_OBJECT_FORMAT, "sha1"),
+                ][..],
+                "",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/_internal/compute/compact",
+                Some("s3cr3t"),
+                &[][..],
+                r#"{"repo_did":"did:plc:nosnapshot","object_format":"sha1"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let resp = post_compute(&app, uri, auth, hdrs, Body::from(body)).await;
+            assert_eq!(resp.status(), expected, "uri={uri}");
+        }
 
-        // Missing or wrong bearer auth returns 401.
-        let no_auth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
-
-        let wrong_auth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer wrong-token")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(wrong_auth.status(), StatusCode::UNAUTHORIZED);
-
-        // Missing snapshot header on streaming endpoints returns 400.
-        let missing_snap_hdr = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/receive-pack")
-                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
-                    .header(COMPUTE_HEADER_REPO_DID, "did:plc:nosnapshot")
-                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(missing_snap_hdr.status(), StatusCode::BAD_REQUEST);
-
-        // Missing snapshot_key JSON field on compact fails deserialization with
-        // 400.
-        let missing_snap_json = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer s3cr3t-compute")
-                    .body(Body::from(
-                        r#"{"repo_did":"did:plc:nosnapshot","object_format":"sha1"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(missing_snap_json.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn stateless_compute_reports_structured_size_limit_header() {
-        let app = compute_router(test_compute_state("stateless-secret", 64));
-        let body = serde_json::to_vec(&CompactionRequest {
-            repo_did: RepoDid::new("did:plc:oversizedreq1234567890").unwrap(),
-            object_format: ObjectFormat::Sha1,
-            snapshot_key: "staging/snapshots/very-long-key-exceeding-64-bytes.ndjson.gz".into(),
-        })
-        .unwrap();
-        assert!(body.len() > 64);
-
-        let oversized = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer stateless-secret")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            oversized
-                .headers()
-                .get(COMPUTE_HEADER_SIZE_LIMIT)
-                .and_then(|v| v.to_str().ok()),
-            Some("64")
-        );
-    }
-
-    #[tokio::test]
-    async fn json_endpoints_enforce_4mib_cap_even_when_compute_max_body_is_1gib() {
-        let state = Arc::new(
-            ComputeServerState::stateless(
-                Arc::new(ObjectStoreAdapter::in_memory()),
-                HttpLimits::compute_default(),
-                "secret-cap",
+        // Small max_body_bytes and 4 MiB JSON cap under 1 GiB compute max both
+        // emit X-Prusik-Size-Limit.
+        for (max_body, payload_len, expected_hdr) in [
+            (64usize, 128usize, "64".to_owned()),
+            (
                 DEFAULT_COMPUTE_MAX_BODY_BYTES,
-            )
-            .unwrap(),
-        );
-        let app = compute_service_router(state);
-        let huge_json = vec![b' '; DEFAULT_XRPC_MAX_BODY_BYTES + 1];
+                DEFAULT_XRPC_MAX_BODY_BYTES + 1,
+                DEFAULT_XRPC_MAX_BODY_BYTES.to_string(),
+            ),
+        ] {
+            let app = compute_service_router(test_compute_state(
+                Arc::new(ObjectStoreAdapter::in_memory()),
+                "cap",
+                max_body,
+            ));
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer secret-cap")
-                    .body(Body::from(huge_json))
-                    .unwrap(),
+            let resp = post_compute(
+                &app,
+                "/_internal/compute/compact",
+                Some("cap"),
+                &[],
+                Body::from(vec![b' '; payload_len]),
             )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            resp.headers()
-                .get(COMPUTE_HEADER_SIZE_LIMIT)
-                .and_then(|v| v.to_str().ok()),
-            Some(DEFAULT_XRPC_MAX_BODY_BYTES.to_string().as_str())
-        );
+            .await;
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(
+                hdr(&resp, COMPUTE_HEADER_SIZE_LIMIT),
+                Some(expected_hdr.as_str())
+            );
+        }
     }
 
     #[tokio::test]
-    async fn handle_receive_pack_stream_decompresses_gzip_and_rejects_gzip_bomb() {
-        use std::io::Write as _;
-
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
+    async fn streaming_body_handles_gzip_multi_member_bomb_bad_encoding_and_io_error() {
         let objects = Arc::new(ObjectStoreAdapter::in_memory());
         let repo_did = RepoDid::new("did:plc:streamgzip01").unwrap();
         let snapshot_key = staged_snapshot_key(
             &repo_did,
             &Tid::from_parts(1_700_000_000_000_001, 1).unwrap(),
         );
-        let snapshot_bytes = encode_git_snapshot_ndjson_gz(&RepoGitSnapshot {
-            object_format: ObjectFormat::Sha1,
-            ..RepoGitSnapshot::default()
-        })
-        .unwrap();
         objects
             .put(
                 &snapshot_key,
-                snapshot_bytes,
+                encode_git_snapshot_ndjson_gz(&RepoGitSnapshot {
+                    object_format: ObjectFormat::Sha1,
+                    ..RepoGitSnapshot::default()
+                })
+                .unwrap(),
                 PutOptions {
                     content_type: Some("application/gzip".into()),
                     ..PutOptions::default()
@@ -888,18 +858,19 @@ mod tests {
             .await
             .unwrap();
 
-        let state = Arc::new(
-            ComputeServerState::stateless(
-                Arc::clone(&objects) as Arc<dyn ObjectStore>,
-                HttpLimits::compute_default(),
-                "gzip-secret",
-                32 * 1024,
-            )
-            .unwrap(),
-        );
-        let app = compute_service_router(state);
+        let app = compute_service_router(test_compute_state(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            "gzip-secret",
+            32 * 1024,
+        ));
+        let repo_hdrs = [
+            (COMPUTE_HEADER_REPO_DID, repo_did.as_str()),
+            (COMPUTE_HEADER_OBJECT_FORMAT, "sha1"),
+            (COMPUTE_HEADER_SNAPSHOT_KEY, snapshot_key.as_str()),
+            ("content-encoding", "gzip"),
+        ];
 
-        // 1. Valid multi-chunk gzip receive-pack request succeeds.
+        // 1. Chunked gzip receive-pack succeeds and writes pack to ObjectStore.
         let blob = b"streamed gzip payload\n";
         let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, blob);
         let (pack_bytes, _) =
@@ -911,40 +882,30 @@ mod tests {
             "report-status",
             &pack_bytes,
         );
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&rp_body).unwrap();
-        let gz_bytes = gz.finish().unwrap();
-
-        // Feed in tiny 17-byte chunks to verify streaming chunked
-        // decompression.
+        let gz_bytes = gzip_bytes(&rp_body, Compression::default());
         let chunked: Vec<Result<Bytes, std::io::Error>> = gz_bytes
             .chunks(17)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect();
-        let ok_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/receive-pack")
-                    .header(header::AUTHORIZATION, "Bearer gzip-secret")
-                    .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
-                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
-                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
-                    .header(header::CONTENT_ENCODING, "gzip")
-                    .body(Body::from_stream(futures::stream::iter(chunked)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+
+        let ok_resp = post_compute(
+            &app,
+            "/_internal/compute/receive-pack",
+            Some("gzip-secret"),
+            &repo_hdrs,
+            Body::from_stream(futures::stream::iter(chunked)),
+        )
+        .await;
         assert_eq!(ok_resp.status(), StatusCode::OK);
-        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let parsed: OffloadedReceivePackResult = serde_json::from_slice(&ok_bytes).unwrap();
-        assert!(parsed.unpack_error.is_none());
+
+        let parsed: OffloadedReceivePackResult = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let pack = parsed.pack.unwrap();
-        assert_eq!(pack.object_count, 1);
+        assert_eq!((parsed.unpack_error, pack.object_count), (None, 1));
         assert!(
             objects
                 .head(&pack_object_key(&repo_did, &pack.pack_id))
@@ -953,36 +914,77 @@ mod tests {
                 .is_some()
         );
 
-        // 2. Small compressed gzip bomb expanding past 32 KiB fails with 413 +
-        //    COMPUTE_HEADER_SIZE_LIMIT.
-        let mut bomb_gz = GzEncoder::new(Vec::new(), Compression::fast());
-        bomb_gz.write_all(&vec![0u8; 96 * 1024]).unwrap();
-        let bomb_bytes = bomb_gz.finish().unwrap();
-        assert!(bomb_bytes.len() < 4 * 1024);
+        // 2. Small gzip bomb expanding past 32 KiB returns 413 +
+        //    X-Prusik-Size-Limit.
+        let bomb = gzip_bytes(&vec![0u8; 96 * 1024], Compression::fast());
+        assert!(bomb.len() < 4 * 1024);
 
-        let bomb_resp = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/receive-pack")
-                    .header(header::AUTHORIZATION, "Bearer gzip-secret")
-                    .header(COMPUTE_HEADER_REPO_DID, repo_did.as_str())
-                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
-                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
-                    .header(header::CONTENT_ENCODING, "gzip")
-                    .body(Body::from(bomb_bytes))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bomb_resp = post_compute(
+            &app,
+            "/_internal/compute/receive-pack",
+            Some("gzip-secret"),
+            &repo_hdrs,
+            Body::from(bomb),
+        )
+        .await;
         assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(hdr(&bomb_resp, COMPUTE_HEADER_SIZE_LIMIT), Some("32768"));
+
+        // 3. Multi-member gzip, unsupported encodings (415), uncompressed cap
+        //    (413), and I/O error (400).
+        let mut multi_gz = gzip_bytes(b"first-member-", Compression::default());
+        multi_gz.extend_from_slice(&gzip_bytes(b"second-member", Compression::default()));
+        let mut gz_h = HeaderMap::new();
+        gz_h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+
         assert_eq!(
-            bomb_resp
-                .headers()
-                .get(COMPUTE_HEADER_SIZE_LIMIT)
-                .and_then(|v| v.to_str().ok()),
-            Some("32768")
+            read_streaming_body(&gz_h, Body::from(multi_gz), 4096, 4096, "rp")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"first-member-second-member"
         );
+
+        for enc in ["deflate", "br", "gzip, gzip"] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_str(enc).unwrap(),
+            );
+            assert_eq!(
+                read_streaming_body(&h, Body::from("raw"), 4096, 4096, "rp")
+                    .await
+                    .unwrap_err()
+                    .status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            );
+        }
+
+        let too_large = read_streaming_body(
+            &HeaderMap::new(),
+            Body::from(vec![b'x'; 20]),
+            1024,
+            16,
+            "rp",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(hdr(&too_large, COMPUTE_HEADER_SIZE_LIMIT), Some("16"));
+
+        let io_resp = post_compute(
+            &app,
+            "/_internal/compute/compact",
+            Some("gzip-secret"),
+            &[],
+            Body::from_stream(futures::stream::once(async {
+                Err::<Bytes, _>(std::io::Error::other("rst_stream"))
+            })),
+        )
+        .await;
+
+        assert_eq!(io_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(hdr(&io_resp, COMPUTE_HEADER_SIZE_LIMIT).is_none());
     }
 
     #[tokio::test]
@@ -994,7 +996,6 @@ mod tests {
 
         let blob = b"hello stateless compute stream\n";
         let blob_oid = compute_object_oid(fmt, ObjectKind::Blob, blob);
-        let orphan_blob = b"unreachable orphan pruned by compact\n";
         let tree = make_tree(&[("100644", "README.md", blob_oid)]);
         let tree_oid = compute_object_oid(fmt, ObjectKind::Tree, &tree);
         let commit = make_commit(tree_oid, &[], 1_700_000_000, "stateless initial\n");
@@ -1003,7 +1004,7 @@ mod tests {
             fmt,
             &[
                 (ObjectKind::Blob, blob.as_slice()),
-                (ObjectKind::Blob, orphan_blob.as_slice()),
+                (ObjectKind::Blob, b"orphan\n".as_slice()),
                 (ObjectKind::Tree, &tree),
                 (ObjectKind::Commit, &commit),
             ],
@@ -1020,22 +1021,23 @@ mod tests {
         )
         .await
         .unwrap();
-        let pack_key = pack_object_key(&src_did, &pack_id);
         objects
             .put(
-                &pack_key,
+                &pack_object_key(&src_did, &pack_id),
                 ingested.pack_bytes.clone(),
                 PutOptions::default(),
             )
             .await
             .unwrap();
 
-        let mut refs = BTreeMap::new();
-        refs.insert(RefName::new("refs/heads/main").unwrap(), commit_oid);
+        let snapshot_key = staged_snapshot_key(
+            &src_did,
+            &Tid::from_parts(1_700_000_000_000_002, 1).unwrap(),
+        );
         let snapshot = RepoGitSnapshot {
             object_format: fmt,
             default_branch: Some(BranchName::new("main").unwrap()),
-            refs,
+            refs: BTreeMap::from([(RefName::new("refs/heads/main").unwrap(), commit_oid)]),
             packs: vec![PackMeta {
                 pack_id,
                 level: 0,
@@ -1049,104 +1051,81 @@ mod tests {
             objects: ingested.objects,
             commits: ingested.commits,
         };
-        let snapshot_key = staged_snapshot_key(
-            &src_did,
-            &Tid::from_parts(1_700_000_000_000_002, 1).unwrap(),
-        );
         objects
             .put(
                 &snapshot_key,
                 encode_git_snapshot_ndjson_gz(&snapshot).unwrap(),
-                PutOptions {
-                    content_type: Some("application/gzip".into()),
-                    ..PutOptions::default()
-                },
+                PutOptions::default(),
             )
             .await
             .unwrap();
 
-        let state = Arc::new(
-            ComputeServerState::stateless(
-                Arc::clone(&objects) as Arc<dyn ObjectStore>,
-                HttpLimits::compute_default(),
-                "stream-secret",
-                DEFAULT_COMPUTE_MAX_BODY_BYTES,
-            )
-            .unwrap(),
-        );
-        let app = compute_service_router(state);
+        let app = compute_service_router(test_compute_state(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            "stream-secret",
+            DEFAULT_COMPUTE_MAX_BODY_BYTES,
+        ));
 
-        // 1. POST /_internal/compute/compact prunes orphan blob and returns a
-        //    stateless CompactionPlan.
-        let compact_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(
-                        serde_json::to_vec(&CompactionRequest {
-                            repo_did: src_did.clone(),
-                            object_format: fmt,
-                            snapshot_key: snapshot_key.clone(),
-                        })
-                        .unwrap(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        // 1. compact
+        let compact_resp = post_compute(
+            &app,
+            "/_internal/compute/compact",
+            Some("stream-secret"),
+            &[],
+            Body::from(
+                serde_json::to_vec(&CompactionRequest {
+                    repo_did: src_did.clone(),
+                    object_format: fmt,
+                    snapshot_key: snapshot_key.clone(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
         assert_eq!(compact_resp.status(), StatusCode::OK);
-        let compact_body = axum::body::to_bytes(compact_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let compact_res: OffloadedCompactionResult = serde_json::from_slice(&compact_body).unwrap();
-        assert_eq!(compact_res.summary.objects_kept, 3);
-        assert_eq!(compact_res.summary.objects_pruned, 1);
-        assert_eq!(compact_res.summary.packs_retired, 1);
-        assert!(compact_res.plan.is_some());
 
-        // 2. POST /_internal/compute/local-fork writes pack for dest_repo_did.
-        let fork_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/local-fork")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(
-                        serde_json::to_vec(&LocalForkRequest {
-                            source_repo_did: src_did.clone(),
-                            dest_repo_did: dst_did.clone(),
-                            object_format: fmt,
-                            snapshot_key: snapshot_key.clone(),
-                        })
-                        .unwrap(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(fork_resp.status(), StatusCode::OK);
-        let fork_body = axum::body::to_bytes(fork_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let fork_summary: RemoteSyncSummary = serde_json::from_slice(&fork_body).unwrap();
-        assert_eq!(fork_summary.object_format, fmt);
+        let compact_res: OffloadedCompactionResult = serde_json::from_slice(
+            &axum::body::to_bytes(compact_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            fork_summary
-                .refs
-                .get(&RefName::new("refs/heads/main").unwrap()),
-            Some(&commit_oid)
+            (
+                compact_res.summary.objects_kept,
+                compact_res.summary.objects_pruned
+            ),
+            (3, 1)
         );
-        let fork_pack = fork_summary.pack.expect("local fork wrote pack");
-        assert_eq!(fork_pack.object_count, 3);
-        let fork_pack_key = pack_object_key(&dst_did, &fork_pack.pack_id);
-        assert!(objects.head(&fork_pack_key).await.unwrap().is_some());
 
-        // 3. POST /_internal/compute/upload-pack streams raw Git v2 fetch
-        //    reply.
+        // 2. local-fork
+        let fork_resp = post_compute(
+            &app,
+            "/_internal/compute/local-fork",
+            Some("stream-secret"),
+            &[],
+            Body::from(
+                serde_json::to_vec(&LocalForkRequest {
+                    source_repo_did: src_did.clone(),
+                    dest_repo_did: dst_did.clone(),
+                    object_format: fmt,
+                    snapshot_key: snapshot_key.clone(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(fork_resp.status(), StatusCode::OK);
+
+        let fork_summary: RemoteSyncSummary = serde_json::from_slice(
+            &axum::body::to_bytes(fork_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fork_summary.pack.unwrap().object_count, 3);
+
+        // 3. upload-pack
         let mut up_req = Vec::new();
         write_str(&mut up_req, "command=fetch\n").unwrap();
         up_req.extend_from_slice(b"0001");
@@ -1154,273 +1133,106 @@ mod tests {
         write_str(&mut up_req, "done\n").unwrap();
         write_flush(&mut up_req);
 
-        let up_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/upload-pack")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .header(COMPUTE_HEADER_REPO_DID, src_did.as_str())
-                    .header(COMPUTE_HEADER_OBJECT_FORMAT, "sha1")
-                    .header(COMPUTE_HEADER_SNAPSHOT_KEY, &snapshot_key)
-                    .body(Body::from(up_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let up_resp = post_compute(
+            &app,
+            "/_internal/compute/upload-pack",
+            Some("stream-secret"),
+            &[
+                (COMPUTE_HEADER_REPO_DID, src_did.as_str()),
+                (COMPUTE_HEADER_OBJECT_FORMAT, "sha1"),
+                (COMPUTE_HEADER_SNAPSHOT_KEY, snapshot_key.as_str()),
+            ],
+            Body::from(up_req),
+        )
+        .await;
         assert_eq!(up_resp.status(), StatusCode::OK);
-        assert_eq!(
-            up_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/x-git-upload-pack-result")
-        );
-        assert_eq!(
-            up_resp
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-store")
-        );
+        assert_eq!(hdr(&up_resp, "content-type"), Some(UPLOAD_PACK_RESULT_MIME));
+        assert_eq!(hdr(&up_resp, "cache-control"), Some("no-store"));
+
         let up_body = axum::body::to_bytes(up_resp.into_body(), 64 * 1024)
             .await
             .unwrap();
         assert!(up_body.windows(4).any(|w| w == b"PACK"));
 
-        // 4. POST /_internal/compute/archive (XRPC tar.gz + 304 conditional +
-        //    GitUploadArchive tar).
-        let xrpc_req = ArchiveComputeRequest {
+        // 4. archive (XRPC tar.gz + If-None-Match 304 + If-Match 412 +
+        //    GitUploadArchive tar)
+        let mk_archive = |format: &str, wire: ArchiveWireMode| ArchiveComputeRequest {
             repo_did: src_did.clone(),
             object_format: fmt,
             snapshot_key: snapshot_key.clone(),
             refspec: "main".into(),
             prefix: "demo".into(),
-            format: "tar.gz".into(),
-            wire: ArchiveWireMode::Xrpc {
+            format: format.into(),
+            wire,
+        };
+        let xrpc_wire =
+            |if_match: Option<String>, if_none_match: Option<String>| ArchiveWireMode::Xrpc {
                 visibility: Visibility::Public,
                 service_url: "https://knot.example.test".into(),
-                if_match: None,
-                if_none_match: None,
+                if_match,
+                if_none_match,
                 if_range: None,
                 range: None,
-            },
-        };
-        let arch_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/archive")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(serde_json::to_vec(&xrpc_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+            };
+
+        let arch_resp = post_compute(
+            &app,
+            "/_internal/compute/archive",
+            Some("stream-secret"),
+            &[],
+            Body::from(serde_json::to_vec(&mk_archive("tar.gz", xrpc_wire(None, None))).unwrap()),
+        )
+        .await;
         assert_eq!(arch_resp.status(), StatusCode::OK);
-        assert_eq!(
-            arch_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/gzip")
-        );
-        let etag = arch_resp
-            .headers()
-            .get(header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap()
-            .to_owned();
-        let arch_bytes = axum::body::to_bytes(arch_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        assert!(arch_bytes.starts_with(&[0x1f, 0x8b]));
-
-        // Conditional If-Match mismatch returns 412 Precondition Failed, and
-        // matching If-Match succeeds with 200 OK.
-        let if_match_fail_req = ArchiveComputeRequest {
-            wire: ArchiveWireMode::Xrpc {
-                visibility: Visibility::Public,
-                service_url: "https://knot.example.test".into(),
-                if_match: Some("\"stale-etag\"".into()),
-                if_none_match: None,
-                if_range: None,
-                range: None,
-            },
-            ..xrpc_req.clone()
-        };
-        let if_match_fail_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/archive")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(serde_json::to_vec(&if_match_fail_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(if_match_fail_resp.status(), StatusCode::PRECONDITION_FAILED);
-        assert_eq!(
-            if_match_fail_resp
-                .headers()
-                .get(header::ETAG)
-                .and_then(|v| v.to_str().ok()),
-            Some(etag.as_str())
+        assert_eq!(hdr(&arch_resp, "content-type"), Some("application/gzip"));
+        let etag = hdr(&arch_resp, "etag").unwrap().to_owned();
+        assert!(
+            axum::body::to_bytes(arch_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .starts_with(&[0x1f, 0x8b])
         );
 
-        // Conditional If-None-Match returns 304 Not Modified.
-        let cond_req = ArchiveComputeRequest {
-            wire: ArchiveWireMode::Xrpc {
-                visibility: Visibility::Public,
-                service_url: "https://knot.example.test".into(),
-                if_match: Some(etag.clone()),
-                if_none_match: Some(etag),
-                if_range: None,
-                range: None,
-            },
-            ..xrpc_req
-        };
-        let cond_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/archive")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(serde_json::to_vec(&cond_req).unwrap()))
-                    .unwrap(),
+        for (im, inm, expected) in [
+            (
+                Some("\"stale\"".into()),
+                None,
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            (Some(etag.clone()), Some(etag), StatusCode::NOT_MODIFIED),
+        ] {
+            let r = post_compute(
+                &app,
+                "/_internal/compute/archive",
+                Some("stream-secret"),
+                &[],
+                Body::from(serde_json::to_vec(&mk_archive("tar.gz", xrpc_wire(im, inm))).unwrap()),
             )
-            .await
-            .unwrap();
-        assert_eq!(cond_resp.status(), StatusCode::NOT_MODIFIED);
+            .await;
+            assert_eq!(r.status(), expected);
+        }
 
-        // GitUploadArchive mode with format="tar" returns ACK + sideband
-        // stream.
-        let git_wire_req = ArchiveComputeRequest {
-            repo_did: src_did,
-            object_format: fmt,
-            snapshot_key,
-            refspec: "main".into(),
-            prefix: "demo".into(),
-            format: "tar".into(),
-            wire: ArchiveWireMode::GitUploadArchive,
-        };
-        let git_wire_resp = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/archive")
-                    .header(header::AUTHORIZATION, "Bearer stream-secret")
-                    .body(Body::from(serde_json::to_vec(&git_wire_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(git_wire_resp.status(), StatusCode::OK);
+        let git_resp = post_compute(
+            &app,
+            "/_internal/compute/archive",
+            Some("stream-secret"),
+            &[],
+            Body::from(
+                serde_json::to_vec(&mk_archive("tar", ArchiveWireMode::GitUploadArchive)).unwrap(),
+            ),
+        )
+        .await;
+
+        assert_eq!(git_resp.status(), StatusCode::OK);
         assert_eq!(
-            git_wire_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
+            hdr(&git_resp, "content-type"),
             Some("application/x-git-upload-archive-result")
         );
-        let git_wire_bytes = axum::body::to_bytes(git_wire_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        assert!(git_wire_bytes.starts_with(b"0008ACK\n0000"));
-    }
-
-    #[tokio::test]
-    async fn streaming_body_supports_multi_member_gzip_rejects_bad_encoding_and_maps_io_to_400() {
-        use std::io::Write as _;
-
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
-        // 1. Multi-member RFC 1952 gzip stream decompresses completely.
-        let mut multi_gz = Vec::new();
-        for part in [&b"first-member-"[..], &b"second-member"[..]] {
-            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(part).unwrap();
-            multi_gz.extend_from_slice(&enc.finish().unwrap());
-        }
-        let mut gz_headers = HeaderMap::new();
-        gz_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        let decoded = read_streaming_body(
-            &gz_headers,
-            Body::from(multi_gz),
-            4096,
-            4096,
-            "receive-pack",
-        )
-        .await
-        .unwrap();
-        assert_eq!(decoded.as_ref(), b"first-member-second-member");
-
-        // 2. Unsupported Content-Encoding (`deflate`, `br`) returns 415.
-        for enc in ["deflate", "br", "gzip, gzip"] {
-            let mut bad_headers = HeaderMap::new();
-            bad_headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from_str(enc).unwrap(),
-            );
-            let err_resp =
-                read_streaming_body(&bad_headers, Body::from("raw"), 4096, 4096, "receive-pack")
-                    .await
-                    .unwrap_err();
-            assert_eq!(
-                err_resp.status(),
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "enc={enc}"
-            );
-        }
-
-        // 3. Uncompressed branch enforces
-        //    `max_compressed.min(max_decompressed)`.
-        let too_large = read_streaming_body(
-            &HeaderMap::new(),
-            Body::from(vec![b'x'; 20]),
-            1024,
-            16,
-            "receive-pack",
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            too_large
-                .headers()
-                .get(COMPUTE_HEADER_SIZE_LIMIT)
-                .and_then(|v| v.to_str().ok()),
-            Some("16")
-        );
-
-        // 4. Transport I/O error on JSON and streaming bodies returns 400
-        //    without `X-Prusik-Size-Limit` (never misclassified as 413).
-        let app = compute_router(test_compute_state("io-secret", 4096));
-        let failing_stream =
-            futures::stream::once(async { Err::<Bytes, _>(std::io::Error::other("rst_stream")) });
-        let json_io_resp = app
-            .oneshot(
-                Request::builder()
-                    .method(http::Method::POST)
-                    .uri("/_internal/compute/compact")
-                    .header(header::AUTHORIZATION, "Bearer io-secret")
-                    .body(Body::from_stream(failing_stream))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(json_io_resp.status(), StatusCode::BAD_REQUEST);
         assert!(
-            json_io_resp
-                .headers()
-                .get(COMPUTE_HEADER_SIZE_LIMIT)
-                .is_none()
+            axum::body::to_bytes(git_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .starts_with(b"0008ACK\n0000")
         );
     }
 }

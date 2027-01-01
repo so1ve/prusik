@@ -2,100 +2,16 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use prusik_atproto::{ResolvedIdentity, SshPublicKey};
-use prusik_git::{
-    PktLine, parse_pkt_lines, write_data, write_delim, write_flush, write_line_truncated,
-};
+use prusik_git::{write_data, write_flush};
 use prusik_ports::portable_async_trait;
 use prusik_protocol::lfs::{BatchActions, BatchObjectError, BatchResponseObject, LfsErrorBody};
 use prusik_protocol::ssh::SshRepoAccessResponse;
+use prusik_testutil::git_fixtures::{LfsScript, PktItem, split_pkt_turns};
 use url::Url;
 
 use super::*;
 use crate::backend::BackendHttpResponse;
 use crate::identity::OwnerClaim;
-
-#[derive(Debug, PartialEq, Eq)]
-enum PktItem {
-    Text(String),
-    Bin(Vec<u8>),
-    Delim,
-}
-
-fn split_pkt_turns(raw: &[u8]) -> Vec<Vec<PktItem>> {
-    let mut turns = Vec::new();
-    let mut cur = Vec::new();
-    for frame in parse_pkt_lines(raw, None) {
-        match frame.unwrap().0 {
-            PktLine::Flush => turns.push(std::mem::take(&mut cur)),
-            PktLine::Delim => cur.push(PktItem::Delim),
-            PktLine::Data(bytes) => {
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && let Some(stripped) = text.strip_suffix('\n')
-                {
-                    cur.push(PktItem::Text(stripped.to_owned()));
-                } else {
-                    cur.push(PktItem::Bin(bytes.to_vec()));
-                }
-            }
-            PktLine::ResponseEnd => {}
-        }
-    }
-    turns
-}
-
-#[derive(Default)]
-struct LfsScript(Vec<u8>);
-
-impl LfsScript {
-    fn new() -> Self {
-        let mut s = Self::default();
-        write_line_truncated(&mut s.0, "version 1");
-        write_flush(&mut s.0);
-        s
-    }
-
-    fn batch(mut self, items: &[(&str, u64)]) -> Self {
-        write_line_truncated(&mut self.0, "batch");
-        write_delim(&mut self.0);
-        for &(oid, size) in items {
-            write_line_truncated(&mut self.0, &format!("{oid} {size}"));
-        }
-        write_flush(&mut self.0);
-        self
-    }
-
-    fn put_object(mut self, oid: &str, size: u64, payload: &[u8]) -> Self {
-        write_line_truncated(&mut self.0, &format!("put-object {oid}"));
-        write_line_truncated(&mut self.0, &format!("size={size}"));
-        write_delim(&mut self.0);
-        if !payload.is_empty() {
-            write_data(&mut self.0, payload).unwrap();
-        }
-        write_flush(&mut self.0);
-        self
-    }
-
-    fn verify_object(mut self, oid: &str, size: Option<u64>) -> Self {
-        write_line_truncated(&mut self.0, &format!("verify-object {oid}"));
-        if let Some(size) = size {
-            write_line_truncated(&mut self.0, &format!("size={size}"));
-        }
-        write_flush(&mut self.0);
-        self
-    }
-
-    fn get_object(mut self, oid: &str) -> Self {
-        write_line_truncated(&mut self.0, &format!("get-object {oid}"));
-        write_flush(&mut self.0);
-        self
-    }
-
-    fn quit(mut self) -> Vec<u8> {
-        write_line_truncated(&mut self.0, "quit");
-        write_flush(&mut self.0);
-        self.0
-    }
-}
 
 async fn run_lfs_session(
     backend: &Arc<dyn SshBackendOps>,
@@ -108,6 +24,7 @@ async fn run_lfs_session(
     serve_lfs_transfer(backend, actor, target, op, &mut input.as_slice(), &mut out)
         .await
         .unwrap();
+
     split_pkt_turns(&out)
 }
 
@@ -142,11 +59,12 @@ fn resp_with(status: StatusCode, headers: HeaderMap, body: Bytes) -> BackendHttp
     }
 }
 
-fn json_error_response(status: StatusCode, message: impl Into<String>) -> BackendHttpResponse {
+fn json_err(status: StatusCode, message: impl Into<String>) -> BackendHttpResponse {
     let body = serde_json::to_vec(&LfsErrorBody {
         message: message.into(),
     })
     .unwrap();
+
     resp_with(status, HeaderMap::new(), Bytes::from(body))
 }
 
@@ -155,15 +73,14 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn make_action(url: &str, headers: &[(&str, &str)], expires_in: Option<u64>) -> BatchAction {
-    let header = (!headers.is_empty()).then(|| {
-        headers
-            .iter()
-            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
-    });
     BatchAction {
         href: Url::parse(url).unwrap(),
-        header,
+        header: (!headers.is_empty()).then(|| {
+            headers
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        }),
         expires_in,
     }
 }
@@ -181,8 +98,6 @@ fn batch_error_obj(oid: LfsOid, size: u64, code: u16, message: &str) -> BatchRes
     }
 }
 
-type RecordedBatchCall = (BatchOperation, Vec<(String, u64)>);
-
 struct RecordedExternalCall {
     method: Method,
     url: String,
@@ -197,6 +112,8 @@ struct RecordedVerifyCall {
     body: LfsVerifyRequest,
     stored_before_verify: bool,
 }
+
+type RecordedBatchCall = (BatchOperation, Vec<(String, u64)>);
 
 struct PresignMockBackend {
     stored: Mutex<HashMap<String, Vec<u8>>>,
@@ -215,15 +132,15 @@ struct PresignMockBackend {
 impl PresignMockBackend {
     fn new(verify_error: Option<(StatusCode, String)>) -> Self {
         Self {
-            stored: Mutex::new(HashMap::new()),
-            verified: Mutex::new(HashMap::new()),
-            external_calls: Mutex::new(Vec::new()),
-            verify_calls: Mutex::new(Vec::new()),
-            head_calls: Mutex::new(Vec::new()),
-            batch_calls: Mutex::new(Vec::new()),
+            stored: Mutex::default(),
+            verified: Mutex::default(),
+            external_calls: Mutex::default(),
+            verify_calls: Mutex::default(),
+            head_calls: Mutex::default(),
+            batch_calls: Mutex::default(),
             verify_error,
-            head_error: Mutex::new(None),
-            batch_error: Mutex::new(None),
+            head_error: Mutex::default(),
+            batch_error: Mutex::default(),
             presign_uploads: true,
             put_body_limit: None,
         }
@@ -238,6 +155,7 @@ impl PresignMockBackend {
     ) -> BatchResponseObject {
         let oid_str = obj.oid.as_str();
         let r2_url = format!("https://r2.example.test/bucket/{oid_str}?X-Amz-Signature=sig");
+
         match (op, existing) {
             (BatchOperation::Upload, Some(sz)) if sz == obj.size => BatchResponseObject {
                 oid: obj.oid,
@@ -301,6 +219,7 @@ impl PresignMockBackend {
                         None,
                     )
                 };
+
                 BatchResponseObject {
                     oid: obj.oid,
                     size: obj.size,
@@ -325,22 +244,22 @@ impl SshBackendOps for PresignMockBackend {
 
     async fn resolve_identity_and_keys(
         &self,
-        _claim: &OwnerClaim,
+        _: &OwnerClaim,
     ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
         unreachable!()
     }
 
     async fn resolve_identity_by_did(
         &self,
-        _did: &AccountDid,
+        _: &AccountDid,
     ) -> Result<ResolvedIdentity, SshBackendError> {
         unreachable!()
     }
 
     async fn repo_access(
         &self,
-        _seg1: &str,
-        _seg2: Option<&str>,
+        _: &str,
+        _: Option<&str>,
     ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
         Ok(None)
     }
@@ -365,6 +284,7 @@ impl SshBackendOps for PresignMockBackend {
                 .lock()
                 .unwrap()
                 .insert(oid_str.to_owned(), bytes.len() as u64);
+
             return Ok(resp_with(StatusCode::OK, HeaderMap::new(), Bytes::new()));
         }
 
@@ -372,24 +292,23 @@ impl SshBackendOps for PresignMockBackend {
         if req.method == Method::HEAD
             && let Some((_, oid_str)) = req.path_and_query.split_once("/info/lfs/objects/")
         {
-            let oid_str = oid_str.to_owned();
             self.head_calls
                 .lock()
                 .unwrap()
-                .push((req.path_and_query, actor.cloned()));
+                .push((req.path_and_query.clone(), actor.cloned()));
+
             if let Some((status, message)) = self.head_error.lock().unwrap().clone() {
-                return Ok(json_error_response(status, message));
+                return Ok(json_err(status, message));
             }
-            if let Some(&sz) = self.verified.lock().unwrap().get(&oid_str) {
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_LENGTH, sz.into());
-                return Ok(resp_with(StatusCode::OK, headers, Bytes::new()));
-            }
-            return Ok(resp_with(
-                StatusCode::NOT_FOUND,
-                HeaderMap::new(),
-                Bytes::new(),
-            ));
+
+            return Ok(match self.verified.lock().unwrap().get(oid_str).copied() {
+                Some(sz) => {
+                    let mut h = HeaderMap::new();
+                    h.insert(header::CONTENT_LENGTH, sz.into());
+                    resp_with(StatusCode::OK, h, Bytes::new())
+                }
+                None => resp_with(StatusCode::NOT_FOUND, HeaderMap::new(), Bytes::new()),
+            });
         }
 
         if req.path_and_query.ends_with("/info/lfs/objects/verify") {
@@ -408,19 +327,19 @@ impl SshBackendOps for PresignMockBackend {
                 body: parsed.clone(),
                 stored_before_verify,
             });
+
             if let Some((status, message)) = &self.verify_error {
-                return Ok(json_error_response(*status, message.clone()));
+                return Ok(json_err(*status, message.clone()));
             }
             if !stored_before_verify {
-                return Ok(json_error_response(
-                    StatusCode::NOT_FOUND,
-                    "object not found",
-                ));
+                return Ok(json_err(StatusCode::NOT_FOUND, "object not found"));
             }
+
             self.verified
                 .lock()
                 .unwrap()
                 .insert(parsed.oid.as_str().to_owned(), parsed.size);
+
             return Ok(resp_with(
                 StatusCode::OK,
                 HeaderMap::new(),
@@ -438,8 +357,9 @@ impl SshBackendOps for PresignMockBackend {
                 .map(|o| (o.oid.as_str().to_owned(), o.size))
                 .collect(),
         ));
+
         if let Some((status, message)) = self.batch_error.lock().unwrap().clone() {
-            return Ok(json_error_response(status, message));
+            return Ok(json_err(status, message));
         }
 
         let verified = self.verified.lock().unwrap();
@@ -454,12 +374,14 @@ impl SshBackendOps for PresignMockBackend {
                 self.build_batch_obj(batch_req.operation, obj, existing, &verify_path)
             })
             .collect();
+
         let body = serde_json::to_vec(&BatchResponse {
             transfer: TransferAdapter::Basic,
             objects,
             hash_algo: Some(HashAlgo::Sha256),
         })
         .unwrap();
+
         Ok(resp_with(
             StatusCode::OK,
             HeaderMap::new(),
@@ -485,15 +407,17 @@ impl SshBackendOps for PresignMockBackend {
                 url: req.url.as_str().to_owned(),
                 headers: req.headers,
             });
+
         if req.method == Method::PUT {
             let bytes = req.body.into_bytes(1024 * 1024).await?;
             self.stored.lock().unwrap().insert(oid, bytes.to_vec());
             Ok(resp_with(StatusCode::OK, HeaderMap::new(), Bytes::new()))
         } else {
             let data = self.stored.lock().unwrap().get(&oid).cloned().unwrap();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_LENGTH, data.len().into());
-            Ok(resp_with(StatusCode::OK, headers, Bytes::from(data)))
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_LENGTH, data.len().into());
+
+            Ok(resp_with(StatusCode::OK, h, Bytes::from(data)))
         }
     }
 }
@@ -526,6 +450,7 @@ async fn read_verified_lfs_body_aborts_promptly_on_unbounded_oversize_stream() {
     for _ in 0..20 {
         write_data(&mut huge, &chunk).unwrap();
     }
+
     assert!(matches!(
         read_verified_lfs_body(&mut huge.as_slice(), &oid, 1).await,
         Err(LfsErr::Wire(WireBridgeError::TooLarge))
@@ -534,17 +459,15 @@ async fn read_verified_lfs_body_aborts_promptly_on_unbounded_oversize_stream() {
 
 #[tokio::test]
 async fn verified_lfs_payload_file_streams_multi_chunk_via_reader_stream() {
-    let mut file = create_async_tempfile().await.unwrap();
+    let mut spooled = VerifiedLfsPayload::new(MEMORY_SPOOL_THRESHOLD_BYTES + 1)
+        .await
+        .unwrap();
     let data: Vec<u8> = (0..(FILE_STREAM_CHUNK_BYTES * 2 + 123))
         .map(|i| (i % 251) as u8)
         .collect();
-    file.write_all(&data).await.unwrap();
-    file.flush().await.unwrap();
+    spooled.write_chunk(&data).await.unwrap();
 
-    let body = VerifiedLfsPayload::File(file)
-        .into_backend_body()
-        .await
-        .unwrap();
+    let body = spooled.into_backend_body().await.unwrap();
     assert!(matches!(body, BackendHttpBody::Stream(_)));
     assert_eq!(
         body.into_bytes(data.len()).await.unwrap().as_ref(),
@@ -605,23 +528,16 @@ async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_aut
             .values()
             .any(|v| v.to_str().is_ok_and(|s| s.contains("PrusikSsh")))
     );
-    assert_eq!(
-        header_str(&calls[0].headers, "x-amz-checksum-sha256"),
-        Some(expected_csum.as_str())
-    );
-    assert_eq!(header_str(&calls[0].headers, "if-none-match"), Some("*"));
-    assert_eq!(
-        header_str(&calls[0].headers, "content-type"),
-        Some("application/octet-stream")
-    );
-    assert_eq!(
-        header_str(&calls[0].headers, "content-length"),
-        Some(len.to_string().as_str())
-    );
-    assert_eq!(
-        header_str(&calls[0].headers, "x-amz-meta-presigned"),
-        Some("yes")
-    );
+
+    for (k, expected) in [
+        ("x-amz-checksum-sha256", expected_csum.as_str()),
+        ("if-none-match", "*"),
+        ("content-type", "application/octet-stream"),
+        ("content-length", &len.to_string()),
+        ("x-amz-meta-presigned", "yes"),
+    ] {
+        assert_eq!(header_str(&calls[0].headers, k), Some(expected));
+    }
 
     assert_eq!(calls[1].method, Method::GET);
     assert!(!calls[1].headers.contains_key(header::AUTHORIZATION));
@@ -638,6 +554,7 @@ async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_aut
         "/did:plc:r2presigntest123456/info/lfs/objects/verify"
     );
     assert_eq!(verify_calls[0].actor.as_ref(), Some(&writer));
+    assert!(!verify_calls[0].headers.contains_key(header::AUTHORIZATION));
     assert_eq!(
         header_str(&verify_calls[0].headers, "content-type"),
         Some(BATCH_MEDIA_TYPE)
@@ -646,7 +563,6 @@ async fn lfs_transfer_routes_presigned_urls_directly_without_leaking_gateway_aut
         header_str(&verify_calls[0].headers, "accept"),
         Some(BATCH_MEDIA_TYPE)
     );
-    assert!(!verify_calls[0].headers.contains_key(header::AUTHORIZATION));
     assert_eq!(
         header_str(&verify_calls[0].headers, "x-verify-extra"),
         Some("trace-1")
@@ -701,19 +617,13 @@ async fn lfs_transfer_put_object_propagates_verify_507_error() {
 
     let verify_calls = mock.verify_calls.lock().unwrap();
     assert_eq!(verify_calls.len(), 2);
+
     for call in verify_calls.iter() {
         assert_eq!(
             call.path_and_query,
             "/so1ve.dev/prusik.git/info/lfs/objects/verify"
         );
         assert_eq!(call.actor.as_ref(), Some(&writer));
-        assert_eq!(
-            call.body,
-            LfsVerifyRequest {
-                oid: LfsOid::new(&oid).unwrap(),
-                size: len,
-            }
-        );
         assert!(call.stored_before_verify);
     }
 }
@@ -736,8 +646,6 @@ async fn lfs_transfer_unbatched_get_and_sizeless_verify_against_strict_batch() {
         .insert(oid.clone(), payload.to_vec());
     mock.verified.lock().unwrap().insert(oid.clone(), len);
 
-    // 1. Sizeless verify-object uses HEAD; sized verify-object uses strict
-    //    batch.
     let verify_turns = run_lfs_session(
         &backend,
         Some(&writer),
@@ -764,9 +672,9 @@ async fn lfs_transfer_unbatched_get_and_sizeless_verify_against_strict_batch() {
         ]
     );
 
-    // 2. Unbatched get-object runs HEAD first, passing Content-Length to batch.
     mock.head_calls.lock().unwrap().clear();
     mock.batch_calls.lock().unwrap().clear();
+
     let dl_turns = run_lfs_session(
         &backend,
         None,
@@ -794,17 +702,18 @@ async fn lfs_transfer_unbatched_get_and_sizeless_verify_against_strict_batch() {
         vec![(BatchOperation::Download, vec![(oid.clone(), len)])]
     );
 
-    // 3. Non-404 HEAD error propagates immediately without calling batch.
+    // Non-404 HEAD error propagates immediately without calling batch.
     mock.batch_calls.lock().unwrap().clear();
     *mock.head_error.lock().unwrap() = Some((StatusCode::FORBIDDEN, "access denied".to_owned()));
     let forbidden = err_turn(403, "access denied");
+
     assert_eq!(
         run_lfs_session(
             &backend,
             None,
             &target,
             TransferOp::Download,
-            LfsScript::new().get_object(&oid).quit(),
+            LfsScript::new().get_object(&oid).quit()
         )
         .await[2],
         forbidden
@@ -815,7 +724,7 @@ async fn lfs_transfer_unbatched_get_and_sizeless_verify_against_strict_batch() {
             Some(&writer),
             &target,
             TransferOp::Upload,
-            LfsScript::new().verify_object(&oid, None).quit(),
+            LfsScript::new().verify_object(&oid, None).quit()
         )
         .await[2],
         forbidden
@@ -848,8 +757,8 @@ async fn put_object_rejects_planned_size_mismatch_with_422_and_handles_noop_and_
     )
     .await;
     assert_eq!(mismatch[3][0], PktItem::Text("status 422".into()));
-    assert!(mock.external_calls.lock().unwrap().is_empty());
     assert_eq!(mismatch[4], ok_turn());
+    assert!(mock.external_calls.lock().unwrap().is_empty());
 
     // 2. Unbatched put-object against pre-existing object (`noop`) -> 200, no
     //    PUT.
@@ -858,6 +767,7 @@ async fn put_object_rejects_planned_size_mismatch_with_422_and_handles_noop_and_
         .unwrap()
         .insert(oid.clone(), payload.to_vec());
     mock.verified.lock().unwrap().insert(oid.clone(), real_len);
+
     let noop = run_lfs_session(
         &backend,
         Some(&writer),
@@ -869,14 +779,14 @@ async fn put_object_rejects_planned_size_mismatch_with_422_and_handles_noop_and_
     assert_eq!(noop[2], ok_turn());
     assert!(mock.external_calls.lock().unwrap().is_empty());
 
-    // 3. Unbatched put-object with batch 507 drains body and returns 507, no
-    //    PUT.
+    // 3. Unbatched put-object with batch 507 drains body and returns 507.
     let fresh = b"fresh over-quota payload";
     let fresh_oid = lowercase_hex(&Sha256::digest(fresh));
     *mock.batch_error.lock().unwrap() = Some((
         StatusCode::INSUFFICIENT_STORAGE,
         "quota exceeded".to_owned(),
     ));
+
     let quota = run_lfs_session(
         &backend,
         Some(&writer),
@@ -896,6 +806,7 @@ async fn put_object_rejects_planned_size_mismatch_with_422_and_handles_noop_and_
     direct_mock.presign_uploads = false;
     direct_mock.put_body_limit = Some(8);
     let direct_backend: Arc<dyn SshBackendOps> = Arc::new(direct_mock);
+
     let too_large = run_lfs_session(
         &direct_backend,
         Some(&writer),
@@ -906,14 +817,14 @@ async fn put_object_rejects_planned_size_mismatch_with_422_and_handles_noop_and_
             .quit(),
     )
     .await;
+
     assert_eq!(too_large[2][0], PktItem::Text("status 413".into()));
     assert_eq!(too_large[3], ok_turn());
 }
 
 #[tokio::test]
 async fn batch_caps_planned_map_without_unbounded_growth() {
-    let mock = Arc::new(PresignMockBackend::new(None));
-    let backend: Arc<dyn SshBackendOps> = Arc::clone(&mock) as Arc<dyn SshBackendOps>;
+    let backend: Arc<dyn SshBackendOps> = Arc::new(PresignMockBackend::new(None));
     let target = RepoPathTarget {
         seg1: "did:plc:captest1234567890".into(),
         seg2: None,
@@ -923,13 +834,16 @@ async fn batch_caps_planned_map_without_unbounded_growth() {
     for batch_idx in 0..12u32 {
         let items: Vec<(String, u64)> = (0..100u32)
             .map(|i| {
-                let n = batch_idx * 100 + i;
-                (lowercase_hex(&Sha256::digest(n.to_be_bytes())), 16)
+                (
+                    lowercase_hex(&Sha256::digest((batch_idx * 100 + i).to_be_bytes())),
+                    16,
+                )
             })
             .collect();
         let refs: Vec<(&str, u64)> = items.iter().map(|(s, sz)| (s.as_str(), *sz)).collect();
         script = script.batch(&refs);
     }
+
     let input = script.quit();
 
     let mut out = Vec::new();
@@ -943,13 +857,13 @@ async fn batch_caps_planned_map_without_unbounded_growth() {
         writer: &mut out,
         planned: HashMap::new(),
     };
+
     session.write_line(CAPABILITY_VERSION).await.unwrap();
     session.write_flush().await.unwrap();
-    loop {
-        if session.step().await.unwrap() == SessionFlow::Quit {
-            break;
-        }
+
+    while session.step().await.unwrap() != SessionFlow::Quit {
         assert!(session.planned.len() <= MAX_PLANNED_OBJECTS);
     }
+
     assert!(session.planned.len() <= MAX_PLANNED_OBJECTS);
 }

@@ -26,7 +26,7 @@ pub struct MaintenanceSweepSummary {
 }
 
 impl MaintenanceSweepSummary {
-    pub(super) fn absorb(&mut self, outcome: &MaintenanceTickOutcome) {
+    fn absorb(&mut self, outcome: &MaintenanceTickOutcome) {
         self.outbox_flushed = self.outbox_flushed.saturating_add(outcome.outbox_flushed);
         if outcome.compaction_ran {
             self.repos_compacted = self.repos_compacted.saturating_add(1);
@@ -74,6 +74,7 @@ impl NativeKnot {
                 }
                 on_result(on_repo(repo_did).await);
             }
+
             return;
         }
 
@@ -83,11 +84,13 @@ impl NativeKnot {
         let _ = self.maintenance_meta.take_dirty_repos();
         let mut cursor: Option<String> = None;
         let mut completed = true;
+
         loop {
             if shutdown.is_cancelled() {
                 completed = false;
                 break;
             }
+
             let page = match self
                 .service
                 .registry
@@ -108,14 +111,17 @@ impl NativeKnot {
                 }
                 on_result(on_repo(repo.did).await);
             }
+
             if !completed {
                 break;
             }
+
             let Some(next) = page.next_cursor else {
                 break;
             };
             cursor = Some(next);
         }
+
         if completed {
             self.maintenance_meta.finish_initial_scan();
         }
@@ -157,6 +163,7 @@ impl NativeKnot {
                 if outcome.compaction_ran {
                     tracing::info!(repo = %repo_did, "compacted repository packfiles");
                 }
+
                 Some(outcome)
             }
             Err(err) if err.status() == StatusCode::NOT_FOUND => None,
@@ -192,6 +199,7 @@ impl NativeKnot {
             |flushed| total = total.saturating_add(flushed),
         )
         .await;
+
         total
     }
 
@@ -220,6 +228,7 @@ impl NativeKnot {
             },
         )
         .await;
+
         summary
     }
 }

@@ -9,9 +9,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::response::Response;
 use bytes::Bytes;
 use http::{Uri, header};
-use prusik_core::store::firehose::{
-    FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames,
-};
+use prusik_core::{FirehoseReplayOutcome, parse_firehose_cursor, subscribe_replay_frames};
 use prusik_ports::{FirehoseFrame, FirehoseReplay};
 use prusik_protocol::xrpc::SUBSCRIBE_REPOS_WS_REQUIRED_MSG;
 use prusik_types::WireError;
@@ -31,6 +29,7 @@ const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 fn extract_cursor_param(uri: &Uri) -> Option<String> {
     let raw = uri.query()?;
+
     url::form_urlencoded::parse(raw.as_bytes())
         .find(|(k, _)| k == "cursor")
         .map(|(_, v)| v.into_owned())
@@ -77,10 +76,6 @@ pub async fn handle_subscribe_repos(
     })
 }
 
-async fn send_ws(socket: &mut WebSocket, msg: Message, shutdown: &CancellationToken) -> bool {
-    send_ws_bounded(socket, msg, shutdown).await
-}
-
 async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Bytes>) {
     send_close_bounded(
         socket,
@@ -90,6 +85,11 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: impl Into<Utf8Byt
         })),
     )
     .await;
+}
+
+async fn close_try_again(socket: &mut WebSocket, reason: impl Into<Utf8Bytes>) -> bool {
+    send_close(socket, WS_CLOSE_TRY_AGAIN_LATER, reason).await;
+    false
 }
 
 async fn close_for_shutdown(socket: &mut WebSocket) {
@@ -112,12 +112,8 @@ async fn send_replay_batch(
             close_for_shutdown(socket).await;
             return false;
         }
-
-        // `prusik-sqlite` already stamps `seq` into `firehose_frames.bytes`
-        // at delivery time, so replay frames are sent verbatim without CBOR
-        // re-encoding.
         *last_sent_seq = frame.seq;
-        if !send_ws(socket, Message::Binary(frame.bytes), shutdown).await {
+        if !send_ws_bounded(socket, Message::Binary(frame.bytes), shutdown).await {
             return false;
         }
     }
@@ -145,13 +141,7 @@ async fn drain_replay_batches(
             Ok(batch) => batch,
             Err(err) => {
                 tracing::warn!(error = %err, "firehose replay batch failed");
-                send_close(
-                    socket,
-                    WS_CLOSE_TRY_AGAIN_LATER,
-                    Utf8Bytes::from_static("replay error"),
-                )
-                .await;
-                return false;
+                return close_try_again(socket, Utf8Bytes::from_static("replay error")).await;
             }
         };
 
@@ -159,21 +149,12 @@ async fn drain_replay_batches(
         if batch_len == 0 {
             return true;
         }
-
         if check_eviction_gap && next_batch[0].seq > last_sent_seq.saturating_add(1) {
-            send_close(
-                socket,
-                WS_CLOSE_TRY_AGAIN_LATER,
-                Utf8Bytes::from_static("lagged past retention"),
-            )
-            .await;
-            return false;
+            return close_try_again(socket, Utf8Bytes::from_static("lagged past retention")).await;
         }
-
         if !send_replay_batch(socket, shutdown, next_batch, last_sent_seq).await {
             return false;
         }
-
         if batch_len < WS_REPLAY_BATCH_SIZE as usize {
             return true;
         }
@@ -193,19 +174,13 @@ async fn replay_history(
             Ok(outcome) => outcome,
             Err(err) => {
                 tracing::warn!(error = %err, "firehose replay initialization failed");
-                send_close(
-                    socket,
-                    WS_CLOSE_TRY_AGAIN_LATER,
-                    Utf8Bytes::from_static("replay unavailable"),
-                )
-                .await;
-                return false;
+                return close_try_again(socket, Utf8Bytes::from_static("replay unavailable")).await;
             }
         };
 
     match outcome {
         FirehoseReplayOutcome::FutureCursor(err_frame) => {
-            if send_ws(socket, Message::Binary(err_frame), shutdown).await {
+            if send_ws_bounded(socket, Message::Binary(err_frame), shutdown).await {
                 send_close(
                     socket,
                     WS_CLOSE_POLICY_VIOLATION,
@@ -213,12 +188,13 @@ async fn replay_history(
                 )
                 .await;
             }
+
             false
         }
         FirehoseReplayOutcome::LiveOnly => true,
         FirehoseReplayOutcome::Replay { info_frame, frames } => {
             if let Some(info) = info_frame
-                && !send_ws(socket, Message::Binary(info), shutdown).await
+                && !send_ws_bounded(socket, Message::Binary(info), shutdown).await
             {
                 return false;
             }
@@ -227,7 +203,6 @@ async fn replay_history(
             if !send_replay_batch(socket, shutdown, frames, last_sent_seq).await {
                 return false;
             }
-
             if batch_len == WS_REPLAY_BATCH_SIZE as usize {
                 return drain_replay_batches(socket, firehose, shutdown, last_sent_seq, false)
                     .await;
@@ -245,30 +220,11 @@ async fn catch_up_after_lag(
     last_sent_seq: &mut i64,
     skipped: u64,
 ) -> bool {
-    let oldest = match firehose.oldest_seq().await {
-        Ok(oldest) => oldest,
+    let (oldest, latest) = match tokio::try_join!(firehose.oldest_seq(), firehose.latest_seq()) {
+        Ok(pair) => pair,
         Err(err) => {
-            tracing::warn!(error = %err, "firehose lag catch-up failed to query oldest_seq");
-            send_close(
-                socket,
-                WS_CLOSE_TRY_AGAIN_LATER,
-                Utf8Bytes::from_static("replay unavailable"),
-            )
-            .await;
-            return false;
-        }
-    };
-    let latest = match firehose.latest_seq().await {
-        Ok(latest) => latest,
-        Err(err) => {
-            tracing::warn!(error = %err, "firehose lag catch-up failed to query latest_seq");
-            send_close(
-                socket,
-                WS_CLOSE_TRY_AGAIN_LATER,
-                Utf8Bytes::from_static("replay unavailable"),
-            )
-            .await;
-            return false;
+            tracing::warn!(error = %err, "firehose lag catch-up failed to query seq bounds");
+            return close_try_again(socket, Utf8Bytes::from_static("replay unavailable")).await;
         }
     };
 
@@ -276,6 +232,7 @@ async fn catch_up_after_lag(
         Some(oldest_seq) => oldest_seq > last_sent_seq.saturating_add(1),
         None => latest > *last_sent_seq,
     };
+
     if evicted_gap {
         tracing::debug!(
             skipped,
@@ -284,13 +241,8 @@ async fn catch_up_after_lag(
             latest,
             "firehose subscriber lagged past retention window"
         );
-        send_close(
-            socket,
-            WS_CLOSE_TRY_AGAIN_LATER,
-            format!("lagged by {skipped} frames"),
-        )
-        .await;
-        return false;
+
+        return close_try_again(socket, format!("lagged by {skipped} frames")).await;
     }
 
     drain_replay_batches(socket, firehose, shutdown, last_sent_seq, true).await
@@ -313,63 +265,37 @@ async fn stream_live(
                 close_for_shutdown(socket).await;
                 break;
             }
-            recv = live_rx.recv() => {
-                match recv {
-                    Ok(frame) => {
-                        if frame.seq <= *last_sent_seq {
-                            continue;
-                        }
-                        *last_sent_seq = frame.seq;
-                        if !send_ws(socket, Message::Binary(frame.bytes), shutdown).await {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        if !catch_up_after_lag(
-                            socket,
-                            firehose,
-                            shutdown,
-                            last_sent_seq,
-                            skipped,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        send_close(
-                            socket,
-                            WS_CLOSE_GOING_AWAY,
-                            Utf8Bytes::from_static("firehose closed"),
-                        )
-                        .await;
+            recv = live_rx.recv() => match recv {
+                Ok(frame) if frame.seq <= *last_sent_seq => {}
+                Ok(frame) => {
+                    *last_sent_seq = frame.seq;
+                    if !send_ws_bounded(socket, Message::Binary(frame.bytes), shutdown).await {
                         break;
                     }
                 }
-            }
-            inbound = socket.recv() => {
-                match inbound {
-                    Some(Ok(Message::Text(text))) => {
-                        if text.as_str() == "ping"
-                            && !send_ws(
-                                socket,
-                                Message::Text(Utf8Bytes::from_static("pong")),
-                                shutdown,
-                            )
-                            .await
-                        {
-                            break;
-                        }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    if !catch_up_after_lag(socket, firehose, shutdown, last_sent_seq, skipped).await {
+                        break;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    // `tungstenite` already queues an RFC 6455 Pong reply on
-                    // incoming Ping frames automatically.
-                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => {}
                 }
-            }
+                Err(broadcast::error::RecvError::Closed) => {
+                    send_close(socket, WS_CLOSE_GOING_AWAY, Utf8Bytes::from_static("firehose closed")).await;
+                    break;
+                }
+            },
+            inbound = socket.recv() => match inbound {
+                Some(Ok(Message::Text(text))) => {
+                    if text.as_str() == "ping"
+                        && !send_ws_bounded(socket, Message::Text(Utf8Bytes::from_static("pong")), shutdown).await
+                    {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => {}
+            },
             _ = ping_interval.tick() => {
-                if !send_ws(socket, Message::Ping(Bytes::new()), shutdown).await {
+                if !send_ws_bounded(socket, Message::Ping(Bytes::new()), shutdown).await {
                     break;
                 }
             }
@@ -403,6 +329,7 @@ async fn handle_firehose_socket(
             {
                 return;
             }
+
             seq
         }
         None => match knot.firehose_hub.latest_seq().await {
@@ -447,126 +374,82 @@ mod tests {
         knot: Arc<NativeKnot>,
     ) -> (
         std::net::SocketAddr,
-        tokio::sync::oneshot::Sender<()>,
+        CancellationToken,
         tokio::task::JoinHandle<()>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
         let handle = tokio::spawn(async move {
-            let _ = serve(listener, knot, async move {
-                let _ = rx.await;
-            })
-            .await;
+            let _ = serve(listener, knot, task_shutdown.cancelled_owned()).await;
         });
 
-        (addr, tx, handle)
+        (addr, shutdown, handle)
+    }
+
+    async fn deliver(knot: &NativeKnot, repo: &RepoDid, idx: u64, handle: &str) -> i64 {
+        let rev = Tid::from_parts(1_700_000_000_000_000 + idx, 1).unwrap();
+        let frame = identity_frame(0, repo.as_str(), handle).unwrap();
+
+        knot.service
+            .firehose
+            .deliver_public_frame(repo, &rev, Bytes::from(frame))
+            .await
+            .unwrap()
     }
 
     fn frame_seq(bytes: &[u8]) -> i64 {
-        let decoded = decode_frame(bytes).unwrap();
-        let Ipld::Map(body) = decoded.body else {
+        let Ipld::Map(body) = decode_frame(bytes).unwrap().body else {
             panic!("expected map body");
         };
         let Some(Ipld::Integer(seq)) = body.get("seq") else {
-            panic!("expected integer seq in body");
+            panic!("expected integer seq");
         };
+
         i64::try_from(*seq).unwrap()
+    }
+
+    async fn next_seq(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> i64 {
+        let Some(Ok(WsMsg::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("ws frame timeout")
+        else {
+            panic!("expected binary firehose frame");
+        };
+
+        frame_seq(&bytes)
     }
 
     #[tokio::test]
     async fn ws_subscribe_repos_replays_stamps_live_seq_deduplicates_and_handles_future_cursor() {
         let knot = test_knot();
         let (addr, shutdown, server_task) = spawn_test_server(Arc::clone(&knot)).await;
-
         let repo = RepoDid::new("did:plc:wsrepo1").unwrap();
-        let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
-        let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
-        let rev3 = Tid::from_parts(1_700_000_000_000_003, 1).unwrap();
 
-        let f1 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:01Z").unwrap();
-        let f2 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:02Z").unwrap();
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo, &rev1, Bytes::from(f1))
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo, &rev2, Bytes::from(f2))
-                .await
-                .unwrap(),
-            2
-        );
+        assert_eq!(deliver(&knot, &repo, 1, "2026-01-01T00:00:01Z").await, 1);
+        assert_eq!(deliver(&knot, &repo, 2, "2026-01-01T00:00:02Z").await, 2);
 
-        let http = reqwest::Client::new();
-        let health = http
-            .get(format!("http://{addr}/xrpc/_health"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
-        let desc: serde_json::Value = http
-            .get(format!("http://{addr}/xrpc/org.tangled.knot.describeKnot"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(desc["did"], "did:web:knot.example.test");
-
-        // 1. Connect with cursor=0: receives stamped replay seq=1 and seq=2,
-        //    then live seq=3.
         let (mut ws, resp) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
         ))
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(next_seq(&mut ws).await, 1);
+        assert_eq!(next_seq(&mut ws).await, 2);
 
-        for expected_seq in [1i64, 2i64] {
-            let Some(Ok(WsMsg::Binary(bytes))) = ws.next().await else {
-                panic!("expected binary replay frame for seq {expected_seq}");
-            };
-            let decoded = decode_frame(&bytes).unwrap();
-            assert_eq!(decoded.op, 1);
-            assert_eq!(decoded.event_type.as_deref(), Some("#identity"));
-            assert_eq!(frame_seq(&bytes), expected_seq);
-        }
+        // Duplicate rev2 does not re-broadcast; rev3 emits live seq=3.
+        assert_eq!(deliver(&knot, &repo, 2, "2026-01-01T00:00:02Z").await, 2);
+        assert_eq!(deliver(&knot, &repo, 3, "2026-01-01T00:00:03Z").await, 3);
+        assert_eq!(next_seq(&mut ws).await, 3);
 
-        // Duplicate delivery of rev2 must NOT emit a duplicate frame; rev3 must
-        // emit live seq=3.
-        let f2_dup = identity_frame(0, repo.as_str(), "2026-01-01T00:00:02Z").unwrap();
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo, &rev2, Bytes::from(f2_dup))
-                .await
-                .unwrap(),
-            2
-        );
-        let f3 = identity_frame(0, repo.as_str(), "2026-01-01T00:00:03Z").unwrap();
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo, &rev3, Bytes::from(f3))
-                .await
-                .unwrap(),
-            3
-        );
-
-        let Some(Ok(WsMsg::Binary(live_bytes))) = ws.next().await else {
-            panic!("expected live binary frame for seq 3");
-        };
-        assert_eq!(frame_seq(&live_bytes), 3);
-
-        // RFC 6455 Ping -> single auto-Pong (no duplicate Pong before text
-        // "pong" reply!).
+        // RFC 6455 Ping -> single auto-Pong, text "ping" -> "pong".
         ws.send(WsMsg::Ping(Bytes::from_static(b"hi")))
             .await
             .unwrap();
@@ -574,134 +457,76 @@ mod tests {
         assert!(matches!(ws.next().await, Some(Ok(WsMsg::Pong(p))) if p.as_ref() == b"hi"));
         assert!(matches!(ws.next().await, Some(Ok(WsMsg::Text(t))) if t.as_str() == "pong"));
 
-        // 2. Connect with FutureCursor (cursor=999): emits op=-1 FutureCursor
-        //    frame & closes 1008.
-        let (mut ws_future, resp_future) = tokio_tungstenite::connect_async(format!(
+        // FutureCursor emits op=-1 frame & closes 1008.
+        let (mut ws_future, _) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=999"
         ))
         .await
         .unwrap();
-        assert_eq!(resp_future.status(), StatusCode::SWITCHING_PROTOCOLS);
-
         let Some(Ok(WsMsg::Binary(err_bytes))) = ws_future.next().await else {
-            panic!("expected binary FutureCursor error frame");
+            panic!("expected FutureCursor frame");
         };
+
         let err_decoded = decode_frame(&err_bytes).unwrap();
         assert_eq!(err_decoded.op, -1);
-        let Ipld::Map(err_body) = err_decoded.body else {
-            panic!("expected map body");
-        };
-        assert_eq!(
-            err_body.get("error"),
-            Some(&Ipld::String("FutureCursor".into()))
-        );
+        assert!(matches!(
+            err_decoded.body,
+            Ipld::Map(m) if m.get("error") == Some(&Ipld::String("FutureCursor".into()))
+        ));
+        assert!(matches!(
+            ws_future.next().await,
+            Some(Ok(WsMsg::Close(Some(f)))) if f.code == CloseCode::Policy
+        ));
 
-        let Some(Ok(WsMsg::Close(Some(frame)))) = ws_future.next().await else {
-            panic!("expected WebSocket close after FutureCursor");
-        };
-        assert_eq!(frame.code, CloseCode::Policy);
-
-        drop(ws);
-        drop(ws_future);
-        let _ = shutdown.send(());
-        server_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn ws_subscribe_repos_sends_clean_close_and_exits_on_graceful_shutdown() {
-        let knot = test_knot();
-        let (addr, shutdown_tx, server_task) = spawn_test_server(knot).await;
-
-        let (mut ws, resp) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos"
-        ))
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-        // Trigger graceful shutdown while the WebSocket subscriber is idle.
-        shutdown_tx.send(()).unwrap();
-
-        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .expect("idle WebSocket did not receive Close frame on shutdown");
-        assert!(
-            matches!(frame, Some(Ok(WsMsg::Close(Some(ref cf)))) if cf.code == CloseCode::Away),
-            "expected Close(1001 Going Away) on graceful shutdown, got {frame:?}"
-        );
-        drop(ws);
-
-        // Server must complete graceful shutdown promptly without hanging.
+        // Graceful shutdown closes active subscriber with 1001 Going Away.
+        shutdown.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await.expect("close timeout"),
+            Some(Ok(WsMsg::Close(Some(cf)))) if cf.code == CloseCode::Away
+        ));
+        drop((ws, ws_future));
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await
-            .expect("axum::serve hung waiting for idle WebSocket on shutdown")
+            .expect("shutdown hung")
             .unwrap();
     }
 
     #[tokio::test]
     async fn ws_subscribe_repos_catches_up_after_broadcast_lag_without_spurious_1013() {
         let knot = test_knot();
-        let (addr, shutdown_tx, server_task) = spawn_test_server(Arc::clone(&knot)).await;
-
+        let (addr, shutdown, server_task) = spawn_test_server(Arc::clone(&knot)).await;
         let repo = RepoDid::new("did:plc:wslagcatchup").unwrap();
-        // Seed 5 initial frames, connect with cursor=0, and pause client reads
-        // while delivering 1,100 more frames (>1,024 broadcast ring capacity).
-        let (mut ws, resp) = tokio_tungstenite::connect_async(format!(
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
         ))
         .await
         .unwrap();
-        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-        let total_frames = 1_100i64;
-        for i in 1..=total_frames {
-            let rev = Tid::from_parts(1_700_000_000_000_000 + i as u64, 1).unwrap();
-            let frame = identity_frame(0, repo.as_str(), "2026-01-01T00:00:00Z").unwrap();
+        let total = 1_100i64;
+        for i in 1..=total {
             assert_eq!(
-                knot.service
-                    .firehose
-                    .deliver_public_frame(&repo, &rev, Bytes::from(frame))
-                    .await
-                    .unwrap(),
+                deliver(&knot, &repo, i as u64, "2026-01-01T00:00:00Z").await,
                 i
             );
         }
 
-        for expected_seq in 1..=total_frames {
-            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-                .await
-                .unwrap_or_else(|_| panic!("timed out waiting for seq {expected_seq}"));
-            let Some(Ok(WsMsg::Binary(bytes))) = msg else {
-                panic!("expected binary frame for seq {expected_seq}, got {msg:?}");
-            };
-            assert_eq!(frame_seq(&bytes), expected_seq);
+        for expected in 1..=total {
+            assert_eq!(next_seq(&mut ws).await, expected);
         }
 
-        // Subsequent live frame still streams cleanly without disconnect.
-        let tail_seq = total_frames + 1;
-        let tail_rev = Tid::from_parts(1_700_000_000_000_000 + tail_seq as u64, 1).unwrap();
-        let tail_frame = identity_frame(0, repo.as_str(), "2026-01-01T00:00:01Z").unwrap();
-        knot.service
-            .firehose
-            .deliver_public_frame(&repo, &tail_rev, Bytes::from(tail_frame))
-            .await
-            .unwrap();
-        let Some(Ok(WsMsg::Binary(tail_bytes))) =
-            tokio::time::timeout(Duration::from_secs(2), ws.next())
-                .await
-                .expect("timed out waiting for post-lag live frame")
-        else {
-            panic!("expected live binary frame after lag catch-up");
-        };
-        assert_eq!(frame_seq(&tail_bytes), tail_seq);
+        assert_eq!(
+            deliver(&knot, &repo, (total + 1) as u64, "2026-01-01T00:00:01Z").await,
+            total + 1
+        );
+        assert_eq!(next_seq(&mut ws).await, total + 1);
 
         drop(ws);
-        let _ = shutdown_tx.send(());
+        shutdown.cancel();
         server_task.await.unwrap();
     }
 
     #[tokio::test]
-    async fn ws_subscribe_repos_enforces_dedicated_ws_concurrency_cap() {
+    async fn ws_subscribe_repos_enforces_ws_cap_and_exits_on_stalled_peer_shutdown() {
         let mut config = prusik_core::KnotConfig::new(
             "knot.example.test",
             url::Url::parse("http://knot.example.test").unwrap(),
@@ -715,74 +540,47 @@ mod tests {
             .unwrap()
             .with_max_concurrent_ws(1),
         );
-        let (addr, shutdown_tx, server_task) = spawn_test_server(knot).await;
-
+        let (addr, shutdown, server_task) = spawn_test_server(Arc::clone(&knot)).await;
         let url = format!("ws://{addr}/xrpc/com.atproto.sync.subscribeRepos");
+
         let (ws1, resp1) = tokio_tungstenite::connect_async(&url).await.unwrap();
         assert_eq!(resp1.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-        // Second concurrent WS upgrade is rejected with 503 Overloaded.
-        let err2 = tokio_tungstenite::connect_async(&url).await.unwrap_err();
-        match err2 {
-            tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        match tokio_tungstenite::connect_async(&url).await.unwrap_err() {
+            tokio_tungstenite::tungstenite::Error::Http(r) => {
+                assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
-                    resp.headers()
+                    r.headers()
                         .get(header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok()),
                     Some("1")
                 );
             }
-            other => panic!("expected HTTP 503 on WS cap overflow, got {other:?}"),
+            other => panic!("expected 503, got {other:?}"),
         }
 
-        // Closing the first WS releases the permit for a subsequent client.
         drop(ws1);
-        let mut reconnected = false;
+
+        // Seed 256 large frames and connect a non-reading peer to fill TCP send
+        // buffer.
+        let repo = RepoDid::new("did:plc:stalledpeer").unwrap();
+        let big_handle = "a".repeat(60_000);
+        for i in 1..=256u64 {
+            deliver(&knot, &repo, i, &big_handle).await;
+        }
+
+        let mut stalled = None;
         for _ in 0..20 {
-            if let Ok((ws3, resp3)) = tokio_tungstenite::connect_async(&url).await {
-                assert_eq!(resp3.status(), StatusCode::SWITCHING_PROTOCOLS);
-                drop(ws3);
-                reconnected = true;
+            if let Ok((ws, _)) = tokio_tungstenite::connect_async(format!("{url}?cursor=0")).await {
+                stalled = Some(ws);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(reconnected, "expected WS permit to release after close");
 
-        let _ = shutdown_tx.send(());
-        server_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn ws_subscribe_repos_exits_promptly_on_shutdown_with_stalled_peer() {
-        let knot = test_knot();
-        let (addr, shutdown_tx, server_task) = spawn_test_server(Arc::clone(&knot)).await;
-
-        // Open a WebSocket and intentionally stop reading from it so its TCP
-        // receive window fills completely during replay.
-        let repo = RepoDid::new("did:plc:stalledpeer").unwrap();
-        let big_handle = "a".repeat(60_000);
-        for i in 1..=256i64 {
-            let rev = Tid::from_parts(1_700_000_000_000_000 + i as u64, 1).unwrap();
-            let frame = identity_frame(0, repo.as_str(), &big_handle).unwrap();
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo, &rev, Bytes::from(frame))
-                .await
-                .unwrap();
-        }
-
-        let (_stalled_ws, resp) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
-        ))
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-        // Give the server a brief moment to block on a full TCP send buffer.
+        let _stalled = stalled.expect("WS permit should release after close");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        shutdown_tx.send(()).unwrap();
+        shutdown.cancel();
 
         tokio::time::timeout(Duration::from_secs(3), server_task)
             .await

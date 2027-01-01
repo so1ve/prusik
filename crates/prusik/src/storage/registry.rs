@@ -10,8 +10,7 @@ use rusqlite::Connection;
 use super::sqlite_util::{open_sqlite, spawn_db};
 use crate::SystemClock;
 
-/// SQLite-backed implementation of [`prusik_ports::RegistryStore`] for
-/// knot-wide repo directory & tombstones.
+/// SQLite-backed implementation of [`prusik_ports::RegistryStore`].
 pub type SqliteRegistryStore = RegistryStoreClient<SqliteRegistryTransport>;
 
 /// SQLite [`RegistryOpTransport`] backing [`SqliteRegistryStore`].
@@ -27,20 +26,12 @@ impl SqliteRegistryTransport {
         let dir = data_dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| PortError::Internal(format!("create data dir {}: {e}", dir.display())))?;
+
         let conn = open_sqlite(
             Some(&dir.join("registry.sqlite")),
             REGISTRY_MIGRATIONS,
             false,
         )?;
-
-        Ok(RegistryStoreClient::new(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        }))
-    }
-
-    /// Creates an in-memory registry store for tests.
-    pub fn in_memory() -> Result<SqliteRegistryStore, PortError> {
-        let conn = open_sqlite(None, REGISTRY_MIGRATIONS, false)?;
 
         Ok(RegistryStoreClient::new(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -53,6 +44,7 @@ impl RegistryOpTransport for SqliteRegistryTransport {
     async fn exec_registry<O: RegistryOp>(&self, op: O) -> Result<O::Response, PortError> {
         let now = UnixSeconds::new(SystemClock.now_unix_seconds());
         let now_micros = SystemClock.now_unix_micros();
+
         spawn_db(Arc::clone(&self.conn), move |s| {
             op.execute(s, RegistryExecCtx { now, now_micros })
         })

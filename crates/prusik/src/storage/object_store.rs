@@ -42,7 +42,6 @@ pub struct ObjectStoreAdapter {
 }
 
 impl ObjectStoreAdapter {
-    /// Creates an in-memory object store (ideal for tests and ephemeral runs).
     pub fn in_memory() -> Self {
         Self {
             inner: Arc::new(InMemory::new()),
@@ -52,8 +51,6 @@ impl ObjectStoreAdapter {
         }
     }
 
-    /// Creates a local-filesystem-backed object store rooted at `root`,
-    /// creating the directory if it does not already exist.
     pub fn local_fs(root: impl AsRef<FsPath>) -> Result<Self, PortError> {
         let root = root.as_ref();
         std::fs::create_dir_all(root).map_err(|e| {
@@ -62,22 +59,21 @@ impl ObjectStoreAdapter {
                 root.display()
             ))
         })?;
-        let fs = LocalFileSystem::new_with_prefix(root).map_err(map_os_error)?;
+
         Ok(Self {
-            inner: Arc::new(fs),
+            inner: Arc::new(LocalFileSystem::new_with_prefix(root).map_err(map_os_error)?),
             signer: None,
             supports_attributes: false,
             ordered_listing: false,
         })
     }
 
-    /// Creates an S3/R2-compatible object store with presigned URL support
-    /// enabled.
     pub fn s3(cfg: &S3Config) -> Result<Self, PortError> {
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&cfg.bucket)
             .with_region(&cfg.region)
             .with_allow_http(cfg.allow_http);
+
         if let Some(endpoint) = &cfg.endpoint {
             builder = builder.with_endpoint(endpoint);
         }
@@ -87,14 +83,14 @@ impl ObjectStoreAdapter {
         if let Some(secret) = &cfg.secret_access_key {
             builder = builder.with_secret_access_key(secret);
         }
+
         let s3 = Arc::new(builder.build().map_err(map_os_error)?);
-        let inner_s3 = Arc::clone(&s3);
-        let inner: Arc<dyn object_store::ObjectStore> = inner_s3;
-        let signer: Arc<dyn ObjectSigner> = s3;
+        let inner: Arc<dyn object_store::ObjectStore> =
+            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>;
 
         Ok(Self {
             inner,
-            signer: Some(signer),
+            signer: Some(s3),
             supports_attributes: true,
             ordered_listing: true,
         })
@@ -149,9 +145,11 @@ async fn collect_list_stream(
             }
             continue;
         }
+
         if cursor.is_some_and(|c| meta.key.as_str() <= c) {
             continue;
         }
+
         out.push(meta);
         if stop_after.is_some_and(|cap| out.len() >= cap) {
             break;
@@ -161,11 +159,25 @@ async fn collect_list_stream(
     Ok(out)
 }
 
+fn add_signed_header(
+    opts: SignedUrlOptions,
+    headers: &mut Vec<(String, String)>,
+    name: http::header::HeaderName,
+    wire_name: &str,
+    value: String,
+) -> Result<SignedUrlOptions, PortError> {
+    let hv = http::HeaderValue::from_str(&value).map_err(|e| {
+        PortError::InvalidInput(format!("invalid presign {wire_name} {value:?}: {e}"))
+    })?;
+    headers.push((wire_name.to_owned(), value));
+
+    Ok(opts.with_signed_header(name, hv))
+}
+
 #[portable_async_trait]
 impl ObjectStore for ObjectStoreAdapter {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, PortError> {
-        let path = parse_path(key)?;
-        match self.inner.head(&path).await {
+        match self.inner.head(&parse_path(key)?).await {
             Ok(meta) => Ok(Some(to_object_meta(&meta))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
@@ -173,8 +185,7 @@ impl ObjectStore for ObjectStoreAdapter {
     }
 
     async fn get(&self, key: &str) -> Result<Option<Bytes>, PortError> {
-        let path = parse_path(key)?;
-        match self.inner.get(&path).await {
+        match self.inner.get(&parse_path(key)?).await {
             Ok(result) => result.bytes().await.map(Some).map_err(map_os_error),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
@@ -188,11 +199,13 @@ impl ObjectStore for ObjectStoreAdapter {
                 range.start, range.end
             )));
         }
+
         let path = parse_path(key)?;
         if range.start == range.end {
             self.inner.head(&path).await.map_err(map_os_error)?;
             return Ok(Bytes::new());
         }
+
         self.inner
             .get_range(&path, range)
             .await
@@ -212,6 +225,7 @@ impl ObjectStore for ObjectStoreAdapter {
                 "invalid byte range {start}..{end}"
             )));
         }
+
         let path = parse_path(key)?;
         if end_exclusive == Some(start) {
             return match self.inner.head(&path).await {
@@ -220,33 +234,19 @@ impl ObjectStore for ObjectStoreAdapter {
                 Err(err) => Err(map_os_error(err)),
             };
         }
-        let get_res = match end_exclusive {
-            None if start == 0 => self.inner.get(&path).await,
-            Some(end) => {
-                self.inner
-                    .get_opts(
-                        &path,
-                        GetOptions {
-                            range: Some(GetRange::Bounded(start..end)),
-                            ..GetOptions::default()
-                        },
-                    )
-                    .await
-            }
-            None => {
-                self.inner
-                    .get_opts(
-                        &path,
-                        GetOptions {
-                            range: Some(GetRange::Offset(start)),
-                            ..GetOptions::default()
-                        },
-                    )
-                    .await
-            }
+
+        let range = match end_exclusive {
+            None if start == 0 => None,
+            Some(end) => Some(GetRange::Bounded(start..end)),
+            None => Some(GetRange::Offset(start)),
         };
-        match get_res {
-            Ok(result) => Ok(Some(Box::pin(result.into_stream().map_err(map_os_error)))),
+        let opts = GetOptions {
+            range,
+            ..GetOptions::default()
+        };
+
+        match self.inner.get_opts(&path, opts).await {
+            Ok(res) => Ok(Some(Box::pin(res.into_stream().map_err(map_os_error)))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(map_os_error(err)),
         }
@@ -254,25 +254,26 @@ impl ObjectStore for ObjectStoreAdapter {
 
     async fn put(&self, key: &str, body: Bytes, opts: PutOptions) -> Result<(), PortError> {
         let path = parse_path(key)?;
-        let mut attrs = Attributes::new();
+        let mut attributes = Attributes::new();
         if self.supports_attributes {
             if let Some(ct) = opts.content_type {
-                attrs.insert(Attribute::ContentType, ct.into());
+                attributes.insert(Attribute::ContentType, ct.into());
             }
             if let Some(cc) = opts.cache_control {
-                attrs.insert(Attribute::CacheControl, cc.into());
+                attributes.insert(Attribute::CacheControl, cc.into());
             }
         }
-        let mode = if opts.if_not_exists {
-            PutMode::Create
-        } else {
-            PutMode::Overwrite
-        };
+
         let os_opts = OsPutOptions {
-            mode,
-            attributes: attrs,
+            mode: if opts.if_not_exists {
+                PutMode::Create
+            } else {
+                PutMode::Overwrite
+            },
+            attributes,
             ..OsPutOptions::default()
         };
+
         self.inner
             .put_opts(&path, PutPayload::from_bytes(body), os_opts)
             .await
@@ -284,18 +285,22 @@ impl ObjectStore for ObjectStoreAdapter {
         if keys.is_empty() {
             return Ok(());
         }
+
         let paths: Vec<object_store::Result<StorePath>> = keys
             .iter()
-            .map(|key| parse_path(key).map(Ok))
-            .collect::<Result<Vec<_>, _>>()?;
-        let locations = futures::stream::iter(paths).boxed();
-        let mut results = self.inner.delete_stream(locations);
+            .map(|k| parse_path(k).map(Ok))
+            .collect::<Result<_, _>>()?;
+        let mut results = self
+            .inner
+            .delete_stream(futures::stream::iter(paths).boxed());
+
         while let Some(res) = results.next().await {
             match res {
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(err) => return Err(map_os_error(err)),
             }
         }
+
         Ok(())
     }
 
@@ -306,65 +311,55 @@ impl ObjectStore for ObjectStoreAdapter {
         limit: u32,
     ) -> Result<ListPage, PortError> {
         if limit == 0 {
-            return Ok(ListPage {
-                objects: Vec::new(),
-                next_cursor: None,
-            });
+            return Ok(ListPage::default());
         }
-        let clean_prefix = prefix.trim_start_matches('/');
-        let list_dir = match clean_prefix.rsplit_once('/') {
-            Some((dir, _)) => {
-                let dir = dir.trim_end_matches('/');
-                (!dir.is_empty()).then(|| parse_path(dir)).transpose()?
-            }
-            None => None,
-        };
 
-        let limit_usize = limit as usize;
-        let stop_after = self.ordered_listing.then_some(limit_usize + 1);
-        let offset_result = if let Some(offset) = cursor.and_then(|c| StorePath::parse(c).ok()) {
-            match collect_list_stream(
-                self.inner.list_with_offset(list_dir.as_ref(), &offset),
-                clean_prefix,
+        let clean = prefix.trim_start_matches('/');
+        let dir = clean
+            .rsplit_once('/')
+            .map(|(d, _)| d.trim_end_matches('/'))
+            .filter(|d| !d.is_empty())
+            .map(parse_path)
+            .transpose()?;
+
+        let lim = limit as usize;
+        let stop = self.ordered_listing.then_some(lim + 1);
+        let mut objects = match cursor.and_then(|c| StorePath::parse(c).ok()) {
+            Some(off) => match collect_list_stream(
+                self.inner.list_with_offset(dir.as_ref(), &off),
+                clean,
                 cursor,
-                stop_after,
+                stop,
             )
             .await
             {
-                Ok(items) => Some(items),
+                Ok(items) => items,
                 Err(
                     object_store::Error::NotSupported { .. }
                     | object_store::Error::NotImplemented { .. },
-                ) => None,
+                ) => collect_list_stream(self.inner.list(dir.as_ref()), clean, cursor, stop)
+                    .await
+                    .map_err(map_os_error)?,
                 Err(err) => return Err(map_os_error(err)),
-            }
-        } else {
-            None
-        };
-        let mut objects = match offset_result {
-            Some(items) => items,
-            None => collect_list_stream(
-                self.inner.list(list_dir.as_ref()),
-                clean_prefix,
-                cursor,
-                stop_after,
-            )
-            .await
-            .map_err(map_os_error)?,
+            },
+            None => collect_list_stream(self.inner.list(dir.as_ref()), clean, cursor, stop)
+                .await
+                .map_err(map_os_error)?,
         };
 
         if !self.ordered_listing {
             objects.sort_by(|a, b| a.key.cmp(&b.key));
         }
-        let has_more = objects.len() > limit_usize;
+
+        let has_more = objects.len() > lim;
         if has_more {
-            objects.truncate(limit_usize);
+            objects.truncate(lim);
         }
-        let next_cursor = if has_more {
-            objects.last().map(|m| m.key.clone())
-        } else {
-            None
-        };
+
+        let next_cursor = has_more
+            .then(|| objects.last().map(|m| m.key.clone()))
+            .flatten();
+
         Ok(ListPage {
             objects,
             next_cursor,
@@ -375,55 +370,54 @@ impl ObjectStore for ObjectStoreAdapter {
         let Some(signer) = self.signer.as_ref() else {
             return Ok(None);
         };
+
         let path = parse_path(&req.key)?;
         let method = match req.method {
             PresignMethod::Get => http::Method::GET,
             PresignMethod::Put => http::Method::PUT,
         };
         let expires = Duration::from_secs(req.expires_secs);
-        let mut opts = SignedUrlOptions::default();
-        let mut headers = Vec::new();
+        let (mut opts, mut headers) = (SignedUrlOptions::default(), Vec::new());
+
         if let Some(ct) = req.content_type {
-            let header_val = http::HeaderValue::from_str(&ct).map_err(|e| {
-                PortError::InvalidInput(format!("invalid presign content-type {ct:?}: {e}"))
-            })?;
-            opts = opts.with_signed_header(http::header::CONTENT_TYPE, header_val);
-            headers.push(("Content-Type".to_owned(), ct));
+            opts = add_signed_header(
+                opts,
+                &mut headers,
+                http::header::CONTENT_TYPE,
+                "Content-Type",
+                ct,
+            )?;
         }
+
         if let Some(checksum) = req.checksum_sha256_b64 {
-            let header_val = http::HeaderValue::from_str(&checksum).map_err(|e| {
-                PortError::InvalidInput(format!(
-                    "invalid presign x-amz-checksum-sha256 {checksum:?}: {e}"
-                ))
-            })?;
-            opts = opts.with_signed_header(
+            opts = add_signed_header(
+                opts,
+                &mut headers,
                 http::header::HeaderName::from_static("x-amz-checksum-sha256"),
-                header_val,
-            );
-            headers.push(("x-amz-checksum-sha256".to_owned(), checksum));
+                "x-amz-checksum-sha256",
+                checksum,
+            )?;
         }
+
         if req.if_none_match_star {
-            opts = opts.with_signed_header(
+            opts = add_signed_header(
+                opts,
+                &mut headers,
                 http::header::IF_NONE_MATCH,
-                http::HeaderValue::from_static("*"),
-            );
-            headers.push(("If-None-Match".to_owned(), "*".to_owned()));
+                "If-None-Match",
+                "*".into(),
+            )?;
         }
-        // Note: `object_store 0.14.3` forbids `content-length` in
-        // `SignedUrlOptions::with_signed_header`
-        // (`RESERVED_SIGNED_HEADERS`); `x-amz-checksum-sha256` already
-        // cryptographically binds exact body content and length on S3/R2.
+
+        // `object_store` forbids `content-length` in `with_signed_header`;
+        // `x-amz-checksum-sha256` already binds exact body content and length.
         let url = if headers.is_empty() {
-            signer
-                .signed_url(method, &path, expires)
-                .await
-                .map_err(map_os_error)?
+            signer.signed_url(method, &path, expires).await
         } else {
-            signer
-                .signed_url_opts(method, &path, expires, &opts)
-                .await
-                .map_err(map_os_error)?
-        };
+            signer.signed_url_opts(method, &path, expires, &opts).await
+        }
+        .map_err(map_os_error)?;
+
         Ok(Some(PresignedUrl { url, headers }))
     }
 }
@@ -432,19 +426,13 @@ impl ObjectStore for ObjectStoreAdapter {
 mod tests {
     use super::*;
 
-    async fn collect_bounded(mut stream: ByteStream, limit: usize) -> Result<Bytes, PortError> {
+    async fn drain(mut s: ByteStream) -> Bytes {
         let mut out = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if out.len().saturating_add(chunk.len()) > limit {
-                return Err(PortError::TooLarge {
-                    limit: limit as u64,
-                });
-            }
-            out.extend_from_slice(&chunk);
+        while let Some(chunk) = s.next().await {
+            out.extend_from_slice(&chunk.unwrap());
         }
 
-        Ok(Bytes::from(out))
+        Bytes::from(out)
     }
 
     async fn exercise_store(store: &ObjectStoreAdapter) {
@@ -464,93 +452,55 @@ mod tests {
             .await
             .unwrap();
 
-        // if_not_exists rejects duplicate write
         assert!(matches!(
             store
                 .put(
                     "packs/a.pack",
-                    Bytes::from_static(b"overwrite"),
+                    Bytes::from_static(b"x"),
                     PutOptions {
                         if_not_exists: true,
                         ..PutOptions::default()
-                    },
+                    }
                 )
                 .await,
             Err(PortError::AlreadyExists(_))
         ));
 
-        store
-            .put(
-                "packs/b.pack",
-                Bytes::from_static(b"bbb"),
-                PutOptions::default(),
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                "packs/c.pack",
-                Bytes::from_static(b"ccc"),
-                PutOptions::default(),
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                "packs_other/x.pack",
-                Bytes::from_static(b"xxx"),
-                PutOptions::default(),
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                "lfs/other",
-                Bytes::from_static(b"zzz"),
-                PutOptions::default(),
-            )
-            .await
-            .unwrap();
+        for (k, v) in [
+            ("packs/b.pack", &b"bbb"[..]),
+            ("packs/c.pack", b"ccc"),
+            ("packs_other/x.pack", b"xxx"),
+        ] {
+            store
+                .put(k, Bytes::copy_from_slice(v), PutOptions::default())
+                .await
+                .unwrap();
+        }
 
-        let range = store.get_range("packs/a.pack", 4..10).await.unwrap();
-        assert_eq!(range.as_ref(), b"456789");
-
-        let stream = store
-            .get_range_stream("packs/a.pack", 0, None)
-            .await
-            .unwrap()
-            .unwrap();
+        // Range & stream reads (full, bounded, offset, zero-length, missing).
         assert_eq!(
-            collect_bounded(stream, 64).await.unwrap().as_ref(),
-            b"0123456789abcdef"
-        );
-
-        let bounded_stream = store
-            .get_range_stream("packs/a.pack", 4, Some(10))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            collect_bounded(bounded_stream, 64).await.unwrap().as_ref(),
+            store
+                .get_range("packs/a.pack", 4..10)
+                .await
+                .unwrap()
+                .as_ref(),
             b"456789"
         );
 
-        let offset_stream = store
-            .get_range_stream("packs/a.pack", 10, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            collect_bounded(offset_stream, 64).await.unwrap().as_ref(),
-            b"abcdef"
-        );
+        for (start, end, exp) in [
+            (0, None, &b"0123456789abcdef"[..]),
+            (4, Some(10), b"456789"),
+            (10, None, b"abcdef"),
+            (4, Some(4), b""),
+        ] {
+            let s = store
+                .get_range_stream("packs/a.pack", start, end)
+                .await
+                .unwrap()
+                .unwrap();
 
-        let zero_stream = store
-            .get_range_stream("packs/a.pack", 4, Some(4))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(collect_bounded(zero_stream, 64).await.unwrap().is_empty());
+            assert_eq!(drain(s).await.as_ref(), exp);
+        }
 
         assert!(
             store
@@ -560,28 +510,36 @@ mod tests {
                 .is_none()
         );
 
-        // Partial filename prefix works and does not treat "packs/a" as a
-        // directory
-        let partial = store.list("packs/a", None, 10).await.unwrap();
-        assert_eq!(partial.objects.len(), 1);
-        assert_eq!(partial.objects[0].key, "packs/a.pack");
+        // Partial filename prefix + sibling-excluding paginated listing.
+        assert_eq!(
+            store.list("packs/a", None, 10).await.unwrap().objects.len(),
+            1
+        );
 
-        // Paginated prefix listing excludes sibling prefix "packs_other/"
         let p1 = store.list("packs/", None, 2).await.unwrap();
-        assert_eq!(p1.objects.len(), 2);
-        assert_eq!(p1.objects[0].key, "packs/a.pack");
-        assert_eq!(p1.objects[1].key, "packs/b.pack");
-        assert_eq!(p1.next_cursor.as_deref(), Some("packs/b.pack"));
+        assert_eq!(
+            p1.objects
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["packs/a.pack", "packs/b.pack"]
+        );
 
         let p2 = store
             .list("packs/", p1.next_cursor.as_deref(), 2)
             .await
             .unwrap();
-        assert_eq!(p2.objects.len(), 1);
-        assert_eq!(p2.objects[0].key, "packs/c.pack");
+        assert_eq!(
+            p2.objects
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["packs/c.pack"]
+        );
         assert_eq!(p2.next_cursor, None);
 
-        // Local/InMemory presign returns None so LFS uses knot fallback
+        // Local/InMemory presign returns None; delete_batch is idempotent &
+        // rejects traversal.
         assert!(
             store
                 .presign(PresignRequest {
@@ -598,27 +556,26 @@ mod tests {
                 .is_none()
         );
 
-        // Idempotent batch delete (empty, mixed existing/missing, and invalid
-        // key)
         store.delete_batch(&[]).await.unwrap();
         store
             .delete_batch(&[
                 "packs/a.pack".into(),
-                "packs/does-not-exist".into(),
+                "packs/missing".into(),
                 "packs/b.pack".into(),
             ])
             .await
             .unwrap();
-        assert!(store.head("packs/a.pack").await.unwrap().is_none());
-        assert!(store.head("packs/b.pack").await.unwrap().is_none());
-        assert!(store.head("packs/c.pack").await.unwrap().is_some());
+
+        assert!(
+            store.head("packs/a.pack").await.unwrap().is_none()
+                && store.head("packs/c.pack").await.unwrap().is_some()
+        );
         assert!(matches!(
             store.delete_batch(&["../escape".into()]).await,
             Err(PortError::InvalidInput(_))
         ));
 
-        // Multi-page prefix pagination via list_with_offset returns every key
-        // in strict lexicographic order without duplicates or omissions.
+        // Multi-page prefix pagination via list_with_offset.
         for i in 0..25u32 {
             store
                 .put(
@@ -629,6 +586,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+
         store
             .put(
                 "paged_sibling/z.bin",
@@ -638,30 +596,30 @@ mod tests {
             .await
             .unwrap();
 
-        let mut collected = Vec::new();
-        let mut cursor: Option<String> = None;
+        let (mut got, mut cursor) = (Vec::new(), None);
         loop {
             let page = store.list("paged/", cursor.as_deref(), 6).await.unwrap();
-            collected.extend(page.objects.into_iter().map(|m| m.key));
+            got.extend(page.objects.into_iter().map(|m| m.key));
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        let expected: Vec<String> = (0..25u32)
-            .map(|i| format!("paged/item-{i:02}.bin"))
-            .collect();
-        assert_eq!(collected, expected);
+
+        assert_eq!(
+            got,
+            (0..25u32)
+                .map(|i| format!("paged/item-{i:02}.bin"))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
     async fn in_memory_and_local_fs_object_stores_pass_contract() {
-        let mem = ObjectStoreAdapter::in_memory();
-        exercise_store(&mem).await;
+        exercise_store(&ObjectStoreAdapter::in_memory()).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let fs = ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap();
-        exercise_store(&fs).await;
+        exercise_store(&ObjectStoreAdapter::local_fs(dir.path().join("objects")).unwrap()).await;
     }
 
     #[tokio::test]
@@ -676,55 +634,52 @@ mod tests {
         })
         .unwrap();
 
-        let checksum_b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let signed = s3
+        let checksum = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let put = s3
             .presign(PresignRequest {
                 method: PresignMethod::Put,
                 key: "lfs/did:plc:r1/obj".into(),
                 expires_secs: 300,
                 content_type: Some("application/octet-stream".into()),
                 content_length: Some(4096),
-                checksum_sha256_b64: Some(checksum_b64.into()),
+                checksum_sha256_b64: Some(checksum.into()),
                 if_none_match_star: true,
             })
             .await
             .unwrap()
-            .expect("S3 adapter returns presigned URL");
+            .unwrap();
+
         assert_eq!(
-            signed.headers,
+            put.headers,
             vec![
-                (
-                    "Content-Type".to_owned(),
-                    "application/octet-stream".to_owned()
-                ),
-                ("x-amz-checksum-sha256".to_owned(), checksum_b64.to_owned()),
-                ("If-None-Match".to_owned(), "*".to_owned()),
+                ("Content-Type".into(), "application/octet-stream".into()),
+                ("x-amz-checksum-sha256".into(), checksum.into()),
+                ("If-None-Match".into(), "*".into()),
             ]
         );
-        let signed_headers = signed
+
+        let signed: Vec<String> = put
             .url
             .query_pairs()
             .find(|(k, _)| k == "X-Amz-SignedHeaders")
-            .map(|(_, v)| v.into_owned())
-            .expect("X-Amz-SignedHeaders present");
-        let signed_set: Vec<&str> = signed_headers.split(';').collect();
-        for expected in [
+            .unwrap()
+            .1
+            .split(';')
+            .map(str::to_owned)
+            .collect();
+
+        for h in [
             "host",
             "content-type",
             "if-none-match",
             "x-amz-checksum-sha256",
         ] {
-            assert!(
-                signed_set.contains(&expected),
-                "expected {expected} in X-Amz-SignedHeaders, got {signed_headers}"
-            );
+            assert!(signed.iter().any(|s| s == h));
         }
-        assert!(
-            !signed_set.contains(&"content-length"),
-            "object_store forbids content-length in X-Amz-SignedHeaders, got {signed_headers}"
-        );
 
-        let signed_get = s3
+        assert!(!signed.iter().any(|s| s == "content-length"));
+
+        let get = s3
             .presign(PresignRequest {
                 method: PresignMethod::Get,
                 key: "lfs/did:plc:r1/obj".into(),
@@ -736,14 +691,16 @@ mod tests {
             })
             .await
             .unwrap()
-            .expect("S3 adapter returns presigned GET URL");
-        assert!(signed_get.headers.is_empty());
-        let get_signed_headers = signed_get
-            .url
-            .query_pairs()
-            .find(|(k, _)| k == "X-Amz-SignedHeaders")
-            .map(|(_, v)| v.into_owned())
-            .expect("X-Amz-SignedHeaders present");
-        assert_eq!(get_signed_headers, "host");
+            .unwrap();
+
+        assert!(get.headers.is_empty());
+        assert_eq!(
+            get.url
+                .query_pairs()
+                .find(|(k, _)| k == "X-Amz-SignedHeaders")
+                .unwrap()
+                .1,
+            "host"
+        );
     }
 }

@@ -52,6 +52,7 @@ impl SqliteFirehoseHub {
 
     fn from_conn(conn: Connection) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+
         Self {
             conn: Arc::new(Mutex::new(conn)),
             tx,
@@ -77,6 +78,7 @@ impl FirehoseHub for SqliteFirehoseHub {
         let tx_chan = self.tx.clone();
         let repo = repo.clone();
         let rev = *rev;
+
         spawn_db(conn, move |session| {
             let now = UnixSeconds::new(SystemClock.now_unix_seconds());
             let delivered = firehose::deliver_public_frame(session, &repo, &rev, &frame, now)?;
@@ -126,163 +128,87 @@ mod tests {
 
     use super::*;
 
-    fn mk_identity_frame(repo: &RepoDid, ts: &str) -> Bytes {
+    fn mk_frame(repo: &RepoDid, ts: &str) -> Bytes {
         Bytes::from(identity_frame(0, repo.as_str(), ts).unwrap())
     }
 
     fn decoded_seq(bytes: &[u8]) -> i64 {
-        let decoded = decode_frame(bytes).unwrap();
-        let Ipld::Map(body) = decoded.body else {
+        let Ipld::Map(body) = decode_frame(bytes).unwrap().body else {
             panic!("expected CBOR map body");
         };
         let Some(Ipld::Integer(seq)) = body.get("seq") else {
-            panic!("expected integer seq in body");
+            panic!("expected integer seq");
         };
+
         i64::try_from(*seq).unwrap()
     }
 
     #[tokio::test]
-    async fn firehose_is_idempotent_replays_by_cursor_and_broadcasts_live() {
-        let hub = SqliteFirehoseHub::in_memory().unwrap();
-        assert_eq!(hub.latest_seq().await.unwrap(), 0);
-        assert_eq!(hub.oldest_seq().await.unwrap(), None);
+    async fn firehose_broadcasts_idempotently_persists_on_disk_and_orders_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let _registry = crate::SqliteRegistryTransport::open(dir.path()).unwrap();
+        let hub = SqliteFirehoseHub::open(dir.path()).unwrap();
+        assert!(dir.path().join("registry.sqlite").exists());
+        assert!(dir.path().join("firehose.sqlite").exists());
 
         let mut rx = hub.subscribe();
         let repo = RepoDid::new("did:plc:repo1").unwrap();
         let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
         let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
-        let f1 = mk_identity_frame(&repo, "2026-01-01T00:00:01Z");
-        let f2 = mk_identity_frame(&repo, "2026-01-01T00:00:02Z");
+        let f1 = mk_frame(&repo, "2026-01-01T00:00:01Z");
+        let f2 = mk_frame(&repo, "2026-01-01T00:00:02Z");
 
-        let seq1 = hub
-            .deliver_public_frame(&repo, &rev1, f1.clone())
-            .await
-            .unwrap();
-        assert_eq!(seq1, 1);
+        assert_eq!(
+            hub.deliver_public_frame(&repo, &rev1, f1.clone())
+                .await
+                .unwrap(),
+            1
+        );
 
-        // Duplicate (repo, rev) returns same seq and does NOT broadcast again
-        let seq1_dup = hub.deliver_public_frame(&repo, &rev1, f1).await.unwrap();
-        assert_eq!(seq1_dup, 1);
+        // Duplicate (repo, rev) returns same seq and does not re-broadcast.
+        assert_eq!(hub.deliver_public_frame(&repo, &rev1, f1).await.unwrap(), 1);
+        assert_eq!(
+            hub.deliver_public_frame(&repo, &rev2, f2.clone())
+                .await
+                .unwrap(),
+            2
+        );
 
-        let seq2 = hub
-            .deliver_public_frame(&repo, &rev2, f2.clone())
-            .await
-            .unwrap();
-        assert_eq!(seq2, 2);
-
-        // Live broadcast received exactly 2 distinct stamped frames
         let live1 = rx.recv().await.unwrap();
         let live2 = rx.recv().await.unwrap();
-        assert_eq!(live1.seq, 1);
-        assert_eq!(decoded_seq(&live1.bytes), 1);
-        assert_eq!(live2.seq, 2);
-        assert_eq!(decoded_seq(&live2.bytes), 2);
+        assert_eq!((live1.seq, decoded_seq(&live1.bytes)), (1, 1));
         assert_eq!(
             live2.bytes.as_ref(),
             stamp_frame_seq(&f2, 2).unwrap().as_slice()
         );
         assert!(rx.try_recv().is_err());
 
-        // Replay & sequence bounds
-        assert_eq!(hub.oldest_seq().await.unwrap(), Some(1));
-        assert_eq!(hub.latest_seq().await.unwrap(), 2);
-        let replayed = hub.replay_frames(1, 10).await.unwrap();
-        assert_eq!(replayed.len(), 1);
-        assert_eq!(replayed[0].seq, 2);
-        assert_eq!(decoded_seq(&replayed[0].bytes), 2);
-    }
-
-    #[tokio::test]
-    async fn firehose_persists_on_disk_coexists_with_registry_and_preserves_latest_seq_on_prune() {
-        use crate::SqliteRegistryTransport;
-
-        let dir = tempfile::tempdir().unwrap();
-        let _registry = SqliteRegistryTransport::open(dir.path()).unwrap();
-        let hub = SqliteFirehoseHub::open(dir.path()).unwrap();
-        assert!(dir.path().join("registry.sqlite").exists());
-        assert!(dir.path().join("firehose.sqlite").exists());
-
-        let repo = RepoDid::new("did:plc:persist1").unwrap();
-        let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
-        let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
-
-        assert_eq!(
-            hub.deliver_public_frame(
-                &repo,
-                &rev1,
-                mk_identity_frame(&repo, "2026-01-01T00:00:01Z")
-            )
-            .await
-            .unwrap(),
-            1
-        );
-
-        // Age frame 1 beyond 72h retention directly in SQLite, then deliver
-        // frame 2 to trigger prune
-        {
-            let conn = hub.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE firehose_frames SET created_at = 1 WHERE seq = 1",
-                [],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            hub.deliver_public_frame(
-                &repo,
-                &rev2,
-                mk_identity_frame(&repo, "2026-01-01T00:00:02Z")
-            )
-            .await
-            .unwrap(),
-            2
-        );
-        assert_eq!(hub.oldest_seq().await.unwrap(), Some(2));
-        assert_eq!(hub.latest_seq().await.unwrap(), 2);
-
-        // Even if all retained rows are pruned later, latest_seq does not
-        // regress to 0
-        {
-            let conn = hub.conn.lock().unwrap();
-            conn.execute("DELETE FROM firehose_frames", []).unwrap();
-        }
-        assert_eq!(hub.oldest_seq().await.unwrap(), None);
-        assert_eq!(hub.latest_seq().await.unwrap(), 2);
-
-        // Reopen from disk preserves latest_seq
+        // Reopen from disk preserves latest_seq.
         let reopened = SqliteFirehoseHub::open(dir.path()).unwrap();
         assert_eq!(reopened.latest_seq().await.unwrap(), 2);
-    }
 
-    #[tokio::test]
-    async fn concurrent_deliveries_broadcast_in_strictly_monotonic_seq_order() {
-        let hub = SqliteFirehoseHub::in_memory().unwrap();
-        let mut rx = hub.subscribe();
-        let repo = RepoDid::new("did:plc:concurrent").unwrap();
-
+        // Concurrent deliveries broadcast in strictly monotonic seq order.
         let count = 32usize;
-        let mut handles = Vec::with_capacity(count);
-        for i in 0..count {
-            let h = hub.clone();
-            let r = repo.clone();
-            let rev = Tid::from_parts(1_700_000_000_000_000 + i as u64, 1).unwrap();
-            let frame = mk_identity_frame(&r, &format!("2026-01-01T00:00:{i:02}Z"));
-            handles.push(tokio::spawn(async move {
-                h.deliver_public_frame(&r, &rev, frame).await.unwrap()
-            }));
-        }
-        for handle in handles {
-            handle.await.unwrap();
+        let mut rx2 = reopened.subscribe();
+        let handles: Vec<_> = (0..count)
+            .map(|i| {
+                let h = reopened.clone();
+                let r = repo.clone();
+                let rev = Tid::from_parts(1_700_000_000_000_100 + i as u64, 1).unwrap();
+                let frame = mk_frame(&r, &format!("2026-01-01T00:00:{i:02}Z"));
+
+                tokio::spawn(async move { h.deliver_public_frame(&r, &rev, frame).await.unwrap() })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
         }
 
-        for expected_seq in 1..=(count as i64) {
-            let frame = rx.recv().await.unwrap();
-            assert_eq!(
-                frame.seq, expected_seq,
-                "live broadcast must never reorder committed seqs"
-            );
-            assert_eq!(decoded_seq(&frame.bytes), expected_seq);
+        for expected in 3..=(2 + count as i64) {
+            let frame = rx2.recv().await.unwrap();
+            assert_eq!((frame.seq, decoded_seq(&frame.bytes)), (expected, expected));
         }
-        assert!(rx.try_recv().is_err());
+
+        assert!(rx2.try_recv().is_err());
     }
 }

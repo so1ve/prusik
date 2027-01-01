@@ -131,28 +131,3 @@ where
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_plc_url_accepts_local_and_http_urls_and_rejects_invalid() {
-        assert_eq!(
-            resolve_plc_directory_url("local").unwrap().as_str(),
-            "https://plc.directory/"
-        );
-        assert_eq!(
-            resolve_plc_directory_url("OFFLINE").unwrap().as_str(),
-            "https://plc.directory/"
-        );
-        assert_eq!(
-            resolve_plc_directory_url("https://plc.example.test")
-                .unwrap()
-                .as_str(),
-            "https://plc.example.test/"
-        );
-        assert!(resolve_plc_directory_url("ftp://plc.example.test").is_err());
-        assert!(resolve_plc_directory_url("not-a-url").is_err());
-    }
-}

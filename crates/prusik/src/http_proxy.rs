@@ -64,6 +64,7 @@ fn connection_listed_headers(headers: &HeaderMap) -> HashSet<String> {
             }
         }
     }
+
     set
 }
 
@@ -133,6 +134,7 @@ async fn serve_http_proxy_with_timeout(
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let app = proxy_router(upstream, connect_timeout, shutdown.clone())?;
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -153,6 +155,7 @@ fn build_upstream_url(base: &Url, path_and_query: &str, websocket: bool) -> Resu
         url.set_scheme(ws_scheme)
             .map_err(|()| format!("failed to set WebSocket scheme {ws_scheme}"))?;
     }
+
     Ok(url)
 }
 
@@ -218,6 +221,7 @@ async fn handle_http_proxy(state: Arc<ProxyState>, peer: SocketAddr, req: Reques
 
     let mut outbound_headers = HeaderMap::new();
     copy_non_hop_by_hop_headers(&parts.headers, &mut outbound_headers);
+
     // Strip inbound `Host` so `reqwest` sets `Host` to match the upstream
     // URL's authority and TLS SNI (required for `*.workers.dev` and custom
     // origin domains).
@@ -254,6 +258,7 @@ async fn handle_http_proxy(state: Arc<ProxyState>, peer: SocketAddr, req: Reques
     }
 
     let resp_body = Body::from_stream(upstream_resp.bytes_stream());
+
     resp_builder
         .body(resp_body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -297,6 +302,7 @@ async fn handle_websocket_proxy(
             ws_req.headers_mut().insert(hdr, val.clone());
         }
     }
+
     apply_forwarded_headers(ws_req.headers_mut(), req.headers(), peer);
 
     let connect_res = tokio::select! {
@@ -323,7 +329,9 @@ async fn handle_websocket_proxy(
             if let Some(headers_mut) = builder.headers_mut() {
                 copy_non_hop_by_hop_headers(resp.headers(), headers_mut);
             }
+
             let body = resp.into_body().unwrap_or_default();
+
             return builder
                 .body(Body::from(body))
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
@@ -354,7 +362,38 @@ async fn handle_websocket_proxy(
     };
 
     let shutdown = state.shutdown.clone();
+
     ws_upgrade.on_upgrade(move |client_ws| bridge_websockets(client_ws, upstream_ws, shutdown))
+}
+
+async fn forward_ws_item<M, Out, S, E>(
+    item: Option<Result<M, E>>,
+    is_close: impl FnOnce(&M) -> bool,
+    map: impl FnOnce(M) -> Option<Out>,
+    close_msg: Out,
+    dst: &mut S,
+    shutdown: &CancellationToken,
+) -> bool
+where
+    S: futures::Sink<Out> + Unpin,
+{
+    match item {
+        Some(Ok(msg)) => {
+            let closing = is_close(&msg);
+
+            if let Some(mapped) = map(msg)
+                && !send_ws_bounded(dst, mapped, shutdown).await
+            {
+                return false;
+            }
+
+            !closing
+        }
+        Some(Err(_)) | None => {
+            send_close_bounded(dst, close_msg).await;
+            false
+        }
+    }
 }
 
 async fn bridge_websockets(
@@ -390,41 +429,27 @@ async fn bridge_websockets(
                 break;
             }
             inbound = client_rx.next() => {
-                match inbound {
-                    Some(Ok(msg)) => {
-                        let is_close = matches!(msg, AxumWsMessage::Close(_));
-                        if let Some(mapped) = axum_to_tungstenite(msg)
-                            && !send_ws_bounded(&mut upstream_tx, mapped, &shutdown).await
-                        {
-                            break;
-                        }
-                        if is_close {
-                            break;
-                        }
-                    }
-                    Some(Err(_)) | None => {
-                        send_close_bounded(&mut upstream_tx, TungWsMessage::Close(None)).await;
-                        break;
-                    }
+                if !forward_ws_item(
+                    inbound,
+                    |m| matches!(m, AxumWsMessage::Close(_)),
+                    axum_to_tungstenite,
+                    TungWsMessage::Close(None),
+                    &mut upstream_tx,
+                    &shutdown,
+                ).await {
+                    break;
                 }
             }
             outbound = upstream_rx.next() => {
-                match outbound {
-                    Some(Ok(msg)) => {
-                        let is_close = matches!(msg, TungWsMessage::Close(_));
-                        if let Some(mapped) = tungstenite_to_axum(msg)
-                            && !send_ws_bounded(&mut client_tx, mapped, &shutdown).await
-                        {
-                            break;
-                        }
-                        if is_close {
-                            break;
-                        }
-                    }
-                    Some(Err(_)) | None => {
-                        send_close_bounded(&mut client_tx, AxumWsMessage::Close(None)).await;
-                        break;
-                    }
+                if !forward_ws_item(
+                    outbound,
+                    |m| matches!(m, TungWsMessage::Close(_)),
+                    tungstenite_to_axum,
+                    AxumWsMessage::Close(None),
+                    &mut client_tx,
+                    &shutdown,
+                ).await {
+                    break;
                 }
             }
         }
@@ -472,9 +497,7 @@ mod tests {
     use crate::http::server::{serve, test_knot};
 
     fn hpack_literal(out: &mut Vec<u8>, name: &str, value: &str) {
-        assert!(name.len() < 127 && value.len() < 127);
-        out.push(0x00);
-        out.push(name.len() as u8);
+        out.extend_from_slice(&[0x00, name.len() as u8]);
         out.extend_from_slice(name.as_bytes());
         out.push(value.len() as u8);
         out.extend_from_slice(value.as_bytes());
@@ -483,13 +506,16 @@ mod tests {
     fn h2_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
         let len = payload.len() as u32;
         let mut frame = Vec::with_capacity(9 + payload.len());
-        frame.push(((len >> 16) & 0xff) as u8);
-        frame.push(((len >> 8) & 0xff) as u8);
-        frame.push((len & 0xff) as u8);
-        frame.push(frame_type);
-        frame.push(flags);
+        frame.extend_from_slice(&[
+            (len >> 16) as u8,
+            (len >> 8) as u8,
+            len as u8,
+            frame_type,
+            flags,
+        ]);
         frame.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
         frame.extend_from_slice(payload);
+
         frame
     }
 
@@ -497,57 +523,88 @@ mod tests {
         let mut hdr = [0u8; 9];
         stream.read_exact(&mut hdr).await.unwrap();
         let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-        let frame_type = hdr[3];
-        let flags = hdr[4];
         let stream_id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).await.unwrap();
-        (frame_type, flags, stream_id, payload)
+
+        (hdr[3], hdr[4], stream_id, payload)
+    }
+
+    fn frame_seq(bytes: &[u8]) -> i64 {
+        let Ipld::Map(m) = decode_frame(bytes).unwrap().body else {
+            panic!("expected CBOR map");
+        };
+        let Some(Ipld::Integer(seq)) = m.get("seq") else {
+            panic!("expected seq");
+        };
+
+        i64::try_from(*seq).unwrap()
+    }
+
+    async fn spawn_proxy(
+        upstream: Url,
+        timeout: Option<Duration>,
+    ) -> (
+        SocketAddr,
+        CancellationToken,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+
+        let task = tokio::spawn(async move {
+            match timeout {
+                Some(t) => {
+                    serve_http_proxy_with_timeout(listener, upstream, t, task_shutdown).await
+                }
+                None => serve_http_proxy(listener, upstream, task_shutdown).await,
+            }
+        });
+
+        (addr, shutdown, task)
     }
 
     #[tokio::test]
     async fn http_and_websocket_reverse_proxy_forwards_knot_and_firehose() {
         let knot = test_knot();
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_shutdown = CancellationToken::new();
-        let upstream_task = tokio::spawn(serve(
-            upstream_listener,
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_shutdown = CancellationToken::new();
+        let up_task = tokio::spawn(serve(
+            up_listener,
             Arc::clone(&knot),
-            upstream_shutdown.clone().cancelled_owned(),
+            up_shutdown.clone().cancelled_owned(),
         ));
 
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
-        let proxy_shutdown = CancellationToken::new();
-        let upstream_url = Url::parse(&format!("http://{upstream_addr}")).unwrap();
-        let proxy_task = tokio::spawn(serve_http_proxy(
-            proxy_listener,
-            upstream_url,
-            proxy_shutdown.clone(),
-        ));
+        let (proxy_addr, proxy_shutdown, proxy_task) =
+            spawn_proxy(Url::parse(&format!("http://{up_addr}")).unwrap(), None).await;
 
-        // Seed a Firehose frame on the upstream knot so cursor=0 replays it
-        // through the WebSocket proxy.
         let repo_did = RepoDid::new("did:plc:proxywsrepo1234567890").unwrap();
-        let rev1 = Tid::from_parts(1_700_000_000_000_001, 1).unwrap();
-        let rev2 = Tid::from_parts(1_700_000_000_000_002, 1).unwrap();
-        let f1 = identity_frame(0, repo_did.as_str(), "2026-01-01T00:00:01Z").unwrap();
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo_did, &rev1, Bytes::from(f1))
-                .await
-                .unwrap(),
-            1
-        );
+        for (i, ts) in [(1u64, "2026-01-01T00:00:01Z")] {
+            let f = identity_frame(0, repo_did.as_str(), ts).unwrap();
+            assert_eq!(
+                knot.service
+                    .firehose
+                    .deliver_public_frame(
+                        &repo_did,
+                        &Tid::from_parts(1_700_000_000_000_000 + i, 1).unwrap(),
+                        Bytes::from(f)
+                    )
+                    .await
+                    .unwrap(),
+                i as i64
+            );
+        }
 
-        // 1. HTTP/1.1 and cleartext HTTP/2 (h2c) proxying.
+        // 1. HTTP/1.1 & h2c proxying + pre-upgrade WS 400 propagation.
         let http1 = reqwest::Client::builder().http1_only().build().unwrap();
         let h2c = reqwest::Client::builder()
             .http2_prior_knowledge()
             .build()
             .unwrap();
+
         for (client, expected_ver) in [(&http1, Version::HTTP_11), (&h2c, Version::HTTP_2)] {
             let resp = client
                 .get(format!(
@@ -557,14 +614,16 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            assert_eq!(resp.version(), expected_ver);
-            let desc: Value = resp.json().await.unwrap();
-            assert_eq!(desc["did"], "did:web:knot.example.test");
+            assert_eq!(
+                (resp.status(), resp.version()),
+                (StatusCode::OK, expected_ver)
+            );
+            assert_eq!(
+                resp.json::<Value>().await.unwrap()["did"],
+                "did:web:knot.example.test"
+            );
         }
 
-        // 2. Pre-upgrade HTTP error on `subscribeRepos?cursor=-5` propagates
-        //    verbatim without upgrading.
         let bad_cursor = http1
             .get(format!(
                 "http://{proxy_addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=-5"
@@ -573,51 +632,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
-        let err_json: Value = bad_cursor.json().await.unwrap();
-        assert_eq!(err_json["error"], "InvalidRequest");
+        assert_eq!(
+            bad_cursor.json::<Value>().await.unwrap()["error"],
+            "InvalidRequest"
+        );
 
-        // 3. WebSocket upgrade through reverse proxy replays seq=1, forwards
-        //    live seq=2, and passes text `ping` -> `pong`.
-        let ws_url = format!("ws://{proxy_addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0");
-        let (mut ws, resp) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        // 2. WebSocket proxy replays seq=1, forwards live seq=2, and passes
+        //    text ping->pong.
+        let (mut ws, resp) = tokio_tungstenite::connect_async(format!(
+            "ws://{proxy_addr}/xrpc/com.atproto.sync.subscribeRepos?cursor=0"
+        ))
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-        let Some(Ok(TungWsMessage::Binary(replay_bytes))) = ws.next().await else {
-            panic!("expected binary replay frame through WebSocket reverse proxy");
+        let Some(Ok(TungWsMessage::Binary(b1))) = ws.next().await else {
+            panic!("expected replay frame");
         };
-        let decoded1 = decode_frame(&replay_bytes).unwrap();
-        let Ipld::Map(map1) = decoded1.body else {
-            panic!("expected CBOR map");
-        };
-        assert_eq!(map1.get("seq"), Some(&Ipld::Integer(1)));
+        assert_eq!(frame_seq(&b1), 1);
 
         let f2 = identity_frame(0, repo_did.as_str(), "2026-01-01T00:00:02Z").unwrap();
-        assert_eq!(
-            knot.service
-                .firehose
-                .deliver_public_frame(&repo_did, &rev2, Bytes::from(f2))
-                .await
-                .unwrap(),
-            2
-        );
-        let Some(Ok(TungWsMessage::Binary(live_bytes))) = ws.next().await else {
-            panic!("expected live binary frame through WebSocket reverse proxy");
+        knot.service
+            .firehose
+            .deliver_public_frame(
+                &repo_did,
+                &Tid::from_parts(1_700_000_000_000_002, 1).unwrap(),
+                Bytes::from(f2),
+            )
+            .await
+            .unwrap();
+
+        let Some(Ok(TungWsMessage::Binary(b2))) = ws.next().await else {
+            panic!("expected live frame");
         };
-        let decoded2 = decode_frame(&live_bytes).unwrap();
-        let Ipld::Map(map2) = decoded2.body else {
-            panic!("expected CBOR map");
-        };
-        assert_eq!(map2.get("seq"), Some(&Ipld::Integer(2)));
+        assert_eq!(frame_seq(&b2), 2);
 
         ws.send(TungWsMessage::Text("ping".into())).await.unwrap();
-        let Some(Ok(TungWsMessage::Text(pong))) = ws.next().await else {
-            panic!("expected text pong through WebSocket reverse proxy");
-        };
-        assert_eq!(pong.as_str(), "pong");
+        assert!(
+            matches!(ws.next().await, Some(Ok(TungWsMessage::Text(p))) if p.as_str() == "pong")
+        );
 
-        // 4. RFC 8441 HTTP/2 Extended CONNECT WebSocket upgrade is accepted
-        //    directly via Axum's `WebSocketUpgrade` extractor and receives
-        //    HTTP/2 200 + binary replay frame over stream 1.
+        // 3. RFC 8441 HTTP/2 Extended CONNECT WebSocket upgrade -> 200 + binary
+        //    frame on stream 1.
         let mut h2_stream = TcpStream::connect(proxy_addr).await.unwrap();
         h2_stream
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -627,152 +683,132 @@ mod tests {
             .write_all(&h2_frame(0x04, 0x00, 0, &[]))
             .await
             .unwrap();
-        // Read server SETTINGS and acknowledge.
+
         let (ft, flags, ..) = read_h2_frame(&mut h2_stream).await;
-        assert_eq!(ft, 0x04);
-        assert_eq!(flags & 0x01, 0);
+        assert_eq!((ft, flags & 0x01), (0x04, 0));
+
         h2_stream
             .write_all(&h2_frame(0x04, 0x01, 0, &[]))
             .await
             .unwrap();
 
         let mut hpack = Vec::new();
-        hpack_literal(&mut hpack, ":method", "CONNECT");
-        hpack_literal(&mut hpack, ":protocol", "websocket");
-        hpack_literal(&mut hpack, ":scheme", "http");
-        hpack_literal(&mut hpack, ":authority", &proxy_addr.to_string());
-        hpack_literal(
-            &mut hpack,
-            ":path",
-            "/xrpc/com.atproto.sync.subscribeRepos?cursor=0",
-        );
-        hpack_literal(&mut hpack, "sec-websocket-version", "13");
+        let auth = proxy_addr.to_string();
+
+        for (k, v) in [
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "http"),
+            (":authority", auth.as_str()),
+            (":path", "/xrpc/com.atproto.sync.subscribeRepos?cursor=0"),
+            ("sec-websocket-version", "13"),
+        ] {
+            hpack_literal(&mut hpack, k, v);
+        }
+
         h2_stream
             .write_all(&h2_frame(0x01, 0x04, 1, &hpack))
             .await
             .unwrap();
 
-        // Wait for HEADERS on stream 1 (status 200) followed by a DATA frame
-        // carrying the WebSocket binary replay frame.
-        let mut got_headers_200 = false;
-        let mut got_ws_data = false;
+        let (mut got_200, mut got_ws) = (false, false);
         for _ in 0..10 {
-            let (frame_type, _, stream_id, payload) =
+            let (ft, _, sid, payload) =
                 tokio::time::timeout(Duration::from_secs(2), read_h2_frame(&mut h2_stream))
                     .await
-                    .expect("timed out reading HTTP/2 Extended CONNECT response");
-            if stream_id == 1 && frame_type == 0x01 {
-                // Static table index 8 (`:status: 200`) encodes as 0x88.
-                assert!(
-                    payload.contains(&0x88),
-                    "expected HTTP/2 :status 200 in HEADERS payload, got {payload:x?}"
-                );
-                got_headers_200 = true;
-            } else if stream_id == 1 && frame_type == 0x00 && !payload.is_empty() {
-                // RFC 6455 binary frame header starts with FIN|opcode=0x82.
+                    .expect("h2 response timeout");
+            if sid == 1 && ft == 0x01 {
+                assert!(payload.contains(&0x88));
+                got_200 = true;
+            } else if sid == 1 && ft == 0x00 && !payload.is_empty() {
                 assert_eq!(payload[0], 0x82);
-                got_ws_data = true;
+                got_ws = true;
                 break;
             }
         }
-        assert!(got_headers_200 && got_ws_data);
+
+        assert!(got_200 && got_ws);
         drop(h2_stream);
 
-        // 5. Graceful shutdown closes active WebSocket cleanly and stops proxy.
+        // 4. Graceful shutdown closes active WS and exits proxy.
         proxy_shutdown.cancel();
-        let close = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .expect("WebSocket did not receive close frame on proxy shutdown");
-        assert!(matches!(close, Some(Ok(TungWsMessage::Close(_))) | None));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("close timeout"),
+            Some(Ok(TungWsMessage::Close(_))) | None
+        ));
         drop(ws);
 
         tokio::time::timeout(Duration::from_secs(2), proxy_task)
             .await
-            .expect("HTTP reverse proxy did not exit cleanly on shutdown")
+            .unwrap()
             .unwrap()
             .unwrap();
-
-        upstream_shutdown.cancel();
-        upstream_task.await.unwrap().unwrap();
+        up_shutdown.cancel();
+        up_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn ws_proxy_connect_timeout_and_shutdown_abort_do_not_hang() {
-        // Hanging upstream TCP listener that accepts sockets and never sends
-        // an HTTP upgrade response.
         let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let blackhole_addr = blackhole.local_addr().unwrap();
+        let blackhole_url =
+            Url::parse(&format!("http://{}", blackhole.local_addr().unwrap())).unwrap();
         let blackhole_task = tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Ok((stream, _)) = blackhole.accept().await {
-                held.push(stream);
+            while let Ok((s, _)) = blackhole.accept().await {
+                held.push(s);
             }
         });
 
-        // 1. Short connect timeout returns 504 Gateway Timeout promptly.
-        let timeout_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let timeout_addr = timeout_listener.local_addr().unwrap();
-        let timeout_shutdown = CancellationToken::new();
-        let timeout_proxy = tokio::spawn(serve_http_proxy_with_timeout(
-            timeout_listener,
-            Url::parse(&format!("http://{blackhole_addr}")).unwrap(),
-            Duration::from_millis(100),
-            timeout_shutdown.clone(),
-        ));
+        let (t_addr, t_shutdown, t_proxy) =
+            spawn_proxy(blackhole_url.clone(), Some(Duration::from_millis(100))).await;
 
         let err = tokio::time::timeout(
             Duration::from_secs(2),
             tokio_tungstenite::connect_async(format!(
-                "ws://{timeout_addr}/xrpc/com.atproto.sync.subscribeRepos"
+                "ws://{t_addr}/xrpc/com.atproto.sync.subscribeRepos"
             )),
         )
         .await
-        .expect("WS proxy connect timeout did not trigger")
+        .expect("connect timeout")
         .unwrap_err();
-        match err {
-            TungError::Http(resp) => assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT),
-            other => panic!("expected 504 Gateway Timeout, got {other:?}"),
-        }
+        assert!(matches!(err, TungError::Http(r) if r.status() == StatusCode::GATEWAY_TIMEOUT));
 
-        timeout_shutdown.cancel();
-        timeout_proxy.await.unwrap().unwrap();
+        t_shutdown.cancel();
+        t_proxy.await.unwrap().unwrap();
 
-        // 2. Shutdown cancellation aborts an in-flight upstream WS connect even
-        //    when the connect timeout is long (10s).
-        let abort_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let abort_addr = abort_listener.local_addr().unwrap();
-        let abort_shutdown = CancellationToken::new();
-        let abort_proxy = tokio::spawn(serve_http_proxy(
-            abort_listener,
-            Url::parse(&format!("http://{blackhole_addr}")).unwrap(),
-            abort_shutdown.clone(),
-        ));
-
+        let (a_addr, a_shutdown, a_proxy) = spawn_proxy(blackhole_url, None).await;
         let client_task = tokio::spawn(async move {
             tokio_tungstenite::connect_async(format!(
-                "ws://{abort_addr}/xrpc/com.atproto.sync.subscribeRepos"
+                "ws://{a_addr}/xrpc/com.atproto.sync.subscribeRepos"
             ))
             .await
         });
+
         tokio::time::sleep(Duration::from_millis(50)).await;
-        abort_shutdown.cancel();
+        a_shutdown.cancel();
 
         let client_err = tokio::time::timeout(Duration::from_secs(2), client_task)
             .await
-            .expect("client hung waiting on WS connect during proxy shutdown")
+            .expect("client hung")
             .unwrap()
             .unwrap_err();
-        match client_err {
-            TungError::Http(resp) => assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE),
-            TungError::Io(_) | TungError::ConnectionClosed | TungError::AlreadyClosed => {}
-            other => panic!("unexpected error on shutdown abort: {other:?}"),
-        }
-        tokio::time::timeout(Duration::from_secs(2), abort_proxy)
+        assert!(
+            matches!(
+                client_err,
+                TungError::Http(ref r) if r.status() == StatusCode::SERVICE_UNAVAILABLE
+            ) || matches!(
+                client_err,
+                TungError::Io(_) | TungError::ConnectionClosed | TungError::AlreadyClosed
+            )
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), a_proxy)
             .await
-            .expect("proxy hung on shutdown during in-flight WS connect")
+            .unwrap()
             .unwrap()
             .unwrap();
-
         blackhole_task.abort();
     }
 }

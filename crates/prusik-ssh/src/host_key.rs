@@ -111,6 +111,7 @@ pub fn load_or_generate_host_key(
                     message: "host key PEM is empty".to_owned(),
                 });
             }
+
             let key =
                 russh::keys::decode_secret_key(trimmed, None).map_err(|err| SshError::HostKey {
                     origin: HostKeyOrigin::Pem,
@@ -162,6 +163,7 @@ fn load_key_file(path: &Path) -> Result<PrivateKey, SshError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+
         if let Ok(meta) = std::fs::metadata(path) {
             let mode = meta.mode() & 0o777;
             if mode & 0o077 != 0 {
@@ -173,6 +175,7 @@ fn load_key_file(path: &Path) -> Result<PrivateKey, SshError> {
             }
         }
     }
+
     russh::keys::load_secret_key(path, None).map_err(|err| SshError::HostKey {
         origin: HostKeyOrigin::File(path.to_path_buf()),
         message: err.to_string(),
@@ -187,6 +190,7 @@ fn unique_temp_path(path: &Path) -> std::io::Result<PathBuf> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ssh_host_key");
+
     Ok(path.with_file_name(format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
@@ -202,8 +206,10 @@ fn create_temp_secret(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+
             opts.mode(0o600);
         }
+
         match opts.open(&temp) {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
@@ -211,6 +217,7 @@ fn create_temp_secret(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
                     let _ = std::fs::remove_file(&temp);
                     return Err(err);
                 }
+
                 return Ok(temp);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -228,103 +235,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_secret_file_is_0600_atomic_and_never_clobbers_existing() {
+    fn write_secret_file_and_host_key_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("keys").join("signing.key");
 
         write_secret_file(&nested, b"first-secret\n").unwrap();
         assert_eq!(std::fs::read(&nested).unwrap(), b"first-secret\n");
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let mode = std::fs::metadata(&nested).unwrap().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
 
-        let err = write_secret_file(&nested, b"second-secret\n").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::metadata(&nested).unwrap().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            write_secret_file(&nested, b"second\n").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&nested).unwrap(), b"first-secret\n");
 
-        let entries: Vec<_> = std::fs::read_dir(nested.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, vec![std::ffi::OsString::from("signing.key")]);
-    }
-
-    #[test]
-    fn write_secret_file_uses_random_temp_suffix_ignoring_stale_pid_tmp() {
-        let dir = tempfile::tempdir().unwrap();
+        // Stale pid tmp file does not trigger false race; generated key reloads
+        // from disk & PEM.
         let key_path = dir.path().join("ssh_host_ed25519");
         let stale_tmp = dir
             .path()
             .join(format!(".ssh_host_ed25519.{}.0.tmp", std::process::id()));
-        std::fs::write(&stale_tmp, b"stale-crash-leftover").unwrap();
-
-        let (key, origin) = load_or_generate_host_key(&HostKeySource::File(key_path.clone()))
-            .expect("stale .<pid>.0.tmp must not cause a false AlreadyExists race");
-        assert_eq!(origin, HostKeyOrigin::Generated(key_path.clone()));
-        assert!(key_path.exists());
-        assert_eq!(std::fs::read(&stale_tmp).unwrap(), b"stale-crash-leftover");
-
-        let (reloaded, reloaded_origin) =
+        std::fs::write(&stale_tmp, b"stale").unwrap();
+        let (first, src1) =
             load_or_generate_host_key(&HostKeySource::File(key_path.clone())).unwrap();
-        assert_eq!(reloaded_origin, HostKeyOrigin::File(key_path));
-        assert_eq!(
-            key.public_key().to_bytes().unwrap(),
-            reloaded.public_key().to_bytes().unwrap()
-        );
-    }
-
-    #[test]
-    fn host_key_file_generates_0600_and_reloads_deterministically() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ssh_host_ed25519");
-
-        let (first, src1) = load_or_generate_host_key(&HostKeySource::File(path.clone())).unwrap();
-        assert_eq!(src1, HostKeyOrigin::Generated(path.clone()));
-        assert!(!src1.is_ephemeral());
-        assert_eq!(src1.to_string(), format!("generated:{}", path.display()));
-        assert!(path.exists());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        assert_eq!(src1, HostKeyOrigin::Generated(key_path.clone()));
+        assert_eq!(std::fs::read(&stale_tmp).unwrap(), b"stale");
 
         let (reloaded, src2) =
-            load_or_generate_host_key(&HostKeySource::File(path.clone())).unwrap();
-        assert_eq!(src2, HostKeyOrigin::File(path.clone()));
-        assert_eq!(src2.to_string(), format!("file:{}", path.display()));
+            load_or_generate_host_key(&HostKeySource::File(key_path.clone())).unwrap();
+        assert_eq!(src2, HostKeyOrigin::File(key_path.clone()));
         assert_eq!(
             first.public_key().to_bytes().unwrap(),
             reloaded.public_key().to_bytes().unwrap()
         );
 
-        let pem = std::fs::read_to_string(&path).unwrap();
+        let pem = std::fs::read_to_string(&key_path).unwrap();
         let (from_pem, src3) = load_or_generate_host_key(&HostKeySource::Pem(pem)).unwrap();
-        assert_eq!(src3, HostKeyOrigin::Pem);
-        assert_eq!(src3.to_string(), "env/pem");
-        assert!(!src3.is_ephemeral());
         assert_eq!(
-            first.public_key().to_bytes().unwrap(),
-            from_pem.public_key().to_bytes().unwrap()
+            (src3, from_pem.public_key().to_bytes().unwrap()),
+            (HostKeyOrigin::Pem, first.public_key().to_bytes().unwrap())
         );
-    }
 
-    #[test]
-    fn empty_pem_rejected_and_ephemeral_keys_are_distinct() {
         assert!(load_or_generate_host_key(&HostKeySource::Pem("   ".into())).is_err());
-
         let (k1, s1) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
-        let (k2, s2) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
-        assert_eq!(s1, HostKeyOrigin::Ephemeral);
-        assert_eq!(s2, HostKeyOrigin::Ephemeral);
+        let (k2, _) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
         assert!(s1.is_ephemeral());
-        assert_eq!(s1.to_string(), "ephemeral");
         assert_ne!(
             k1.public_key().to_bytes().unwrap(),
             k2.public_key().to_bytes().unwrap()

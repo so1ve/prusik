@@ -100,6 +100,7 @@ impl PrusikSshSession {
         if let Some(prev) = self.channel_cancels.insert(channel, cancel.clone()) {
             prev.cancel();
         }
+
         cancel
     }
 
@@ -151,6 +152,7 @@ impl PrusikSshSession {
                         ClaimResolution::Unresolved
                     }
                 };
+
                 CachedClaim { claim, outcome }
             }
         };
@@ -228,6 +230,7 @@ impl Handler for PrusikSshSession {
     ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+
         Ok(())
     }
 
@@ -273,6 +276,7 @@ impl Handler for PrusikSshSession {
         if let Some(cancel) = self.channel_cancels.remove(&channel) {
             cancel.cancel();
         }
+
         Ok(())
     }
 
@@ -303,9 +307,11 @@ impl Handler for PrusikSshSession {
             session.channel_failure(channel)?;
             return Ok(());
         };
+
         session.channel_success(channel)?;
         let cancel = self.register_channel_cancel(channel);
         let backend = Arc::clone(&self.backend);
+
         self.tracker.spawn(async move {
             tokio::select! {
                 biased;
@@ -313,6 +319,7 @@ impl Handler for PrusikSshSession {
                 () = run_greeting(backend, credential, handle) => {}
             }
         });
+
         Ok(())
     }
 
@@ -328,12 +335,14 @@ impl Handler for PrusikSshSession {
             session.channel_failure(channel)?;
             return Ok(());
         };
+
         session.channel_success(channel)?;
         let cancel = self.register_channel_cancel(channel);
         let protocol_v2 = self.protocol_v2_channels.remove(&channel);
         let backend = Arc::clone(&self.backend);
         let pack_limits = self.pack_limits;
         let command = data.to_vec();
+
         self.tracker.spawn(async move {
             tokio::select! {
                 biased;
@@ -348,6 +357,7 @@ impl Handler for PrusikSshSession {
                 ) => {}
             }
         });
+
         Ok(())
     }
 }
@@ -358,9 +368,7 @@ mod tests {
 
     use bytes::Bytes;
     use http::{HeaderMap, StatusCode};
-    use prusik_atproto::{ResolvedIdentity, SshPublicKey};
     use prusik_git::advertise_upload_pack_v2;
-    use prusik_ports::portable_async_trait;
     use prusik_protocol::ssh::SshRepoAccessResponse;
     use prusik_types::{ObjectFormat, Visibility};
     use russh::ChannelMsg;
@@ -369,10 +377,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::backend::{
-        BackendHttpBody, BackendHttpRequest, BackendHttpResponse, ExternalHttpRequest, SshBackend,
-        SshBackendError,
-    };
+    use crate::backend::test_support::StubSshBackend;
+    use crate::backend::{BackendHttpBody, BackendHttpResponse, SshBackend};
     use crate::{HostKeySource, SshServerConfig, load_or_generate_host_key, serve};
 
     struct TestClientHandler;
@@ -388,71 +394,6 @@ mod tests {
         }
     }
 
-    struct StubServerBackend;
-
-    #[portable_async_trait]
-    impl SshBackendOps for StubServerBackend {
-        fn knot_hostname(&self) -> &'static str {
-            "stub.test"
-        }
-
-        async fn resolve_identity_and_keys(
-            &self,
-            _claim: &OwnerClaim,
-        ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
-            unreachable!()
-        }
-
-        async fn resolve_identity_by_did(
-            &self,
-            _did: &AccountDid,
-        ) -> Result<ResolvedIdentity, SshBackendError> {
-            unreachable!()
-        }
-
-        async fn repo_access(
-            &self,
-            _seg1: &str,
-            _seg2: Option<&str>,
-        ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
-            Ok(Some(SshRepoAccessResponse {
-                repo_did: prusik_types::RepoDid::new("did:plc:pubrepo1234567890").unwrap(),
-                owner: AccountDid::new("did:plc:owner123456789012").unwrap(),
-                visibility: Visibility::Public,
-                collaborators: Vec::new(),
-            }))
-        }
-
-        async fn git_http_request(
-            &self,
-            _actor: Option<&AccountDid>,
-            req: BackendHttpRequest,
-        ) -> Result<BackendHttpResponse, SshBackendError> {
-            assert!(
-                req.headers
-                    .get("git-protocol")
-                    .and_then(|v| v.to_str().ok())
-                    == Some("version=2"),
-                "expected GIT_PROTOCOL=version=2 header"
-            );
-            Ok(BackendHttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: BackendHttpBody::Bytes(Bytes::from(advertise_upload_pack_v2(
-                    ObjectFormat::Sha1,
-                    None,
-                ))),
-            })
-        }
-
-        async fn external_http_request(
-            &self,
-            _req: ExternalHttpRequest,
-        ) -> Result<BackendHttpResponse, SshBackendError> {
-            unreachable!()
-        }
-    }
-
     async fn spawn_test_server(
         drain_grace: Duration,
     ) -> (
@@ -463,82 +404,120 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (host_key, _) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
+
         let mut cfg = SshServerConfig::new(host_key);
         cfg.auth_rejection_time = Duration::ZERO;
         cfg.drain_grace = drain_grace;
+
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
-        let backend = SshBackend::from_ops(Arc::new(StubServerBackend));
+        let backend = SshBackend::from_ops(Arc::new(StubSshBackend {
+            repo_access: Some(SshRepoAccessResponse {
+                repo_did: prusik_types::RepoDid::new("did:plc:pubrepo1234567890").unwrap(),
+                owner: AccountDid::new("did:plc:owner123456789012").unwrap(),
+                visibility: Visibility::Public,
+                collaborators: Vec::new(),
+            }),
+            on_git_http: Box::new(|_, req| {
+                Box::pin(async move {
+                    assert_eq!(
+                        req.headers
+                            .get("git-protocol")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("version=2")
+                    );
+
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(Bytes::from(advertise_upload_pack_v2(
+                            ObjectFormat::Sha1,
+                            None,
+                        ))),
+                    })
+                })
+            }),
+        }));
+
         let handle =
             tokio::spawn(async move { serve(listener, backend, cfg, task_shutdown).await });
+
         (addr, shutdown, handle)
     }
 
-    #[tokio::test]
-    async fn env_request_and_subsystem_request_honor_want_reply() {
-        let (addr, shutdown, server_task) = spawn_test_server(Duration::from_secs(5)).await;
+    async fn connect_git(
+        addr: SocketAddr,
+        window_size: Option<u32>,
+    ) -> client::Handle<TestClientHandler> {
         let (client_key, _) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
+        let mut cfg = client::Config::default();
+        if let Some(ws) = window_size {
+            cfg.window_size = ws;
+        }
 
-        let mut session =
-            client::connect(Arc::new(client::Config::default()), addr, TestClientHandler)
-                .await
-                .unwrap();
+        let mut session = client::connect(Arc::new(cfg), addr, TestClientHandler)
+            .await
+            .unwrap();
         assert_eq!(
             session
                 .authenticate_publickey(
                     "git",
-                    PrivateKeyWithHashAlg::new(Arc::new(client_key), None),
+                    PrivateKeyWithHashAlg::new(Arc::new(client_key), None)
                 )
                 .await
                 .unwrap(),
             AuthResult::Success
         );
 
+        session
+    }
+
+    #[tokio::test]
+    async fn env_request_and_subsystem_request_honor_want_reply() {
+        let (addr, shutdown, server_task) = spawn_test_server(Duration::from_secs(5)).await;
+        let session = connect_git(addr, None).await;
         let mut ch = session.channel_open_session().await.unwrap();
 
-        // Accepted GIT_PROTOCOL env var replies ChannelMsg::Success.
         ch.set_env(true, "GIT_PROTOCOL", "version=2").await.unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), ch.wait())
                 .await
-                .expect("env_request(GIT_PROTOCOL) must reply"),
+                .unwrap(),
             Some(ChannelMsg::Success)
         ));
 
-        // Rejected env var replies ChannelMsg::Failure.
         ch.set_env(true, "LANG", "C").await.unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), ch.wait())
                 .await
-                .expect("env_request(LANG) must reply"),
+                .unwrap(),
             Some(ChannelMsg::Failure)
         ));
 
-        // Unsupported subsystem replies ChannelMsg::Failure instead of hanging.
         ch.request_subsystem(true, "sftp").await.unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), ch.wait())
                 .await
-                .expect("subsystem_request must reply"),
+                .unwrap(),
             Some(ChannelMsg::Failure)
         ));
 
-        // Channel stays in sync for a subsequent v2 git-upload-pack exec.
         ch.exec(true, "git-upload-pack 'did:plc:pubrepo1234567890'")
             .await
             .unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), ch.wait())
                 .await
-                .expect("exec_request must reply"),
+                .unwrap(),
             Some(ChannelMsg::Success)
         ));
-        // Send bare 0000 to terminate v2 cleanly.
+
         ch.data(&b"0000"[..]).await.unwrap();
         let mut stdout = Vec::new();
+
         while let Some(msg) = tokio::time::timeout(Duration::from_secs(2), ch.wait())
             .await
-            .expect("channel read timed out")
+            .unwrap()
         {
             match msg {
                 ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
@@ -547,62 +526,32 @@ mod tests {
                 _ => {}
             }
         }
+
         assert!(stdout.starts_with(b"000eversion 2\n"));
 
         drop(session);
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await
-            .expect("server must exit promptly")
+            .unwrap()
             .unwrap()
             .unwrap();
     }
 
     #[tokio::test]
     async fn zero_window_disconnect_and_shutdown_do_not_leak_or_stall() {
-        // Use a long 30s drain_grace to prove cancellation closes active
-        // sessions and 0-window channels immediately rather than waiting 30s.
         let (addr, shutdown, server_task) = spawn_test_server(Duration::from_secs(30)).await;
-        let (key1, _) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
-        let (key2, _) = load_or_generate_host_key(&HostKeySource::Ephemeral).unwrap();
-
-        // Client 1 opens a shell channel with `window_size = 0`, causing
-        // `run_greeting` to park on channel window wait, then disconnects.
-        let mut zero_win_cfg = client::Config::default();
-        zero_win_cfg.window_size = 0;
-        let zero_win_cfg = Arc::new(zero_win_cfg);
-        let mut c1 = client::connect(zero_win_cfg, addr, TestClientHandler)
-            .await
-            .unwrap();
-        assert_eq!(
-            c1.authenticate_publickey("git", PrivateKeyWithHashAlg::new(Arc::new(key1), None))
-                .await
-                .unwrap(),
-            AuthResult::Success
-        );
+        let c1 = connect_git(addr, Some(0)).await;
         let ch1 = c1.channel_open_session().await.unwrap();
         ch1.request_shell(true).await.unwrap();
-        // Give the server a moment to spawn `run_greeting` and block on the 0
-        // window.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(ch1);
-        drop(c1);
+        drop((ch1, c1));
 
-        // Client 2 stays connected and completely idle while shutdown fires.
-        let mut c2 = client::connect(Arc::new(client::Config::default()), addr, TestClientHandler)
-            .await
-            .unwrap();
-        assert_eq!(
-            c2.authenticate_publickey("git", PrivateKeyWithHashAlg::new(Arc::new(key2), None))
-                .await
-                .unwrap(),
-            AuthResult::Success
-        );
-
+        let c2 = connect_git(addr, None).await;
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await
-            .expect("serve() must not stall 30s on 0-window or idle sessions")
+            .expect("serve() must not stall on 0-window or idle sessions")
             .unwrap()
             .unwrap();
         drop(c2);

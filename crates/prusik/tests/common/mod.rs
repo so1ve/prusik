@@ -1,11 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
-use prusik::{NativeKnot, ObjectStoreAdapter, serve};
+use prusik::{HttpLimits, NativeKnot, ObjectStoreAdapter, ReqwestHttpClient, serve};
 use prusik_atproto::{K256Signer, ServiceJwtClaims, mint_service_jwt};
 use prusik_core::KnotConfig;
-use prusik_ports::HttpClient;
+use prusik_ports::{HttpClient, HttpRequest, HttpResponse, PortError, portable_async_trait};
+use prusik_testutil::MockHttpClient;
 use prusik_types::AccountDid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -23,6 +25,7 @@ pub fn now_secs() -> i64 {
 
 pub fn sign_jwt(signer: &K256Signer, issuer: &str, audience: &str, lxm: &str, jti: &str) -> String {
     let now = now_secs();
+
     mint_service_jwt(
         signer,
         ServiceJwtClaims {
@@ -39,11 +42,45 @@ pub fn sign_jwt(signer: &K256Signer, issuer: &str, audience: &str, lxm: &str, jt
     .to_owned()
 }
 
+/// Routes loopback requests to real [`ReqwestHttpClient`] and all other URLs
+/// (DID docs, PDS, DoH) to [`MockHttpClient`].
+pub struct HybridHttpClient {
+    pub mock: MockHttpClient,
+    real: ReqwestHttpClient,
+}
+
+impl HybridHttpClient {
+    pub fn new() -> Self {
+        let real = ReqwestHttpClient::new(HttpLimits {
+            block_private_addresses: false,
+            ..HttpLimits::default()
+        })
+        .unwrap();
+
+        Self {
+            mock: MockHttpClient::new(),
+            real,
+        }
+    }
+}
+
+#[portable_async_trait]
+impl HttpClient for HybridHttpClient {
+    async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, PortError> {
+        if matches!(req.url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) {
+            self.real.execute(req).await
+        } else {
+            self.mock.execute(req).await
+        }
+    }
+}
+
 pub struct LiveKnot {
     pub base_url: Url,
     pub knot_did: String,
     pub knot: Arc<NativeKnot>,
     pub http: reqwest::Client,
+    jti_seq: AtomicU64,
     _dir: TempDir,
     shutdown: CancellationToken,
 }
@@ -77,6 +114,7 @@ impl LiveKnot {
         if let Some(limit) = max_body_bytes {
             knot = knot.with_max_body_bytes(limit);
         }
+
         let knot = Arc::new(knot);
         let knot_did = knot.service.knot_id.as_str().to_owned();
 
@@ -97,9 +135,34 @@ impl LiveKnot {
             knot_did,
             knot,
             http: reqwest::Client::new(),
+            jti_seq: AtomicU64::new(1),
             _dir: dir,
             shutdown,
         }
+    }
+
+    pub fn jwt(&self, signer: &K256Signer, issuer: &str, aud: &str, lxm: &str) -> String {
+        let seq = self.jti_seq.fetch_add(1, Ordering::Relaxed);
+        sign_jwt(signer, issuer, aud, lxm, &format!("jti-{seq}"))
+    }
+
+    pub async fn post_xrpc(
+        &self,
+        signer: &K256Signer,
+        issuer: &str,
+        aud: &str,
+        lxm: &str,
+        body: &Value,
+    ) -> reqwest::Response {
+        let tok = self.jwt(signer, issuer, aud, lxm);
+
+        self.http
+            .post(format!("{}xrpc/{lxm}", self.base_url))
+            .bearer_auth(tok)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
     }
 
     pub async fn create_repo(
@@ -108,33 +171,29 @@ impl LiveKnot {
         owner_signer: &K256Signer,
         name: &str,
         private: bool,
-        jti: &str,
     ) -> String {
-        let tok = sign_jwt(
-            owner_signer,
-            owner.as_str(),
-            &self.knot_did,
-            "org.tangled.repo.createRepo",
-            jti,
-        );
         let resp = self
-            .http
-            .post(format!("{}xrpc/org.tangled.repo.createRepo", self.base_url))
-            .bearer_auth(tok)
-            .json(&json!({
-                "name": name,
-                "defaultBranch": "main",
-                "description": format!("E2E repo {name}"),
-                "private": private,
-            }))
-            .send()
-            .await
-            .unwrap();
+            .post_xrpc(
+                owner_signer,
+                owner.as_str(),
+                &self.knot_did,
+                "org.tangled.repo.createRepo",
+                &json!({
+                    "name": name,
+                    "defaultBranch": "main",
+                    "description": format!("E2E repo {name}"),
+                    "private": private,
+                }),
+            )
+            .await;
+
         let status = resp.status();
         let body = resp.text().await.unwrap();
         assert_eq!(status, StatusCode::OK, "createRepo failed: {body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
 
-        v["did"].as_str().unwrap().to_owned()
+        serde_json::from_str::<Value>(&body).unwrap()["did"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 }

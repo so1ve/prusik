@@ -80,6 +80,7 @@ impl LfsErr {
         if let Self::Client { drain_body, .. } = &mut self {
             *drain_body = end == ArgEnd::Delim;
         }
+
         self
     }
 }
@@ -103,35 +104,26 @@ struct PlannedObject {
 }
 
 impl PlannedObject {
-    fn from_upload_object(obj: BatchResponseObject) -> Result<(LfsOid, Self), LfsErr> {
+    fn from_batch_object(
+        obj: BatchResponseObject,
+        op: BatchOperation,
+    ) -> Result<(LfsOid, Self), LfsErr> {
         if let Some(err) = obj.error {
             return Err(LfsErr::client(err.code, err.message));
         }
-        let (action, verify) = match obj.actions {
-            Some(actions) => (actions.upload, actions.verify),
-            None => (None, None),
+
+        let (action, verify) = match (op, obj.actions) {
+            (BatchOperation::Upload, Some(a)) => (a.upload, a.verify),
+            (BatchOperation::Download, Some(a)) => (a.download, None),
+            (_, None) => (None, None),
         };
+
         Ok((
             obj.oid,
             Self {
                 size: obj.size,
                 action,
                 verify,
-            },
-        ))
-    }
-
-    fn from_download_object(obj: BatchResponseObject) -> Result<(LfsOid, Self), LfsErr> {
-        if let Some(err) = obj.error {
-            return Err(LfsErr::client(err.code, err.message));
-        }
-        let action = obj.actions.and_then(|a| a.download);
-        Ok((
-            obj.oid,
-            Self {
-                size: obj.size,
-                action,
-                verify: None,
             },
         ))
     }
@@ -155,6 +147,7 @@ pub async fn post_lfs_batch(
         objects,
         hash_algo: Some(HashAlgo::Sha256),
     };
+
     let payload =
         serde_json::to_vec(&batch_req).map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
     let req = BackendHttpRequest::post(
@@ -250,6 +243,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
 
     async fn read_args(&mut self) -> Result<(Vec<String>, ArgEnd), WireBridgeError> {
         let mut args = Vec::new();
+
         loop {
             match read_pkt_line(self.reader).await? {
                 Some(OwnedPktLine::Data(payload)) => {
@@ -258,6 +252,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                             "too many arguments in git-lfs-transfer message".to_owned(),
                         ));
                     }
+
                     let text = String::from_utf8(payload)
                         .map_err(|_| WireBridgeError::Protocol("non-UTF-8 argument".to_owned()))?;
                     args.push(text.trim_end_matches('\n').to_owned());
@@ -275,6 +270,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
 
     async fn drain_to_flush_bounded(&mut self, max_bytes: u64) -> Result<(), WireBridgeError> {
         let mut discarded = 0u64;
+
         loop {
             match read_pkt_line(self.reader).await? {
                 Some(OwnedPktLine::Flush) => return Ok(()),
@@ -299,6 +295,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
             self.drain_to_flush_bounded(MAX_OVERSIZE_DRAIN_BYTES)
                 .await?;
         }
+
         Ok(())
     }
 
@@ -317,11 +314,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         if self.op == expected {
             return Ok(());
         }
+
         self.drain_message().await?;
         let mode = match self.op {
             TransferOp::Upload => "an upload",
             TransferOp::Download => "a download",
         };
+
         Err(LfsErr::client(
             403,
             format!("{verb} is not permitted in {mode} session"),
@@ -381,6 +380,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
 
     async fn handle_version(&mut self, rest: &str) -> Result<(), LfsErr> {
         self.drain_message().await?;
+
         if rest.trim() == "1" {
             self.respond_ok().await?;
             Ok(())
@@ -434,10 +434,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         let Some(obj) = resp.objects.into_iter().next() else {
             return Ok(None);
         };
-        let (_, planned) = match operation {
-            BatchOperation::Upload => PlannedObject::from_upload_object(obj)?,
-            BatchOperation::Download => PlannedObject::from_download_object(obj)?,
-        };
+
+        let (_, planned) = PlannedObject::from_batch_object(obj, operation)?;
 
         Ok(Some(planned))
     }
@@ -577,6 +575,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                                 end,
                             ));
                         }
+
                         let line = String::from_utf8(payload)
                             .map_err(|_| LfsErr::client_drain(400, "non-UTF-8 batch item", end))?;
                         let item = parse_batch_item(line.trim_end_matches('\n'))
@@ -607,7 +606,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         for obj in batch_resp.objects {
             match self.op {
                 TransferOp::Upload => {
-                    let (oid, planned) = PlannedObject::from_upload_object(obj)?;
+                    let (oid, planned) =
+                        PlannedObject::from_batch_object(obj, BatchOperation::Upload)?;
                     let verb = if planned.action.is_some() {
                         "upload"
                     } else {
@@ -621,7 +621,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                     // client's subsequent per-object `get-object` receives a
                     // clean `status 404` frame.
                     lines.push(format!("{} {} download", obj.oid, obj.size));
-                    if let Ok((oid, planned)) = PlannedObject::from_download_object(obj)
+                    if let Ok((oid, planned)) =
+                        PlannedObject::from_batch_object(obj, BatchOperation::Download)
                         && planned.action.is_some()
                     {
                         self.insert_planned(oid, planned);
@@ -637,6 +638,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         for line in lines {
             self.write_line(&line).await?;
         }
+
         self.write_flush().await?;
 
         Ok(())
@@ -653,6 +655,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
             .ok_or_else(|| {
                 LfsErr::client_drain(400, "put-object requires a numeric size argument", end)
             })?;
+
         if declared_size > DEFAULT_MAX_OBJECT_BYTES {
             return Err(LfsErr::client_drain(
                 413,
@@ -660,6 +663,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 end,
             ));
         }
+
         if end == ArgEnd::Flush {
             return Err(LfsErr::client(400, "put-object requires an object body"));
         }
@@ -701,6 +705,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 .min(DEFAULT_MAX_OBJECT_BYTES);
             self.drain_to_flush_bounded(noop_drain_limit).await?;
             self.respond_ok().await?;
+
             return Ok(());
         };
 
@@ -730,6 +735,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                         verify: planned.verify,
                     },
                 );
+
                 return Err(err);
             }
             Err(err) => return Err(err),
@@ -747,6 +753,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         }
 
         self.respond_ok().await?;
+
         Ok(())
     }
 
@@ -780,6 +787,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         if planned.action.is_some() || planned.verify.is_some() {
             return Err(LfsErr::client(404, "object not found"));
         }
+
         if planned.size != expected {
             return Err(LfsErr::client(
                 400,
@@ -791,6 +799,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
         }
 
         self.respond_ok().await?;
+
         Ok(())
     }
 
@@ -841,6 +850,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LfsTransferSession<'_, R, W> {
                 write_raw_pkt_data(self.writer, piece).await?;
             }
         }
+
         self.write_flush().await?;
 
         Ok(())
@@ -851,6 +861,7 @@ async fn ensure_lfs_ok(resp: BackendHttpResponse) -> Result<BackendHttpResponse,
     if resp.status.is_success() {
         return Ok(resp);
     }
+
     let status = resp.status;
     let err_bytes = resp.body.into_bytes(64 * 1024).await.unwrap_or_default();
     let msg = if err_bytes.is_empty() && status == StatusCode::NOT_FOUND {
@@ -863,48 +874,22 @@ async fn ensure_lfs_ok(resp: BackendHttpResponse) -> Result<BackendHttpResponse,
 }
 
 enum VerifiedLfsPayload {
-    Memory(Bytes),
-    File(tokio::fs::File),
-}
-
-impl VerifiedLfsPayload {
-    async fn into_backend_body(self) -> Result<BackendHttpBody, WireBridgeError> {
-        match self {
-            Self::Memory(bytes) => Ok(BackendHttpBody::Bytes(bytes)),
-            Self::File(mut file) => {
-                file.seek(SeekFrom::Start(0)).await?;
-                let stream: ByteStream = Box::pin(
-                    ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_BYTES)
-                        .map_err(|err| PortError::Internal(err.to_string())),
-                );
-
-                Ok(BackendHttpBody::Stream(stream))
-            }
-        }
-    }
-}
-
-async fn create_async_tempfile() -> Result<tokio::fs::File, WireBridgeError> {
-    let std_file = tokio::task::spawn_blocking(tempfile::tempfile)
-        .await
-        .map_err(|err| WireBridgeError::Io(std::io::Error::other(err)))??;
-    Ok(tokio::fs::File::from_std(std_file))
-}
-
-enum SpoolSink {
     Memory(Vec<u8>),
     File(tokio::fs::File),
 }
 
-impl SpoolSink {
+impl VerifiedLfsPayload {
     async fn new(declared_size: u64) -> Result<Self, WireBridgeError> {
         if declared_size <= MEMORY_SPOOL_THRESHOLD_BYTES {
-            let initial_cap = usize::try_from(declared_size)
+            let cap = usize::try_from(declared_size)
                 .unwrap_or(INITIAL_MEM_CAPACITY_CAP)
                 .min(INITIAL_MEM_CAPACITY_CAP);
-            Ok(Self::Memory(Vec::with_capacity(initial_cap)))
+            Ok(Self::Memory(Vec::with_capacity(cap)))
         } else {
-            Ok(Self::File(create_async_tempfile().await?))
+            let std_file = tokio::task::spawn_blocking(tempfile::tempfile)
+                .await
+                .map_err(|err| WireBridgeError::Io(std::io::Error::other(err)))??;
+            Ok(Self::File(tokio::fs::File::from_std(std_file)))
         }
     }
 
@@ -913,15 +898,22 @@ impl SpoolSink {
             Self::Memory(buf) => buf.extend_from_slice(chunk),
             Self::File(file) => file.write_all(chunk).await?,
         }
+
         Ok(())
     }
 
-    async fn finish(self) -> Result<VerifiedLfsPayload, WireBridgeError> {
+    async fn into_backend_body(self) -> Result<BackendHttpBody, WireBridgeError> {
         match self {
-            Self::Memory(buf) => Ok(VerifiedLfsPayload::Memory(Bytes::from(buf))),
+            Self::Memory(buf) => Ok(BackendHttpBody::Bytes(Bytes::from(buf))),
             Self::File(mut file) => {
                 file.flush().await?;
-                Ok(VerifiedLfsPayload::File(file))
+                file.seek(SeekFrom::Start(0)).await?;
+                let stream: ByteStream = Box::pin(
+                    ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_BYTES)
+                        .map_err(|err| PortError::Internal(err.to_string())),
+                );
+
+                Ok(BackendHttpBody::Stream(stream))
             }
         }
     }
@@ -938,7 +930,7 @@ async fn read_verified_lfs_body<R: AsyncRead + Unpin>(
     let max_drain_bytes = declared_size
         .saturating_add(MAX_OVERSIZE_DRAIN_BYTES)
         .min(DEFAULT_MAX_OBJECT_BYTES);
-    let mut sink = SpoolSink::new(declared_size).await?;
+    let mut sink = VerifiedLfsPayload::new(declared_size).await?;
 
     loop {
         match read_pkt_line(reader).await? {
@@ -952,6 +944,7 @@ async fn read_verified_lfs_body<R: AsyncRead + Unpin>(
                     oversize = true;
                     continue;
                 }
+
                 hasher.update(&chunk);
                 sink.write_chunk(&chunk).await?;
             }
@@ -982,7 +975,7 @@ async fn read_verified_lfs_body<R: AsyncRead + Unpin>(
         ));
     }
 
-    Ok(sink.finish().await?)
+    Ok(sink)
 }
 
 fn arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
@@ -1033,6 +1026,7 @@ fn extract_lfs_error_message(body: &[u8], status: u16) -> String {
     }
 
     let text = String::from_utf8_lossy(body).trim().to_owned();
+
     if text.is_empty() {
         format!("upstream returned HTTP {status}")
     } else {

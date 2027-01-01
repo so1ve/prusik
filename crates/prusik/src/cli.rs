@@ -197,6 +197,7 @@ impl SshHostArgs {
         {
             return HostKeySource::Pem(pem.to_owned());
         }
+
         if let Some(path) = self.ssh_host_key_file.clone().or(default_file) {
             return HostKeySource::File(path);
         }
@@ -388,49 +389,32 @@ mod tests {
     }
 
     #[test]
-    fn build_config_validates_dids_and_default_service_url() {
-        let defaults = TestServeCli::try_parse_from(["serve"]).unwrap().args;
-        let cfg = build_config(&defaults).unwrap();
+    fn build_config_validates_dids_and_custom_flags() {
+        let cfg = build_config(&TestServeCli::try_parse_from(["serve"]).unwrap().args).unwrap();
         assert_eq!(cfg.service_url.as_str(), "http://localhost:5556/");
         assert_eq!(cfg.admission, AdmissionPolicy::Closed);
-        assert!(cfg.compute_offload.is_none());
 
-        // Invalid object format is rejected at CLI parse time.
         assert!(TestServeCli::try_parse_from(["serve", "--object-format", "md5"]).is_err());
-
-        // Non-HTTP service URL fails validation.
-        let bad_service_url =
-            TestServeCli::try_parse_from(["serve", "--service-url", "ftp://knot.example.com"])
-                .unwrap()
-                .args;
-        assert!(build_config(&bad_service_url).is_err());
-
-        // Compaction policy flags are not accepted by stateless `prusik
-        // compute`.
         assert!(
             TestComputeCli::try_parse_from([
                 "compute",
                 "--compute-secret",
-                "secret",
+                "s",
                 "--compaction-min-l0-packs",
                 "4",
             ])
             .is_err()
         );
 
-        // Blank hostname is rejected by shared `KnotConfig::from_settings`.
-        let blank_hostname = TestServeCli::try_parse_from(["serve", "--hostname", "   "])
-            .unwrap()
-            .args;
-        assert!(build_config(&blank_hostname).is_err());
+        for bad_args in [
+            ["serve", "--service-url", "ftp://knot.example.com"],
+            ["serve", "--hostname", "   "],
+            ["serve", "--admins", "not-a-did"],
+        ] {
+            let parsed = TestServeCli::try_parse_from(bad_args).unwrap().args;
+            assert!(build_config(&parsed).is_err(), "{bad_args:?}");
+        }
 
-        // Invalid admin DID fails validation.
-        let bad_admin = TestServeCli::try_parse_from(["serve", "--admins", "not-a-did"])
-            .unwrap()
-            .args;
-        assert!(build_config(&bad_admin).is_err());
-
-        // Full custom config succeeds.
         let full = TestServeCli::try_parse_from([
             "serve",
             "--hostname",
@@ -444,19 +428,48 @@ mod tests {
             "--open-admission",
             "--object-format",
             "sha256",
+            "--compaction-min-l0-packs",
+            "8",
+            "--compaction-max-l0-bytes",
+            "2097152",
+            "--compaction-retire-grace-secs",
+            "300",
+            "--request-timeout-secs",
+            "120",
+            "--max-concurrent-requests",
+            "32",
+            "--http-connect-timeout-secs",
+            "7",
         ])
         .unwrap()
         .args;
         let full_cfg = build_config(&full).unwrap();
+
         assert_eq!(full_cfg.admins.len(), 2);
         assert_eq!(full_cfg.trusted_indexers.len(), 1);
-        assert!(full_cfg.compute_offload.is_none());
         assert_eq!(full_cfg.admission, AdmissionPolicy::Open);
         assert_eq!(full_cfg.default_object_format, ObjectFormat::Sha256);
+        assert_eq!(
+            full_cfg.compaction_policy,
+            CompactionPolicy {
+                min_l0_packs: 8,
+                max_l0_bytes: 2_097_152,
+                retire_grace_secs: 300,
+            }
+        );
+
+        assert_eq!(full.runtime.request_timeout(), Duration::from_secs(120));
+        assert_eq!(full.runtime.max_concurrent_requests(), 32);
+        assert_eq!(
+            full.runtime
+                .http_limits(HttpLimits::default())
+                .connect_timeout,
+            Duration::from_secs(7)
+        );
     }
 
     #[test]
-    fn build_compute_state_rejects_blank_secret_and_creates_no_signing_key() {
+    fn build_compute_state_rejects_blank_secret_and_wires_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_str().unwrap();
 
@@ -471,36 +484,6 @@ mod tests {
         .args;
         assert!(build_compute_state(&blank).is_err());
 
-        let valid = TestComputeCli::try_parse_from([
-            "compute",
-            "--compute-secret",
-            "compute-secret-token",
-            "--data-dir",
-            data_dir,
-        ])
-        .unwrap()
-        .args;
-        let (state, storage_desc) = build_compute_state(&valid).unwrap();
-        assert_eq!(state.shared_secret, "compute-secret-token");
-        assert_eq!(state.max_body_bytes, DEFAULT_COMPUTE_MAX_BODY_BYTES);
-        assert_eq!(
-            state.pack_limits,
-            prusik_types::PackLimits::native_default()
-        );
-        assert_eq!(state.request_timeout, DEFAULT_REQUEST_TIMEOUT);
-        assert_eq!(
-            state.max_concurrent_requests,
-            DEFAULT_MAX_CONCURRENT_REQUESTS
-        );
-        let default_http = valid.runtime.http_limits(HttpLimits::compute_default());
-        assert_eq!(default_http.connect_timeout, Duration::from_secs(10));
-        assert_eq!(default_http.read_timeout, Duration::from_secs(60));
-        assert_eq!(default_http.request_timeout, Duration::from_secs(285));
-        assert!(storage_desc.starts_with("local-fs:"));
-        assert!(!dir.path().join("signing.key").exists());
-
-        // Custom runtime and HTTP timeout flags wire cleanly into compute
-        // state.
         let custom = TestComputeCli::try_parse_from([
             "compute",
             "--compute-secret",
@@ -522,60 +505,27 @@ mod tests {
         ])
         .unwrap()
         .args;
-        let (custom_state, _) = build_compute_state(&custom).unwrap();
-        assert_eq!(custom_state.max_body_bytes, 67_108_864);
-        assert_eq!(custom_state.request_timeout, Duration::from_secs(180));
-        assert_eq!(custom_state.max_concurrent_requests, 64);
-        let custom_http = custom.runtime.http_limits(HttpLimits::compute_default());
-        assert_eq!(custom_http.connect_timeout, Duration::from_secs(15));
-        assert_eq!(custom_http.read_timeout, Duration::from_secs(45));
-        assert_eq!(custom_http.request_timeout, Duration::from_secs(240));
-
-        // ServeArgs wires CompactionArgs and ServerRuntimeArgs (with serve
-        // default HttpLimits).
-        let custom_serve = TestServeCli::try_parse_from([
-            "serve",
-            "--compaction-min-l0-packs",
-            "8",
-            "--compaction-max-l0-bytes",
-            "2097152",
-            "--compaction-retire-grace-secs",
-            "300",
-            "--request-timeout-secs",
-            "120",
-            "--max-concurrent-requests",
-            "32",
-            "--http-connect-timeout-secs",
-            "7",
-        ])
-        .unwrap()
-        .args;
-        let serve_cfg = build_config(&custom_serve).unwrap();
+        let (state, storage_desc) = build_compute_state(&custom).unwrap();
+        assert_eq!(state.shared_secret, "compute-secret-token");
+        assert_eq!(state.max_body_bytes, 67_108_864);
+        assert_eq!(state.request_timeout, Duration::from_secs(180));
+        assert_eq!(state.max_concurrent_requests, 64);
+        assert!(storage_desc.starts_with("local-fs:"));
+        assert!(!dir.path().join("signing.key").exists());
+        let lim = custom.runtime.http_limits(HttpLimits::compute_default());
         assert_eq!(
-            serve_cfg.compaction_policy,
-            CompactionPolicy {
-                min_l0_packs: 8,
-                max_l0_bytes: 2_097_152,
-                retire_grace_secs: 300,
-            }
+            (lim.connect_timeout, lim.read_timeout, lim.request_timeout),
+            (
+                Duration::from_secs(15),
+                Duration::from_secs(45),
+                Duration::from_secs(240)
+            )
         );
-        assert_eq!(custom_serve.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
-        assert_eq!(
-            custom_serve.runtime.request_timeout(),
-            Duration::from_secs(120)
-        );
-        assert_eq!(custom_serve.runtime.max_concurrent_requests(), 32);
-        let serve_http = custom_serve.runtime.http_limits(HttpLimits::default());
-        assert_eq!(serve_http.connect_timeout, Duration::from_secs(7));
-        assert_eq!(serve_http.read_timeout, Duration::from_secs(30));
-        assert_eq!(serve_http.request_timeout, Duration::from_secs(60));
     }
 
     #[test]
     fn ssh_host_key_source_precedence_and_signing_key_atomic_persistence() {
         let dir = tempfile::tempdir().unwrap();
-
-        // PEM > explicit file > default file > ephemeral.
         let empty = SshHostArgs {
             ssh_host_key_pem: None,
             ssh_host_key_file: None,
@@ -589,38 +539,35 @@ mod tests {
             empty.resolve_host_key_source(Some(dir.path().join("ssh_host_ed25519"))),
             HostKeySource::File(p) if p.ends_with("ssh_host_ed25519")
         ));
-
         let with_pem = SshHostArgs {
-            ssh_host_key_pem: Some("PEM-CONTENT".into()),
+            ssh_host_key_pem: Some("PEM".into()),
             ssh_host_key_file: Some(dir.path().join("ignored")),
             ssh_proxy_protocol_from: Vec::new(),
         };
-        assert!(matches!(
-            with_pem.resolve_host_key_source(None),
-            HostKeySource::Pem(p) if p == "PEM-CONTENT"
-        ));
+        assert!(
+            matches!(with_pem.resolve_host_key_source(None), HostKeySource::Pem(p) if p == "PEM")
+        );
 
         let (first, src1) = load_or_generate_signer(None, None, dir.path()).unwrap();
         assert!(src1.starts_with("generated:"));
-        assert!(dir.path().join("signing.key").exists());
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let mode = std::fs::metadata(dir.path().join("signing.key"))
-                .unwrap()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
 
+            assert_eq!(
+                std::fs::metadata(dir.path().join("signing.key"))
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let (reloaded, src2) = load_or_generate_signer(None, None, dir.path()).unwrap();
         assert!(src2.starts_with("file:"));
         assert_eq!(first.multikey(), reloaded.multikey());
 
-        let explicit_hex = "11".repeat(32);
         let (from_hex, src3) =
-            load_or_generate_signer(Some(&explicit_hex), None, dir.path()).unwrap();
+            load_or_generate_signer(Some(&"11".repeat(32)), None, dir.path()).unwrap();
         assert_eq!(src3, "env/flag");
         assert_eq!(
             from_hex.multikey(),

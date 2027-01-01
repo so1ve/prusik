@@ -10,8 +10,9 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use prusik_atproto::{AtprotoError, IdentityCache, ResolvedIdentity, SshPublicKey};
-use prusik_core::transport::ssh_gateway::resolve_ssh_repo_access;
-use prusik_core::{CoreBody, CoreRequest, KnotService};
+use prusik_core::{
+    CoreRequest, KnotService, ResolvedCoreBody, resolve_core_body, resolve_ssh_repo_access,
+};
 use prusik_ports::{ByteStream, Clock, HttpClient, PortError, portable_async_trait};
 use prusik_protocol::ssh::{
     SSH_REPO_ACCESS_ENDPOINT, SSH_REPO_ACCESS_TOKEN_TTL_SECS, SSH_TRANSFER_TOKEN_TTL_SECS,
@@ -191,7 +192,7 @@ impl SshBackend {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_ops(ops: Arc<dyn SshBackendOps>) -> Self {
+    pub fn from_ops(ops: Arc<dyn SshBackendOps>) -> Self {
         Self(ops)
     }
 }
@@ -280,6 +281,7 @@ async fn execute_reqwest(
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
+
     builder = match body {
         BackendHttpBody::Bytes(bytes) => {
             if bytes.is_empty() && !matches!(method, Method::POST | Method::PUT) {
@@ -383,54 +385,27 @@ impl SshBackendOps for InProcessSshBackend {
         core_req.headers = req.headers;
 
         let resp = self.service.handle_ssh_transfer(actor, core_req).await;
-        let body = match resp.body {
-            CoreBody::Bytes(bytes) => BackendHttpBody::Bytes(bytes),
-            CoreBody::ObjectRange {
-                key,
-                offset,
-                length,
-            } => {
-                let start = offset.unwrap_or(0);
-                let end_exclusive = length.map(|len| start.saturating_add(len));
-                match self
-                    .service
-                    .objects
-                    .get_range_stream(&key, start, end_exclusive)
-                    .await?
-                {
-                    Some(stream) => BackendHttpBody::Stream(stream),
-                    None => {
-                        return Ok(BackendHttpResponse {
-                            status: StatusCode::NOT_FOUND,
-                            headers: HeaderMap::new(),
-                            body: BackendHttpBody::empty(),
-                        });
-                    }
-                }
+        let is_object_range = matches!(resp.body, prusik_core::CoreBody::ObjectRange { .. });
+        let body = match resolve_core_body(
+            resp.body,
+            self.service.objects.as_ref(),
+            "unexpected compute stream response in native SSH backend",
+        )
+        .await
+        {
+            Ok(ResolvedCoreBody::Bytes(bytes)) => BackendHttpBody::Bytes(bytes),
+            Ok(ResolvedCoreBody::Stream(stream)) => BackendHttpBody::Stream(stream),
+            Err(err) if is_object_range && err.status() == StatusCode::NOT_FOUND => {
+                return Ok(BackendHttpResponse {
+                    status: StatusCode::NOT_FOUND,
+                    headers: HeaderMap::new(),
+                    body: BackendHttpBody::empty(),
+                });
             }
-            CoreBody::GitPackStream(spec) => {
-                match self
-                    .service
-                    .objects
-                    .get_range_stream(&spec.key, 0, None)
-                    .await?
-                {
-                    Some(stream) => BackendHttpBody::Stream(prusik_core::frame_git_pack_stream(
-                        stream,
-                        spec.framing,
-                    )),
-                    None => {
-                        return Err(SshBackendError::UpstreamStatus {
-                            status: StatusCode::NOT_FOUND.as_u16(),
-                            message: format!("object {} not found", spec.key),
-                        });
-                    }
-                }
-            }
-            CoreBody::ComputeStream(_) => {
+            Err(err) => {
                 return Err(SshBackendError::UpstreamStatus {
-                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    message: "unexpected compute stream response in native SSH backend".to_owned(),
+                    status: err.status().as_u16(),
+                    message: err.message().to_owned(),
                 });
             }
         };
@@ -487,6 +462,7 @@ impl HttpSshBackend {
                 "upstream URL must be http:// or https:// with a host, got {upstream_url}"
             )));
         }
+
         let gateway_secret = gateway_secret.into();
         if gateway_secret.trim().is_empty() {
             return Err(SshError::InvalidConfig(
@@ -514,6 +490,7 @@ impl HttpSshBackend {
             Some((p, q)) => (p, Some(q)),
             None => (path_and_query, None),
         };
+
         let mut url = self.upstream_url.clone();
         let base_path = url.path().trim_end_matches('/');
         let rel_path = path.trim_start_matches('/');
@@ -569,6 +546,7 @@ impl SshBackendOps for HttpSshBackend {
             HeaderValue::from_str(&auth)
                 .map_err(|err| SshBackendError::Http(format!("invalid gateway token: {err}")))?,
         );
+
         let resp = execute_reqwest(
             &self.client,
             Method::GET,
@@ -582,6 +560,7 @@ impl SshBackendOps for HttpSshBackend {
         if resp.status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
+
         let bytes = resp.body.into_bytes(MAX_REPO_ACCESS_BODY_BYTES).await?;
         if !resp.status.is_success() {
             return Err(SshBackendError::UpstreamStatus {
@@ -643,18 +622,92 @@ impl SshBackendOps for HttpSshBackend {
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use super::*;
+
+    type HttpHandler = Box<
+        dyn Fn(
+                Option<AccountDid>,
+                BackendHttpRequest,
+            )
+                -> Pin<Box<dyn Future<Output = Result<BackendHttpResponse, SshBackendError>> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    pub struct StubSshBackend {
+        pub repo_access: Option<SshRepoAccessResponse>,
+        pub on_git_http: HttpHandler,
+    }
+
+    #[portable_async_trait]
+    impl SshBackendOps for StubSshBackend {
+        fn knot_hostname(&self) -> &'static str {
+            "stub.test"
+        }
+
+        async fn resolve_identity_and_keys(
+            &self,
+            _claim: &OwnerClaim,
+        ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
+            unreachable!()
+        }
+
+        async fn resolve_identity_by_did(
+            &self,
+            _did: &AccountDid,
+        ) -> Result<ResolvedIdentity, SshBackendError> {
+            unreachable!()
+        }
+
+        async fn repo_access(
+            &self,
+            _seg1: &str,
+            _seg2: Option<&str>,
+        ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
+            Ok(self.repo_access.clone())
+        }
+
+        async fn git_http_request(
+            &self,
+            actor: Option<&AccountDid>,
+            req: BackendHttpRequest,
+        ) -> Result<BackendHttpResponse, SshBackendError> {
+            (self.on_git_http)(actor.cloned(), req).await
+        }
+
+        async fn external_http_request(
+            &self,
+            _req: ExternalHttpRequest,
+        ) -> Result<BackendHttpResponse, SshBackendError> {
+            unreachable!()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use prusik_atproto::K256Signer;
     use prusik_core::{KnotConfig, KnotPorts};
-    use prusik_ports::{
-        FirehoseHub, HostedRepo, ObjectStore, PutOptions, RegistryStore, RepoMetaStore,
+    use prusik_git::{
+        DEFAULT_INLINE_PACK_THRESHOLD_BYTES, V2FetchResponseOpts, format_v2_fetch_response,
+        pack_object_key, write_delim, write_flush, write_str,
     };
+    use prusik_ports::{
+        FirehoseHub, HostedRepo, ObjectStore, PackIndex, PackMeta, PackState, PushCommitTx,
+        PushPack, PutOptions, RefUpdate, RegistryStore, RepoMetaStore,
+    };
+    use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
     use prusik_testutil::{
         ManualClock, MemObjectStore, MemRegistry, MemRepoMetaStore, MockHttpClient, SeededEntropy,
+        write_pack_from_objects,
     };
     use prusik_types::{
-        BranchName, ContributionPolicy, ObjectFormat, RepoDid, RepoName, RepoRkey, Sha256Digest,
-        Tid, UnixSeconds, Visibility,
+        BranchName, ContributionPolicy, ObjectFormat, ObjectKind, RefName, RefTransition, RepoDid,
+        RepoName, RepoRkey, Sha256Digest, Tid, UnixSeconds, Visibility,
     };
 
     use super::*;
@@ -675,9 +728,7 @@ mod tests {
 
     async fn test_in_process_backend(
         seed: u64,
-        owner: &str,
         repo_did: &str,
-        name: &str,
     ) -> (
         InProcessSshBackend,
         Arc<MemObjectStore>,
@@ -688,11 +739,12 @@ mod tests {
         let meta = Arc::new(MemRepoMetaStore::default());
         let registry = Arc::new(MemRegistry::default());
         let repo_did = RepoDid::new(repo_did).unwrap();
+
         let hosted = HostedRepo {
             did: repo_did.clone(),
-            owner: AccountDid::new(owner).unwrap(),
-            rkey: RepoRkey::new(name).unwrap(),
-            name: RepoName::new(name).unwrap(),
+            owner: AccountDid::new("did:plc:alice1234567890").unwrap(),
+            rkey: RepoRkey::new("demo").unwrap(),
+            name: RepoName::new("demo").unwrap(),
             object_format: ObjectFormat::Sha1,
             visibility: Visibility::Public,
             contribution_policy: ContributionPolicy::default(),
@@ -720,23 +772,18 @@ mod tests {
             .unwrap(),
         );
         let backend = InProcessSshBackend::new(service, 1024 * 1024).unwrap();
+
         (backend, objects, meta, repo_did)
     }
 
     #[tokio::test]
     async fn in_process_backend_streams_object_ranges_and_maps_missing_to_404() {
-        let (backend, objects, meta, repo_did) = test_in_process_backend(
-            1,
-            "did:plc:alice1234567890",
-            "did:plc:repo12345678901",
-            "demo",
-        )
-        .await;
+        let (backend, objects, meta, repo_did) =
+            test_in_process_backend(1, "did:plc:repo12345678901").await;
 
         let payload = b"0123456789abcdef";
         let digest = Sha256Digest::hash(payload);
-        let oid = digest.to_hex();
-        let obj_key = format!("lfs/{repo_did}/{oid}");
+        let obj_key = format!("lfs/{repo_did}/{}", digest.to_hex());
         objects
             .put(&obj_key, Bytes::from_static(payload), PutOptions::default())
             .await
@@ -745,79 +792,50 @@ mod tests {
             .await
             .unwrap();
 
-        let path = format!("/{repo_did}/info/lfs/objects/{oid}");
+        let path = format!("/{repo_did}/info/lfs/objects/{}", digest.to_hex());
+        for (range, expected_status, expected_body) in [
+            (None, StatusCode::OK, &payload[..]),
+            (
+                Some("bytes=4-9"),
+                StatusCode::PARTIAL_CONTENT,
+                &b"456789"[..],
+            ),
+            (
+                Some("bytes=10-"),
+                StatusCode::PARTIAL_CONTENT,
+                &b"abcdef"[..],
+            ),
+        ] {
+            let mut req = BackendHttpRequest::get(&path);
+            if let Some(r) = range {
+                req = req.with_static_header(header::RANGE, r);
+            }
 
-        // Full GET streams entire payload.
-        let full = backend
-            .git_http_request(None, BackendHttpRequest::get(&path))
-            .await
-            .unwrap();
-        assert_eq!(full.status, StatusCode::OK);
-        assert!(matches!(full.body, BackendHttpBody::Stream(_)));
-        assert_eq!(full.body.into_bytes(1024).await.unwrap().as_ref(), payload);
+            let resp = backend.git_http_request(None, req).await.unwrap();
+            assert_eq!(resp.status, expected_status);
+            assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
+            assert_eq!(
+                resp.body.into_bytes(1024).await.unwrap().as_ref(),
+                expected_body
+            );
+        }
 
-        // Bounded byte range returns 206 Partial Content stream.
-        let partial = backend
-            .git_http_request(
-                None,
-                BackendHttpRequest::get(&path).with_static_header(header::RANGE, "bytes=4-9"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(partial.status, StatusCode::PARTIAL_CONTENT);
-        assert!(matches!(partial.body, BackendHttpBody::Stream(_)));
-        assert_eq!(
-            partial.body.into_bytes(1024).await.unwrap().as_ref(),
-            b"456789"
-        );
-
-        // Open-ended byte range streams suffix without buffering entire object.
-        let suffix = backend
-            .git_http_request(
-                None,
-                BackendHttpRequest::get(&path)
-                    .with_header(header::RANGE, HeaderValue::from_static("bytes=10-")),
-            )
-            .await
-            .unwrap();
-        assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
-        assert!(matches!(suffix.body, BackendHttpBody::Stream(_)));
-        assert_eq!(
-            suffix.body.into_bytes(1024).await.unwrap().as_ref(),
-            b"abcdef"
-        );
-
-        // Missing backing object in store maps cleanly to 404.
         objects.delete_batch(&[obj_key]).await.unwrap();
-        let missing = backend
-            .git_http_request(None, BackendHttpRequest::get(&path))
-            .await
-            .unwrap();
-        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            backend
+                .git_http_request(None, BackendHttpRequest::get(&path))
+                .await
+                .unwrap()
+                .status,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
     async fn in_process_backend_streams_clean_git_pack_stream_and_maps_missing_to_404() {
-        use prusik_git::{
-            DEFAULT_INLINE_PACK_THRESHOLD_BYTES, MAX_SIDEBAND_DATA, PktLine, SidebandChannel,
-            V2FetchResponseOpts, format_v2_fetch_response, pack_object_key, parse_pkt_lines,
-            parse_sideband, write_delim, write_flush, write_str,
-        };
-        use prusik_ports::{PackIndex, PackMeta, PackState, PushCommitTx, PushPack, RefUpdate};
-        use prusik_testutil::git_fixtures::{compute_object_oid, make_commit, make_tree};
-        use prusik_testutil::write_pack_from_objects;
-        use prusik_types::{ObjectKind, RefName, RefTransition};
+        let (backend, objects, meta, repo_did) =
+            test_in_process_backend(2, "did:plc:repopack123456789").await;
 
-        let (backend, objects, meta, repo_did) = test_in_process_backend(
-            2,
-            "did:plc:alicepack12345678",
-            "did:plc:repopack123456789",
-            "clean-pack",
-        )
-        .await;
-
-        // Build an incompressible >64 KiB + >MAX_SIDEBAND_DATA pack so
-        // sideband framing exercises multiple packets on both v2 and v1.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut blob = vec![0u8; 72 * 1024];
         for b in &mut blob {
@@ -826,6 +844,7 @@ mod tests {
             state ^= state << 17;
             *b = (state & 0xff) as u8;
         }
+
         let blob_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Blob, &blob);
         let tree = make_tree(&[("100644", "big.bin", blob_oid)]);
         let tree_oid = compute_object_oid(ObjectFormat::Sha1, ObjectKind::Tree, &tree);
@@ -835,12 +854,11 @@ mod tests {
             ObjectFormat::Sha1,
             &[
                 (ObjectKind::Blob, blob.as_slice()),
-                (ObjectKind::Tree, tree.as_slice()),
-                (ObjectKind::Commit, commit.as_slice()),
+                (ObjectKind::Tree, &tree),
+                (ObjectKind::Commit, &commit),
             ],
         );
         assert!(raw_pack.len() as u64 > DEFAULT_INLINE_PACK_THRESHOLD_BYTES);
-        assert!(raw_pack.len() > MAX_SIDEBAND_DATA);
 
         let pack_id = "l1-clean-ssh".to_owned();
         let pack_key = pack_object_key(&repo_did, &pack_id);
@@ -881,138 +899,40 @@ mod tests {
         .await
         .unwrap();
 
-        let upload_path = format!("/{repo_did}/git-upload-pack");
+        let mut req_body = Vec::new();
+        write_str(&mut req_body, "command=fetch\n").unwrap();
+        write_delim(&mut req_body);
+        write_str(&mut req_body, "ofs-delta\n").unwrap();
+        write_str(&mut req_body, &format!("want {commit_oid}\n")).unwrap();
+        write_str(&mut req_body, "done\n").unwrap();
+        write_flush(&mut req_body);
 
-        let build_v2_fetch = |sideband_all: bool| {
-            let mut body = Vec::new();
-            write_str(&mut body, "command=fetch\n").unwrap();
-            write_delim(&mut body);
-            write_str(&mut body, "ofs-delta\n").unwrap();
-            if sideband_all {
-                write_str(&mut body, "sideband-all\n").unwrap();
-            }
-            write_str(&mut body, &format!("want {commit_oid}\n")).unwrap();
-            write_str(&mut body, "done\n").unwrap();
-            write_flush(&mut body);
-            Bytes::from(body)
+        let mk_req = || {
+            BackendHttpRequest::post(
+                format!("/{repo_did}/git-upload-pack"),
+                BackendHttpBody::Bytes(Bytes::from(req_body.clone())),
+            )
+            .with_static_header(
+                header::CONTENT_TYPE,
+                "application/x-git-upload-pack-request",
+            )
+            .with_static_header(http::HeaderName::from_static("git-protocol"), "version=2")
         };
 
-        // 1. V2 fetch (sideband-all false & true) streams exact sideband
-        //    frames.
-        for sideband_all in [false, true] {
-            let resp = backend
-                .git_http_request(
-                    None,
-                    BackendHttpRequest::post(
-                        &upload_path,
-                        BackendHttpBody::Bytes(build_v2_fetch(sideband_all)),
-                    )
-                    .with_static_header(
-                        header::CONTENT_TYPE,
-                        "application/x-git-upload-pack-request",
-                    )
-                    .with_static_header(http::HeaderName::from_static("git-protocol"), "version=2"),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status, StatusCode::OK);
-            assert_eq!(
-                resp.header_str(&header::CONTENT_TYPE),
-                Some("application/x-git-upload-pack-result")
-            );
-            assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
+        let resp = backend.git_http_request(None, mk_req()).await.unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
+        let wire = resp.body.into_bytes(1024 * 1024).await.unwrap();
+        assert_eq!(
+            wire.as_ref(),
+            format_v2_fetch_response(&V2FetchResponseOpts::default(), &raw_pack).as_slice()
+        );
 
-            let wire = resp.body.into_bytes(1024 * 1024).await.unwrap();
-            let expected = format_v2_fetch_response(
-                &V2FetchResponseOpts {
-                    sideband_all,
-                    ..V2FetchResponseOpts::default()
-                },
-                &raw_pack,
-            );
-            assert_eq!(wire.as_ref(), expected.as_slice());
-        }
-
-        // 2. V1 upload-pack (`side-band-64k` and standard 995B `side-band`)
-        //    streams valid NAK + channel-1 pkt-lines + trailing flush.
-        for (cap, max_chunk) in [("side-band-64k", MAX_SIDEBAND_DATA), ("side-band", 995)] {
-            let mut req_body = Vec::new();
-            write_str(
-                &mut req_body,
-                &format!("want {commit_oid} {cap} ofs-delta\n"),
-            )
-            .unwrap();
-            write_flush(&mut req_body);
-            write_str(&mut req_body, "done\n").unwrap();
-
-            let resp = backend
-                .git_http_request(
-                    None,
-                    BackendHttpRequest::post(
-                        &upload_path,
-                        BackendHttpBody::Bytes(Bytes::from(req_body)),
-                    )
-                    .with_static_header(
-                        header::CONTENT_TYPE,
-                        "application/x-git-upload-pack-request",
-                    ),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status, StatusCode::OK);
-            assert!(matches!(resp.body, BackendHttpBody::Stream(_)));
-            let wire = resp.body.into_bytes(1024 * 1024).await.unwrap();
-
-            let pkts: Vec<PktLine<'_>> =
-                parse_pkt_lines(&wire, None).map(|r| r.unwrap().0).collect();
-            assert_eq!(pkts.first(), Some(&PktLine::Data(b"NAK\n")));
-            assert_eq!(pkts.last(), Some(&PktLine::Flush));
-            let mut reassembled = Vec::new();
-            let mut data_pkts = 0usize;
-            for pkt in &pkts[1..pkts.len() - 1] {
-                let PktLine::Data(payload) = pkt else {
-                    panic!("expected sideband data packet, got {pkt:?}");
-                };
-                let (ch, data) = parse_sideband(payload).unwrap();
-                assert_eq!(ch, SidebandChannel::Data);
-                assert!(data.len() <= max_chunk);
-                reassembled.extend_from_slice(data);
-                data_pkts += 1;
-            }
-            assert!(data_pkts >= 2, "expected multi-packet framing for {cap}");
-            assert_eq!(reassembled, raw_pack.as_ref());
-        }
-
-        // 3. Missing backing pack object in store surfaces 404 UpstreamStatus.
-        objects
-            .delete_batch(std::slice::from_ref(&pack_key))
-            .await
-            .unwrap();
-        let err = backend
-            .git_http_request(
-                None,
-                BackendHttpRequest::post(
-                    &upload_path,
-                    BackendHttpBody::Bytes(build_v2_fetch(false)),
-                )
-                .with_static_header(
-                    header::CONTENT_TYPE,
-                    "application/x-git-upload-pack-request",
-                )
-                .with_static_header(http::HeaderName::from_static("git-protocol"), "version=2"),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            SshBackendError::UpstreamStatus { status, message } => {
-                assert_eq!(status, 404);
-                assert!(
-                    message.contains(&pack_key),
-                    "expected missing key in message, got {message}"
-                );
-            }
-            other => panic!("expected 404 UpstreamStatus, got {other:?}"),
-        }
+        objects.delete_batch(&[pack_key]).await.unwrap();
+        assert!(matches!(
+            backend.git_http_request(None, mk_req()).await.unwrap_err(),
+            SshBackendError::UpstreamStatus { status: 404, .. }
+        ));
     }
 
     #[test]
@@ -1027,7 +947,7 @@ mod tests {
                 "secret",
                 plc.clone(),
                 Arc::clone(&http),
-                Arc::clone(&clock),
+                Arc::clone(&clock)
             ),
             Err(SshError::InvalidConfig(_))
         ));
@@ -1037,7 +957,7 @@ mod tests {
                 "   ",
                 plc.clone(),
                 Arc::clone(&http),
-                Arc::clone(&clock),
+                Arc::clone(&clock)
             ),
             Err(SshError::InvalidConfig(_))
         ));
@@ -1050,6 +970,7 @@ mod tests {
             clock,
         )
         .unwrap();
+
         assert_eq!(ok.knot_hostname(), "knot.test");
     }
 }

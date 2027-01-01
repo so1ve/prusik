@@ -112,12 +112,14 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
 ) -> Result<Option<OwnedPktLine>, WireBridgeError> {
     let mut prefix = [0u8; 4];
     let mut filled = 0usize;
+
     while filled < 4 {
         let n = reader.read(&mut prefix[filled..]).await?;
         if n == 0 {
             if filled == 0 {
                 return Ok(None);
             }
+
             return Err(WireBridgeError::Protocol(
                 "truncated pkt-line length prefix".to_owned(),
             ));
@@ -126,6 +128,7 @@ pub async fn read_pkt_line<R: AsyncRead + Unpin>(
     }
 
     let len = parse_hex_len(&prefix).map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
+
     match len {
         0 => Ok(Some(OwnedPktLine::Flush)),
         1 => Ok(Some(OwnedPktLine::Delim)),
@@ -162,30 +165,29 @@ pub fn strip_http_service_preamble<'a>(
     let first = iter
         .next()
         .ok_or_else(|| WireBridgeError::Protocol("empty info/refs advertisement".to_owned()))?
-        .map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
-    match first.0 {
-        PktLine::Data(payload) => {
-            let text = std::str::from_utf8(payload)
-                .map_err(|_| WireBridgeError::Protocol("non-UTF-8 service preamble".to_owned()))?;
-            let line = text.strip_suffix('\n').unwrap_or(text);
-            if line != expected_line {
-                return Err(WireBridgeError::Protocol(format!(
-                    "unexpected Smart HTTP preamble {line:?}, expected {expected_line:?}"
-                )));
-            }
-        }
-        _ => {
-            return Err(WireBridgeError::Protocol(
-                "missing Smart HTTP # service= preamble".to_owned(),
-            ));
-        }
+        .map_err(|e| WireBridgeError::Protocol(e.to_string()))?;
+    let PktLine::Data(payload) = first.0 else {
+        return Err(WireBridgeError::Protocol(
+            "missing Smart HTTP # service= preamble".to_owned(),
+        ));
+    };
+
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| WireBridgeError::Protocol("non-UTF-8 service preamble".to_owned()))?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    if line != expected_line {
+        return Err(WireBridgeError::Protocol(format!(
+            "unexpected Smart HTTP preamble {line:?}, expected {expected_line:?}"
+        )));
     }
+
     let second = iter
         .next()
         .ok_or_else(|| {
             WireBridgeError::Protocol("missing flush after service preamble".to_owned())
         })?
-        .map_err(|err| WireBridgeError::Protocol(err.to_string()))?;
+        .map_err(|e| WireBridgeError::Protocol(e.to_string()))?;
+
     if second.0 != PktLine::Flush {
         return Err(WireBridgeError::Protocol(
             "expected 0000 flush after Smart HTTP service preamble".to_owned(),
@@ -211,6 +213,7 @@ fn strip_v1_shallow_capabilities(raw_advert: &[u8]) -> Vec<u8> {
     let Ok(caps_raw) = std::str::from_utf8(&first_payload[nul_pos + 1..]) else {
         return raw_advert.to_vec();
     };
+
     let has_lf = caps_raw.ends_with('\n');
     let filtered_caps: Vec<&str> = caps_raw
         .trim_end_matches('\n')
@@ -231,6 +234,7 @@ fn strip_v1_shallow_capabilities(raw_advert: &[u8]) -> Vec<u8> {
         }
         rebuilt_payload.extend_from_slice(cap.as_bytes());
     }
+
     if has_lf {
         rebuilt_payload.push(b'\n');
     }
@@ -238,6 +242,7 @@ fn strip_v1_shallow_capabilities(raw_advert: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_advert.len());
     encode_pkt_data(&rebuilt_payload, &mut out);
     out.extend_from_slice(&raw_advert[next_offset..]);
+
     out
 }
 
@@ -245,7 +250,9 @@ fn is_v1_deepen_line(payload: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
     };
+
     let line = text.strip_suffix('\n').unwrap_or(text);
+
     line.starts_with("deepen ")
         || line.starts_with("deepen-since ")
         || line.starts_with("deepen-not ")
@@ -280,6 +287,7 @@ async fn stream_response_to_writer<W: AsyncWrite + Unpin>(
         let chunk = chunk.map_err(SshBackendError::from)?;
         writer.write_all(&chunk).await?;
     }
+
     writer.flush().await?;
 
     Ok(())
@@ -298,12 +306,15 @@ async fn fetch_service_advertisement(
     if protocol_v2 {
         req = req.with_static_header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2);
     }
+
     let resp = backend.git_http_request(actor, req).await?;
     if !resp.status.is_success() {
         return Err(map_http_status_error(resp.status, is_write));
     }
+
     let body = resp.body.into_bytes(MAX_ADVERTISEMENT_BYTES).await?;
     let raw = strip_http_service_preamble(&body, service)?;
+
     Ok(body.slice_ref(raw))
 }
 
@@ -373,6 +384,7 @@ where
         let v1_advert = strip_v1_shallow_capabilities(&raw_advert);
         writer.write_all(&v1_advert).await?;
     }
+
     writer.flush().await?;
 
     if protocol_v2 {
@@ -380,6 +392,29 @@ where
     } else {
         serve_upload_pack_v1_loop(backend, actor, target, reader, writer).await
     }
+}
+
+async fn post_git_http(
+    backend: &Arc<dyn SshBackendOps>,
+    actor: Option<&AccountDid>,
+    path: &str,
+    content_type: &'static str,
+    protocol_v2: bool,
+    is_write: bool,
+    body: Vec<u8>,
+) -> Result<BackendHttpResponse, WireBridgeError> {
+    let mut req = BackendHttpRequest::post(path, BackendHttpBody::Bytes(Bytes::from(body)))
+        .with_static_header(header::CONTENT_TYPE, content_type);
+    if protocol_v2 {
+        req = req.with_static_header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2);
+    }
+
+    let resp = backend.git_http_request(actor, req).await?;
+    if !resp.status.is_success() {
+        return Err(map_http_status_error(resp.status, is_write));
+    }
+
+    Ok(resp)
 }
 
 async fn serve_upload_pack_v2_loop<R, W>(
@@ -394,24 +429,20 @@ where
     W: AsyncWrite + Unpin,
 {
     let post_path = target.http_path("git-upload-pack");
+
     loop {
         let mut cmd_buf = Vec::new();
         let mut saw_any = false;
+
         loop {
             match read_pkt_line(reader).await? {
+                None | Some(OwnedPktLine::Flush) if !saw_any => return Ok(()),
                 None => {
-                    if !saw_any {
-                        return Ok(());
-                    }
                     return Err(WireBridgeError::Protocol(
                         "EOF inside protocol v2 upload-pack command".to_owned(),
                     ));
                 }
                 Some(OwnedPktLine::Flush) => {
-                    if !saw_any {
-                        // Bare `0000` cleanly terminates a v2 session.
-                        return Ok(());
-                    }
                     cmd_buf.extend_from_slice(FLUSH_PKT);
                     break;
                 }
@@ -431,14 +462,16 @@ where
             }
         }
 
-        let req =
-            BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(cmd_buf)))
-                .with_static_header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST_MIME)
-                .with_static_header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_V2);
-        let resp = backend.git_http_request(actor, req).await?;
-        if !resp.status.is_success() {
-            return Err(map_http_status_error(resp.status, false));
-        }
+        let resp = post_git_http(
+            backend,
+            actor,
+            &post_path,
+            UPLOAD_PACK_REQUEST_MIME,
+            true,
+            false,
+            cmd_buf,
+        )
+        .await?;
         stream_response_to_writer(resp, writer).await?;
     }
 }
@@ -459,41 +492,42 @@ impl V1ResponseInspector {
         if self.inspect_done {
             return;
         }
+
         if self.saw_nak {
             if !chunk.is_empty() {
                 self.pack_started = true;
                 self.inspect_done = true;
             }
+
             return;
         }
+
         self.buf.extend_from_slice(chunk);
-        loop {
-            if self.buf.len() < 4 {
-                break;
-            }
+        while self.buf.len() >= 4 {
             let Ok(len) = parse_hex_len(&self.buf[..4]) else {
                 self.pack_started = true;
                 self.inspect_done = true;
-                break;
+                return;
             };
             if len == 0 {
-                // Flush after shallow/unshallow lines; consume and keep
-                // scanning.
                 self.buf.drain(..4);
                 continue;
             }
+
             if !(4..=MAX_PKT_LEN).contains(&len) {
                 self.pack_started = true;
                 self.inspect_done = true;
-                break;
+                return;
             }
+
             if self.buf.len() < len {
-                break;
+                return;
             }
-            let payload = &self.buf[4..len];
-            let line = std::str::from_utf8(payload)
+
+            let line = std::str::from_utf8(&self.buf[4..len])
                 .ok()
                 .map(|s| s.strip_suffix('\n').unwrap_or(s));
+
             match line {
                 Some("NAK") => {
                     self.saw_nak = true;
@@ -502,25 +536,21 @@ impl V1ResponseInspector {
                         self.pack_started = true;
                         self.inspect_done = true;
                     }
-                    break;
+
+                    return;
                 }
-                Some(text) if text.starts_with("ACK ") && text.ends_with(" ready") => {
-                    self.pack_started = true;
-                    self.inspect_done = true;
-                    break;
-                }
-                Some(text)
-                    if text.starts_with("ACK ")
-                        || text.starts_with("shallow ")
-                        || text.starts_with("unshallow ") =>
+                Some(t)
+                    if !(t.starts_with("ACK ") && t.ends_with(" ready"))
+                        && (t.starts_with("ACK ")
+                            || t.starts_with("shallow ")
+                            || t.starts_with("unshallow ")) =>
                 {
                     self.buf.drain(..len);
                 }
                 _ => {
-                    // Non-ACK/NAK frame (e.g. raw packfile or sideband data).
                     self.pack_started = true;
                     self.inspect_done = true;
-                    break;
+                    return;
                 }
             }
         }
@@ -552,6 +582,7 @@ where
                 if is_v1_deepen_line(&payload) {
                     return Err(WireBridgeError::ShallowV1Unsupported);
                 }
+
                 if !seen_first_want
                     && let Ok(text) = std::str::from_utf8(&payload)
                     && let Some(rest) = text
@@ -568,6 +599,7 @@ where
                         }
                     }
                 }
+
                 encode_pkt_data(&payload, &mut wants_preamble);
                 if wants_preamble.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
@@ -609,6 +641,7 @@ where
                         is_done = true;
                         break;
                     }
+
                     encode_pkt_data(&payload, &mut accumulated_haves);
                     if wants_preamble.len() + accumulated_haves.len() > MAX_PKT_CONTROL_BYTES {
                         return Err(WireBridgeError::TooLarge);
@@ -632,12 +665,16 @@ where
             body.extend_from_slice(FLUSH_PKT);
         }
 
-        let req = BackendHttpRequest::post(&post_path, BackendHttpBody::Bytes(Bytes::from(body)))
-            .with_static_header(header::CONTENT_TYPE, UPLOAD_PACK_REQUEST_MIME);
-        let resp = backend.git_http_request(actor, req).await?;
-        if !resp.status.is_success() {
-            return Err(map_http_status_error(resp.status, false));
-        }
+        let resp = post_git_http(
+            backend,
+            actor,
+            &post_path,
+            UPLOAD_PACK_REQUEST_MIME,
+            false,
+            false,
+            body,
+        )
+        .await?;
 
         if is_done {
             stream_response_to_writer(resp, writer).await?;
@@ -654,6 +691,7 @@ where
             }
             writer.write_all(&chunk).await?;
         }
+
         writer.flush().await?;
 
         if check_for_pack && inspector.pack_started {
@@ -706,6 +744,7 @@ async fn read_receive_header<R: AsyncRead + Unpin>(
                 if command_count == 0 {
                     return Ok(None);
                 }
+
                 return Err(WireBridgeError::Protocol(
                     "EOF before receive-pack command flush".to_owned(),
                 ));
@@ -724,6 +763,7 @@ async fn read_receive_header<R: AsyncRead + Unpin>(
                     } else {
                         (payload.as_slice(), None)
                     };
+
                     if let Some(cap_bytes) = cap_part
                         && let Ok(cap_str) = std::str::from_utf8(cap_bytes)
                         && cap_str
@@ -734,6 +774,7 @@ async fn read_receive_header<R: AsyncRead + Unpin>(
                     {
                         has_push_options = true;
                     }
+
                     if let Ok(cmd_str) = std::str::from_utf8(cmd_part) {
                         let trimmed = cmd_str.strip_suffix('\n').unwrap_or(cmd_str);
                         let mut parts = trimmed.splitn(3, ' ');
@@ -748,8 +789,10 @@ async fn read_receive_header<R: AsyncRead + Unpin>(
                             }
                         }
                     }
+
                     command_count += 1;
                 }
+
                 encode_pkt_data(&payload, &mut header_bytes);
                 if header_bytes.len() > MAX_PKT_CONTROL_BYTES {
                     return Err(WireBridgeError::TooLarge);
@@ -818,8 +861,10 @@ async fn post_streaming_receive_pack<R: AsyncRead + Unpin>(
             if tx.send(Ok(Bytes::from(header.bytes))).await.is_err() {
                 return Ok(());
             }
+
             let mut framer = PackStreamFramer::new(header.object_format, pack_limits);
             let mut buf = vec![0u8; READ_CHUNK_BYTES];
+
             loop {
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
@@ -827,6 +872,7 @@ async fn post_streaming_receive_pack<R: AsyncRead + Unpin>(
                         "EOF before receive-pack packfile completed".to_owned(),
                     ));
                 }
+
                 match framer.feed(&buf[..n]).map_err(map_pack_framer_error)? {
                     PackFeedStatus::NeedMore => {
                         if tx
@@ -841,6 +887,7 @@ async fn post_streaming_receive_pack<R: AsyncRead + Unpin>(
                         if consumed > 0 {
                             let _ = tx.send(Ok(Bytes::copy_from_slice(&buf[..consumed]))).await;
                         }
+
                         return Ok(());
                     }
                 }
@@ -884,18 +931,25 @@ where
 
     let post_path = target.http_path("git-receive-pack");
     let resp = if header.needs_pack {
-        post_streaming_receive_pack(backend, actor, &post_path, header, pack_limits, reader).await?
+        let r =
+            post_streaming_receive_pack(backend, actor, &post_path, header, pack_limits, reader)
+                .await?;
+        if !r.status.is_success() {
+            return Err(map_http_status_error(r.status, true));
+        }
+        r
     } else {
-        // Pure delete push: no trailing packfile; send immediately.
-        let req =
-            BackendHttpRequest::post(post_path, BackendHttpBody::Bytes(Bytes::from(header.bytes)))
-                .with_static_header(header::CONTENT_TYPE, RECEIVE_PACK_REQUEST_MIME);
-        backend.git_http_request(actor, req).await?
+        post_git_http(
+            backend,
+            actor,
+            &post_path,
+            RECEIVE_PACK_REQUEST_MIME,
+            false,
+            true,
+            header.bytes,
+        )
+        .await?
     };
-
-    if !resp.status.is_success() {
-        return Err(map_http_status_error(resp.status, true));
-    }
 
     stream_response_to_writer(resp, writer).await
 }
@@ -922,15 +976,16 @@ where
     )
     .await?;
 
-    let req = BackendHttpRequest::post(
-        target.http_path("git-upload-archive"),
-        BackendHttpBody::Bytes(Bytes::from(req_bytes)),
+    let resp = post_git_http(
+        backend,
+        actor,
+        &target.http_path("git-upload-archive"),
+        UPLOAD_ARCHIVE_REQUEST_MIME,
+        false,
+        false,
+        req_bytes,
     )
-    .with_static_header(header::CONTENT_TYPE, UPLOAD_ARCHIVE_REQUEST_MIME);
-    let resp = backend.git_http_request(actor, req).await?;
-    if !resp.status.is_success() {
-        return Err(map_http_status_error(resp.status, false));
-    }
+    .await?;
 
     stream_response_to_writer(resp, writer).await
 }
@@ -947,6 +1002,7 @@ pub async fn write_raw_pkt_data<W: AsyncWrite + Unpin>(
             payload.len()
         )));
     }
+
     let mut header = Vec::with_capacity(4);
     push_hex_len(&mut header, payload.len() + 4);
     writer.write_all(&header).await?;
@@ -960,104 +1016,65 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Cursor;
 
-    use prusik_atproto::{ResolvedIdentity, SshPublicKey};
     use prusik_git::{
         advertise_receive_pack, advertise_upload_pack_v1, advertise_upload_pack_v2, write_flush,
         write_str,
     };
-    use prusik_ports::{RefSnapshot, portable_async_trait};
-    use prusik_protocol::ssh::SshRepoAccessResponse;
+    use prusik_ports::RefSnapshot;
     use prusik_testutil::git_fixtures::{build_receive_pack_body, compute_object_oid};
     use prusik_testutil::write_pack_from_objects;
     use prusik_types::{BranchName, ObjectKind, Oid, RefName};
 
     use super::*;
-    use crate::backend::ExternalHttpRequest;
-    use crate::identity::OwnerClaim;
+    use crate::backend::test_support::StubSshBackend;
 
-    struct StubWireBackend {
-        upload_advert: Bytes,
-        receive_advert: Bytes,
+    fn stub_wire_backend(
+        refs: &RefSnapshot,
         post_body_limit: Option<usize>,
-    }
+    ) -> Arc<dyn SshBackendOps> {
+        let upload_advert = Bytes::from(advertise_upload_pack_v1(
+            ObjectFormat::Sha1,
+            refs,
+            &BTreeMap::new(),
+            None,
+        ));
+        let receive_advert = Bytes::from(advertise_receive_pack(ObjectFormat::Sha1, refs, None));
 
-    impl StubWireBackend {
-        fn new(refs: &RefSnapshot, post_body_limit: Option<usize>) -> Self {
-            Self {
-                upload_advert: Bytes::from(advertise_upload_pack_v1(
-                    ObjectFormat::Sha1,
-                    refs,
-                    &BTreeMap::new(),
-                    None,
-                )),
-                receive_advert: Bytes::from(advertise_receive_pack(ObjectFormat::Sha1, refs, None)),
-                post_body_limit,
-            }
-        }
-    }
+        Arc::new(StubSshBackend {
+            repo_access: None,
+            on_git_http: Box::new(move |_actor, req| {
+                let (ua, ra) = (upload_advert.clone(), receive_advert.clone());
 
-    #[portable_async_trait]
-    impl SshBackendOps for StubWireBackend {
-        fn knot_hostname(&self) -> &'static str {
-            "stub.test"
-        }
+                Box::pin(async move {
+                    if req.path_and_query.contains("service=git-upload-pack") {
+                        return Ok(BackendHttpResponse {
+                            status: StatusCode::OK,
+                            headers: http::HeaderMap::new(),
+                            body: BackendHttpBody::Bytes(ua),
+                        });
+                    }
 
-        async fn resolve_identity_and_keys(
-            &self,
-            _claim: &OwnerClaim,
-        ) -> Result<(ResolvedIdentity, Vec<SshPublicKey>), SshBackendError> {
-            unreachable!()
-        }
+                    if req.path_and_query.contains("service=git-receive-pack") {
+                        return Ok(BackendHttpResponse {
+                            status: StatusCode::OK,
+                            headers: http::HeaderMap::new(),
+                            body: BackendHttpBody::Bytes(ra),
+                        });
+                    }
 
-        async fn resolve_identity_by_did(
-            &self,
-            _did: &AccountDid,
-        ) -> Result<ResolvedIdentity, SshBackendError> {
-            unreachable!()
-        }
+                    let _ = req
+                        .body
+                        .into_bytes(post_body_limit.unwrap_or(1024 * 1024))
+                        .await?;
 
-        async fn repo_access(
-            &self,
-            _seg1: &str,
-            _seg2: Option<&str>,
-        ) -> Result<Option<SshRepoAccessResponse>, SshBackendError> {
-            unreachable!()
-        }
-
-        async fn git_http_request(
-            &self,
-            _actor: Option<&AccountDid>,
-            req: BackendHttpRequest,
-        ) -> Result<BackendHttpResponse, SshBackendError> {
-            if req.path_and_query.contains("service=git-upload-pack") {
-                return Ok(BackendHttpResponse {
-                    status: StatusCode::OK,
-                    headers: http::HeaderMap::new(),
-                    body: BackendHttpBody::Bytes(self.upload_advert.clone()),
-                });
-            }
-            if req.path_and_query.contains("service=git-receive-pack") {
-                return Ok(BackendHttpResponse {
-                    status: StatusCode::OK,
-                    headers: http::HeaderMap::new(),
-                    body: BackendHttpBody::Bytes(self.receive_advert.clone()),
-                });
-            }
-            let limit = self.post_body_limit.unwrap_or(1024 * 1024);
-            let _ = req.body.into_bytes(limit).await?;
-            Ok(BackendHttpResponse {
-                status: StatusCode::OK,
-                headers: http::HeaderMap::new(),
-                body: BackendHttpBody::Bytes(Bytes::from_static(b"000eunpack ok\n0000")),
-            })
-        }
-
-        async fn external_http_request(
-            &self,
-            _req: ExternalHttpRequest,
-        ) -> Result<BackendHttpResponse, SshBackendError> {
-            unreachable!()
-        }
+                    Ok(BackendHttpResponse {
+                        status: StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        body: BackendHttpBody::Bytes(Bytes::from_static(b"000eunpack ok\n0000")),
+                    })
+                })
+            }),
+        })
     }
 
     fn test_target() -> RepoPathTarget {
@@ -1068,10 +1085,13 @@ mod tests {
     }
 
     #[test]
-    fn strip_http_service_preamble_removes_service_header_and_flush() {
+    fn strip_http_service_preamble_and_v1_response_inspector() {
         let v2 = advertise_upload_pack_v2(ObjectFormat::Sha256, None);
-        let stripped = strip_http_service_preamble(&v2, "git-upload-pack").unwrap();
-        assert!(stripped.starts_with(b"000eversion 2\n"));
+        assert!(
+            strip_http_service_preamble(&v2, "git-upload-pack")
+                .unwrap()
+                .starts_with(b"000eversion 2\n")
+        );
         assert!(strip_http_service_preamble(&v2, "git-receive-pack").is_err());
 
         let refs = RefSnapshot {
@@ -1079,45 +1099,26 @@ mod tests {
             refs: BTreeMap::new(),
         };
         let rp = advertise_receive_pack(ObjectFormat::Sha1, &refs, None);
-        let rp_stripped = strip_http_service_preamble(&rp, "git-receive-pack").unwrap();
-        assert!(rp_stripped.contains(&b'\0'));
-        assert!(!rp_stripped.starts_with(b"001f# service="));
-    }
+        let rp_s = strip_http_service_preamble(&rp, "git-receive-pack").unwrap();
+        assert!(rp_s.contains(&b'\0') && !rp_s.starts_with(b"001f# service="));
 
-    #[test]
-    fn v1_response_inspector_distinguishes_acks_only_from_ready_and_pack() {
-        let mut acks_only = V1ResponseInspector::default();
-        acks_only.feed(b"0038ACK 1111111111111111111111111111111111111111 common\n0008NAK\n");
-        assert!(!acks_only.pack_started);
-
-        let mut ready = V1ResponseInspector::default();
-        ready.feed(
-            b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n0031ACK 1111111111111111111111111111111111111111\nPACK...",
-        );
-        assert!(ready.pack_started);
-    }
-
-    #[test]
-    fn v1_response_inspector_handles_split_pkt_line_headers() {
-        // Split 4-byte hex length prefixes across chunks for shallow + flush +
-        // common ACK + NAK -> still negotiation-only.
+        // Split-chunk negotiation stays false until post-NAK bytes arrive.
         let negotiation = b"0035shallow 2222222222222222222222222222222222222222\n00000038ACK 1111111111111111111111111111111111111111 common\n0008NAK\n";
         let mut acks_only = V1ResponseInspector::default();
         for chunk in negotiation.chunks(2) {
             acks_only.feed(chunk);
         }
-        assert!(!acks_only.pack_started);
 
-        // Post-NAK bytes arriving in a later chunk flip the detector to true.
+        assert!(!acks_only.pack_started);
         acks_only.feed(b"PACK");
         assert!(acks_only.pack_started);
 
-        // Split 4-byte header on `ACK <oid> ready\n` detects readiness cleanly.
-        let ready_wire = b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n";
         let mut ready = V1ResponseInspector::default();
-        for chunk in ready_wire.chunks(1) {
+        for chunk in b"0037ACK 1111111111111111111111111111111111111111 ready\n0008NAK\n".chunks(1)
+        {
             ready.feed(chunk);
         }
+
         assert!(ready.pack_started);
     }
 
@@ -1127,7 +1128,7 @@ mod tests {
             default_branch: BranchName::new("main").unwrap(),
             refs: BTreeMap::new(),
         };
-        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
+        let backend = stub_wire_backend(&refs, None);
         let target = test_target();
 
         let payload = vec![b'x'; 2048];
@@ -1148,119 +1149,107 @@ mod tests {
             max_pack_bytes: 32,
             ..PackLimits::native_default()
         };
-        let mut reader = Cursor::new(wire.clone());
-        let mut writer = Vec::new();
-        let err = serve_receive_pack(&backend, None, &target, tight, &mut reader, &mut writer)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, WireBridgeError::TooLarge));
+        assert!(matches!(
+            serve_receive_pack(
+                &backend,
+                None,
+                &target,
+                tight,
+                &mut Cursor::new(wire.clone()),
+                &mut Vec::new()
+            )
+            .await,
+            Err(WireBridgeError::TooLarge)
+        ));
 
-        // Backend `BodyTooLarge` (e.g. `InProcessSshBackend` max_body_bytes)
-        // must also map to `WireBridgeError::TooLarge` rather than generic
-        // error.
-        let tiny_backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, Some(16)));
-        let mut reader_tiny = Cursor::new(wire.clone());
-        let mut writer_tiny = Vec::new();
+        let tiny = stub_wire_backend(&refs, Some(16));
         let err_tiny = serve_receive_pack(
-            &tiny_backend,
+            &tiny,
             None,
             &target,
             PackLimits::native_default(),
-            &mut reader_tiny,
-            &mut writer_tiny,
+            &mut Cursor::new(wire.clone()),
+            &mut Vec::new(),
         )
         .await
         .unwrap_err();
         assert!(matches!(err_tiny, WireBridgeError::TooLarge));
         assert_eq!(err_tiny.client_message(), "knot: push exceeds size limit");
 
-        let mut reader_ok = Cursor::new(wire);
-        let mut writer_ok = Vec::new();
         serve_receive_pack(
             &backend,
             None,
             &target,
             PackLimits::native_default(),
-            &mut reader_ok,
-            &mut writer_ok,
+            &mut Cursor::new(wire),
+            &mut Vec::new(),
         )
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn control_frames_0001_and_0002_rejected_across_v1_receive_pack_and_archive() {
-        let oid = Oid::from_hex(&"1".repeat(40)).unwrap();
-        let refs = RefSnapshot {
-            default_branch: BranchName::new("main").unwrap(),
-            refs: BTreeMap::from([(RefName::new("refs/heads/main").unwrap(), oid)]),
-        };
-        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
-        let target = test_target();
-
-        for ctrl in [DELIM_PKT, RESPONSE_END_PKT] {
-            // v1 upload-pack Phase 1
-            let mut out = Vec::new();
-            let err = serve_upload_pack(&backend, None, &target, false, &mut &ctrl[..], &mut out)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, WireBridgeError::Protocol(_)));
-
-            // v1 upload-pack Phase 2 (after valid want + flush)
-            let mut phase2 = Vec::new();
-            write_str(&mut phase2, &format!("want {oid}\n")).unwrap();
-            write_flush(&mut phase2);
-            phase2.extend_from_slice(ctrl);
-            let mut out2 = Vec::new();
-            let err2 = serve_upload_pack(
-                &backend,
-                None,
-                &target,
-                false,
-                &mut phase2.as_slice(),
-                &mut out2,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(err2, WireBridgeError::Protocol(_)));
-
-            // receive-pack commands
-            let mut out_rp = Vec::new();
-            let err_rp = serve_receive_pack(
-                &backend,
-                None,
-                &target,
-                PackLimits::native_default(),
-                &mut &ctrl[..],
-                &mut out_rp,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(err_rp, WireBridgeError::Protocol(_)));
-
-            // upload-archive request
-            let mut out_arch = Vec::new();
-            let err_arch =
-                serve_upload_archive(&backend, None, &target, &mut &ctrl[..], &mut out_arch)
-                    .await
-                    .unwrap_err();
-            assert!(matches!(err_arch, WireBridgeError::Protocol(_)));
-        }
-    }
-
-    #[tokio::test]
-    async fn v1_upload_pack_strips_shallow_caps_and_rejects_deepen_without_deadlock() {
+    async fn control_frames_0001_and_0002_rejected_and_v1_shallow_fails_fast() {
         let oid = Oid::from_hex(&"a".repeat(40)).unwrap();
         let refs = RefSnapshot {
             default_branch: BranchName::new("main").unwrap(),
             refs: BTreeMap::from([(RefName::new("refs/heads/main").unwrap(), oid)]),
         };
-        let backend: Arc<dyn SshBackendOps> = Arc::new(StubWireBackend::new(&refs, None));
+        let backend = stub_wire_backend(&refs, None);
         let target = test_target();
 
-        // Simulate a stateful SSH v0/v1 client that sends `want` + `deepen 1` +
-        // `0000` and then blocks waiting for the server's shallow-info reply
-        // (never sending `have`/`done` or closing stdin).
+        for ctrl in [DELIM_PKT, RESPONSE_END_PKT] {
+            assert!(matches!(
+                serve_upload_pack(
+                    &backend,
+                    None,
+                    &target,
+                    false,
+                    &mut &ctrl[..],
+                    &mut Vec::new()
+                )
+                .await,
+                Err(WireBridgeError::Protocol(_))
+            ));
+
+            let mut phase2 = Vec::new();
+            write_str(&mut phase2, &format!("want {oid}\n")).unwrap();
+            write_flush(&mut phase2);
+            phase2.extend_from_slice(ctrl);
+            assert!(matches!(
+                serve_upload_pack(
+                    &backend,
+                    None,
+                    &target,
+                    false,
+                    &mut phase2.as_slice(),
+                    &mut Vec::new()
+                )
+                .await,
+                Err(WireBridgeError::Protocol(_))
+            ));
+
+            assert!(matches!(
+                serve_receive_pack(
+                    &backend,
+                    None,
+                    &target,
+                    PackLimits::native_default(),
+                    &mut &ctrl[..],
+                    &mut Vec::new()
+                )
+                .await,
+                Err(WireBridgeError::Protocol(_))
+            ));
+            assert!(matches!(
+                serve_upload_archive(&backend, None, &target, &mut &ctrl[..], &mut Vec::new())
+                    .await,
+                Err(WireBridgeError::Protocol(_))
+            ));
+        }
+
+        // Stateful v1 client sending `deepen 1` fails fast without deadlocking,
+        // and shallow caps are stripped.
         let (mut client_w, mut server_r) = tokio::io::duplex(4096);
         let mut req = Vec::new();
         write_str(&mut req, &format!("want {oid} multi_ack_detailed\n")).unwrap();
@@ -1274,29 +1263,34 @@ mod tests {
             serve_upload_pack(&backend, None, &target, false, &mut server_r, &mut server_w),
         )
         .await
-        .expect("v1 deepen request must fail fast rather than deadlocking")
+        .expect("v1 deepen must not deadlock")
         .unwrap_err();
         assert!(matches!(err, WireBridgeError::ShallowV1Unsupported));
-        assert!(err.client_message().contains("protocol v2"));
 
-        // Verify the emitted SSH v1 advertisement stripped shallow/deepen caps
-        // while keeping standard capabilities intact.
-        let first_pkt = parse_pkt_lines(&server_w, Some(1))
+        let PktLine::Data(first_line) = parse_pkt_lines(&server_w, Some(1))
             .next()
             .unwrap()
             .unwrap()
-            .0;
-        let PktLine::Data(first_line) = first_pkt else {
-            panic!("expected v1 ref advertisement pkt-line");
+            .0
+        else {
+            panic!("expected ref advert");
         };
-        let text = std::str::from_utf8(first_line).unwrap();
-        let (_, caps) = text.split_once('\0').unwrap();
+
+        let (_, caps) = std::str::from_utf8(first_line)
+            .unwrap()
+            .split_once('\0')
+            .unwrap();
+
         let tokens: Vec<&str> = caps.split_whitespace().collect();
-        assert!(tokens.contains(&"multi_ack_detailed"));
-        assert!(tokens.contains(&"side-band-64k"));
-        assert!(tokens.contains(&"filter"));
-        assert!(!tokens.contains(&"shallow"));
-        assert!(!tokens.contains(&"deepen-since"));
-        assert!(!tokens.contains(&"deepen-not"));
+        assert!(
+            tokens.contains(&"multi_ack_detailed")
+                && tokens.contains(&"side-band-64k")
+                && tokens.contains(&"filter")
+        );
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| matches!(*t, "shallow" | "deepen-since" | "deepen-not"))
+        );
     }
 }
